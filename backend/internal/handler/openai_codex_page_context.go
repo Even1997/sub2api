@@ -10,9 +10,9 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// Codex Desktop injects Companion Page context as agent function_call_output
-// items without a corresponding model call. Preserve their text as user context
-// before ordinary tool-output validation, including when replaying tool history.
+// Codex Desktop sends page snapshots and other named context as tool output
+// without a model call. Keep their text as user input before tool validation,
+// including when replaying tool history.
 // Unrecognized outputs and items carrying a call identity remain untouched.
 func normalizeCodexPageContext(body []byte) ([]byte, bool) {
 	if previous := gjson.GetBytes(body, "previous_response_id"); previous.Exists() && previous.Type != gjson.String {
@@ -24,7 +24,7 @@ func normalizeCodexPageContext(body []byte) ([]byte, bool) {
 	}
 	hasContext := false
 	input.ForEach(func(_, item gjson.Result) bool {
-		hasContext = isCodexPageContext(item)
+		hasContext = isCodexDesktopContext(item)
 		return !hasContext
 	})
 	if !hasContext || !hasUniqueJSONMembers(body) {
@@ -33,16 +33,21 @@ func normalizeCodexPageContext(body []byte) ([]byte, bool) {
 	var items []json.RawMessage
 	changed := false
 	input.ForEach(func(_, item gjson.Result) bool {
-		if !isCodexPageContext(item) {
+		if !isCodexDesktopContext(item) {
 			items = append(items, json.RawMessage(item.Raw))
 			return true
+		}
+		name, output := item.Get("name").String(), item.Get("output").String()
+		padding := ""
+		if strings.HasPrefix(name, "codex_apps_") {
+			padding = "\n" // Preserve the existing page snapshot format.
 		}
 		message, err := json.Marshal(map[string]any{
 			"type": "message",
 			"role": "user",
 			"content": []any{map[string]any{
 				"type": "input_text",
-				"text": "<external_" + item.Get("name").String() + ">\n" + item.Get("output").String() + "\n</external_" + item.Get("name").String() + ">",
+				"text": "<external_" + name + ">" + padding + output + padding + "</external_" + name + ">",
 			}},
 		})
 		if err != nil {
@@ -64,7 +69,7 @@ func normalizeCodexPageContext(body []byte) ([]byte, bool) {
 	return normalized, true
 }
 
-func isCodexPageContext(item gjson.Result) bool {
+func isCodexDesktopContext(item gjson.Result) bool {
 	if item.Get("type").String() != "function_call_output" || item.Get("namespace").String() != "agent" {
 		return false
 	}
@@ -79,7 +84,15 @@ func isCodexPageContext(item gjson.Result) bool {
 		return false
 	}
 	name := item.Get("name").String()
-	if name == "codex_apps_open_page" {
+	// Codex can emit an empty untrusted fragment or a whitespace-only plan.
+	switch name {
+	case "untrusted_content":
+		return true
+	case "proposed_plan":
+		return output.String() != ""
+	case "browser_info", "browser_tabs", "terminal_info", "goal_objective", "untrusted_context", "ide_context":
+		return strings.TrimSpace(output.String()) != ""
+	case "codex_apps_open_page":
 		return validCodexPageSnapshot(output.String())
 	}
 	const prefix = "codex_apps_selected_page_part_"

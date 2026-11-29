@@ -23,6 +23,9 @@ import (
 const codexPageContextInput = `{"type":"function_call_output","namespace":"agent","name":"codex_apps_open_page","id":"context-open","output":"{\"page_id\":null}","internal_chat_message_metadata_passthrough":{"create_time":1,"turn_id":"test-turn"}},` +
 	`{"type":"function_call_output","namespace":"agent","name":"codex_apps_selected_page_part_1_of_1","id":"context-snapshot","output":"Companion Page snapshot part 1 of 1:\n{\"page_id\":null,\"document_view\":null}"}`
 
+const codexDesktopTextContextInput = `{"type":"function_call_output","namespace":"agent","name":"terminal_info","output":"terminal fixture"},` +
+	`{"type":"function_call_output","namespace":"agent","name":"browser_tabs","id":"fco_tabs","output":"<in-app-browser-context source=\"ambient-ui-state\">tabs</in-app-browser-context>"}`
+
 type codexPageContextUpstream struct {
 	service.HTTPUpstream
 	body []byte
@@ -65,7 +68,7 @@ func TestOpenAIResponsesCodexPageContextReachesUpstream(t *testing.T) {
 				w := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(w)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(
-					fmt.Sprintf(`{"model":%q,"stream":%t,"input":[%s,{"role":"user","content":"hello"}]}`, model, stream, codexPageContextInput)))
+					fmt.Sprintf(`{"model":%q,"stream":%t,"input":[%s,%s,{"role":"user","content":"hello"}]}`, model, stream, codexPageContextInput, codexDesktopTextContextInput)))
 				c.Request.Header.Set("Content-Type", "application/json")
 				groupID := int64(3132)
 				c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
@@ -81,6 +84,8 @@ func TestOpenAIResponsesCodexPageContextReachesUpstream(t *testing.T) {
 				require.Equal(t, "user", gjson.GetBytes(upstream.body, "input.0.role").String())
 				require.Equal(t, "<external_codex_apps_open_page>\n"+`{"page_id":null}`+"\n</external_codex_apps_open_page>", gjson.GetBytes(upstream.body, "input.0.content.0.text").String())
 				require.Equal(t, "<external_codex_apps_selected_page_part_1_of_1>\nCompanion Page snapshot part 1 of 1:\n{\"page_id\":null,\"document_view\":null}\n</external_codex_apps_selected_page_part_1_of_1>", gjson.GetBytes(upstream.body, "input.1.content.0.text").String())
+				require.Equal(t, "<external_terminal_info>terminal fixture</external_terminal_info>", gjson.GetBytes(upstream.body, "input.2.content.0.text").String())
+				require.Equal(t, `<external_browser_tabs><in-app-browser-context source="ambient-ui-state">tabs</in-app-browser-context></external_browser_tabs>`, gjson.GetBytes(upstream.body, "input.3.content.0.text").String())
 				require.False(t, gjson.GetBytes(upstream.body, `input.#(type=="function_call_output")`).Exists())
 				require.Contains(t, w.Body.String(), "resp_page_context")
 			})
@@ -158,6 +163,39 @@ func TestNormalizeCodexPageContextRecognizesOnlyKnownEnvelopes(t *testing.T) {
 	}
 }
 
+func TestNormalizeCodexStandaloneContext(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output any
+		accept bool
+	}{
+		{"browser_info", "browser", true},
+		{"browser_tabs", "  tabs\n", true},
+		{"terminal_info", "terminal", true},
+		{"goal_objective", "goal", true},
+		{"untrusted_context", "context", true},
+		{"ide_context", "editor", true},
+		{"untrusted_content", "", true},
+		{"proposed_plan", " ", true},
+		{"proposed_plan", "", false},
+		{"browser_tabs", " \t", false},
+		{"terminal_info", nil, false},
+		{"browser_tabs_extra", "tabs", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := pageContextRequest(t, map[string]any{"type": "function_call_output", "namespace": "agent", "name": tc.name, "output": tc.output})
+			got, changed := normalizeCodexPageContext(body)
+			require.Equal(t, tc.accept, changed)
+			if !tc.accept {
+				require.Equal(t, body, got)
+				return
+			}
+			require.Equal(t, "user", gjson.GetBytes(got, "input.0.role").String())
+			require.Equal(t, "<external_"+tc.name+">"+tc.output.(string)+"</external_"+tc.name+">", gjson.GetBytes(got, "input.0.content.0.text").String())
+		})
+	}
+}
+
 func TestNormalizeCodexPageContextPreservesCallIdentities(t *testing.T) {
 	for _, field := range []string{"call_id", "tool_call_id"} {
 		for _, id := range []any{"call-real", 42, nil, false} {
@@ -196,9 +234,16 @@ func TestNormalizeCodexPageContextLeavesUnrecognizedRequestsUnchanged(t *testing
 
 func TestNormalizeCodexPageContextDoesNotBypassToolOutputValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	body := []byte(`{"input":[` + codexPageContextInput + `,{"type":"function_call_output","name":"ordinary_tool","output":"done"}]}`)
+	body := []byte(`{"input":[` + codexPageContextInput + "," + codexDesktopTextContextInput + `,
+		{"type":"function_call_output","namespace":"agent","name":"browser_tabs","call_id":"call_1","output":"real result"},
+		{"type":"function_call_output","namespace":"agent","name":"terminal_info","tool_call_id":"call_2","output":"real result"},
+		{"type":"function_call_output","namespace":"other","name":"browser_tabs","output":"other result"},
+		{"type":"function_call_output","namespace":"agent","name":"ordinary_tool","output":"done"}]}`)
 	got, changed := normalizeCodexPageContext(body)
 	require.True(t, changed)
+	for _, path := range []string{"input.4", "input.5", "input.6", "input.7"} {
+		require.JSONEq(t, gjson.GetBytes(body, path).Raw, gjson.GetBytes(got, path).Raw)
+	}
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	require.False(t, (&OpenAIGatewayHandler{}).validateFunctionCallOutputRequest(c, got, zap.NewNop()))
