@@ -47,9 +47,11 @@ describe('ccswitchImport utils', () => {
     }
     expect(params.get('configFormat')).toBe('json')
     expect(embedded.auth.OPENAI_API_KEY).toBe(baseInput.apiKey)
+    expect(embedded.config).toContain('requires_openai_auth = false')
+    expect(embedded.config).toContain(`experimental_bearer_token = ${JSON.stringify(baseInput.apiKey)}`)
     expect(embedded.config.split('\n[')[0]).toContain('service_tier = "fast"')
     expect(embedded.config.match(/^service_tier = /gm)).toHaveLength(1)
-    expect(embedded.config).toContain(`base_url = "${endpoint}"`)
+    expect(embedded.config).toContain(`base_url = "${baseInput.baseUrl}"`)
     expect(atob(params.get('usageScript') || '')).toBe(baseInput.usageScript)
   })
 
@@ -104,6 +106,14 @@ describe('ccswitchImport utils', () => {
     expect(params.get('app')).toBe('gemini')
     expect(params.get('endpoint')).toBe(`${baseInput.baseUrl}/antigravity`)
     expect(params.has('model')).toBe(false)
+  })
+
+  it('keeps quotes and control bytes inside a single TOML token value', () => {
+    const params = paramsFromDeeplink(buildCcSwitchImportDeeplink({
+      ...baseInput, platform: 'openai', clientType: 'claude', apiKey: 'demo"\n\x7f'
+    }))
+    const embedded = JSON.parse(atob(params.get('config')!)) as { config: string }
+    expect(embedded.config.split('\n')).toContain('experimental_bearer_token = "demo\\"\\u000a\\u007f"')
   })
 
   it('encodes Unicode provider names and TOML string escapes in Codex config', () => {

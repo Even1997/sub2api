@@ -60,7 +60,7 @@ const providerNames: Record<CodexQuickConfigPlatform, string> = {
   composite: 'Sub2API Composite'
 }
 
-function escapeTomlBasicString(value: string): string {
+export function escapeTomlBasicString(value: string): string {
   return value
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
