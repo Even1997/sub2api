@@ -25,7 +25,7 @@ type issue1093ThresholdHTTP struct{ calls int }
 
 func (u *issue1093ThresholdHTTP) Do(r *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	u.calls++
-	body := `{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"0"},{"currency":"USD","total_balance":"99"}]}`
+	body := `{"is_available":false,"balance_infos":[{"currency":"CNY","total_balance":"0"},{"currency":"USD","total_balance":"0"}]}`
 	switch r.URL.Hostname() {
 	case "api.deepseek.com":
 	case "api.moonshot.cn":
@@ -67,7 +67,7 @@ func TestIssue1093CNThresholdHistoricalOracle(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, result.Success)
 			require.True(t, result.Persisted)
-			require.True(t, result.Available)
+			require.Equal(t, platform == "kimi", result.Available)
 			require.Equal(t, "CNY", result.Currency)
 			require.Zero(t, result.Balance)
 			rows, err := reader.ListAccountOpsSnapshots(ctx, []int64{a.ID})

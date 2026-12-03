@@ -53,7 +53,7 @@ func TestAccountOpsRefreshCNUsesSavedIdentityAndPreservesIntent(t *testing.T) {
 		t.Run(platform, func(t *testing.T) {
 			a, _ := opsCNFixture(t, time.Now())
 			a.Platform = platform
-			body := `{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"0"},{"currency":"CNY","total_balance":"99"}]}`
+			body := `{"is_available":false,"balance_infos":[{"currency":"USD","total_balance":"0"},{"currency":"CNY","total_balance":"0"}]}`
 			wantURL := "https://api.deepseek.com/user/balance"
 			wantUnit := "USD"
 			if platform == PlatformKimi {
@@ -90,7 +90,7 @@ func TestAccountOpsRefreshCNUsesSavedIdentityAndPreservesIntent(t *testing.T) {
 }
 
 func TestAccountOpsRefreshCNFailureAndRejectedPersistenceAreNotSuccess(t *testing.T) {
-	for _, mode := range []string{"missing amount", "unavailable", "HTTP failure", "write rejected", "URL policy"} {
+	for _, mode := range []string{"missing amount", "HTTP failure", "write rejected", "URL policy"} {
 		t.Run(mode, func(t *testing.T) {
 			a, o := opsCNFixture(t, time.Now())
 			opsSetCNObservation(t, a, o)
@@ -99,8 +99,6 @@ func TestAccountOpsRefreshCNFailureAndRejectedPersistenceAreNotSuccess(t *testin
 			switch mode {
 			case "missing amount":
 				upstream.body = `{"is_available":true,"balance_infos":[{"currency":"CNY"}]}`
-			case "unavailable":
-				upstream.body = `{"is_available":false,"balance_infos":[{"currency":"CNY","total_balance":"0"}]}`
 			case "HTTP failure":
 				upstream.statusCode = 503
 			case "URL policy":

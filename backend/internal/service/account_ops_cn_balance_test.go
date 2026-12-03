@@ -15,7 +15,7 @@ func opsCNFixture(t *testing.T, now time.Time) (*Account, cnBalanceObservation) 
 	a := newDeepSeekBalanceProbeAccount()
 	a.Credentials["base_url"] = DefaultDeepseekBaseURL
 	value := 0.0
-	o := cnBalanceObservation{Identity: opsAccountIdentity(a), Status: "ok", ObservedAt: now.Add(-time.Minute), FreshUntil: now.Add(time.Minute), Balance: &value, Currency: "CNY", Available: true}
+	o := cnBalanceObservation{Identity: opsAccountIdentity(a), Status: "ok", ObservedAt: now.Add(-time.Minute), FreshUntil: now.Add(time.Minute), Balance: &value, Currency: "CNY", Available: false}
 	return a, o
 }
 
@@ -59,11 +59,11 @@ func TestAccountOpsCNBalanceNativeThresholdAndReadPurity(t *testing.T) {
 	require.Equal(t, "suppressed", state, "CNY must never satisfy an existing USD rule")
 	cfg.BalanceThresholds[0].Unit = "CNY"
 	positive := 1.0
-	o.Balance = &positive
+	o.Balance, o.Available = &positive, true
 	opsSetCNObservation(t, a, o)
 	_, state = svc.assessThreshold(context.Background(), a, "balance_threshold", cfg, now)
 	require.Equal(t, "resolved", state)
-	o.Balance = item.Balance
+	o.Balance, o.Available = item.Balance, false
 	opsSetCNObservation(t, a, o)
 	after, err := json.Marshal(a)
 	require.NoError(t, err)
@@ -82,7 +82,6 @@ func TestAccountOpsCNBalanceRejectsUnusableObservation(t *testing.T) {
 		{"future", "unknown", func(a *Account, o *cnBalanceObservation) { o.ObservedAt = now.Add(time.Second) }},
 		{"missing time", "unknown", func(a *Account, o *cnBalanceObservation) { o.ObservedAt = time.Time{} }},
 		{"failed", "failed", func(a *Account, o *cnBalanceObservation) { o.Status = "failed" }},
-		{"unavailable", "failed", func(a *Account, o *cnBalanceObservation) { o.Available = false }},
 		{"missing amount", "unknown", func(a *Account, o *cnBalanceObservation) { o.Balance = nil }},
 		{"missing currency", "unknown", func(a *Account, o *cnBalanceObservation) { o.Currency = "" }},
 		{"rotated key", "unknown", func(a *Account, o *cnBalanceObservation) { a.Credentials["api_key"] = "rotated-fixture" }},

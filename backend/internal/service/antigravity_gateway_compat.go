@@ -77,11 +77,11 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 	}
 
-	responsesRequest, err := chatCompletionsToResponses(settingServiceConfig(s.settingService), &request)
+	responsesRequest, err := chatToResponsesForAnthropic(&request)
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
-	claudeRequest, err := apicompat.ResponsesToAnthropicRequest(responsesRequest)
+	claudeRequest, err := s.convertCompatResponses(account, *responsesRequest)
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
@@ -130,7 +130,7 @@ func (s *AntigravityGatewayService) ForwardAsResponses(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 	}
 
-	claudeRequest, err := apicompat.ResponsesToAnthropicRequest(&request)
+	claudeRequest, err := s.convertCompatResponses(account, request)
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
@@ -161,6 +161,13 @@ func (s *AntigravityGatewayService) validateAntigravityCompatAccount(c *gin.Cont
 		"invalid_request_error",
 		"native OAuth account required for antigravity compatibility mode",
 	)
+}
+
+// Use the upstream model for budget validation, leaving the client model intact for routing.
+func (s *AntigravityGatewayService) convertCompatResponses(account *Account, req apicompat.ResponsesRequest) (*apicompat.AnthropicRequest, error) {
+	req.Model = s.getMappedModel(account, req.Model)
+	opts := apicompat.ResponsesToAnthropicOptions{GeminiTarget: strings.HasPrefix(strings.ToLower(req.Model), "gemini-")}
+	return apicompat.ResponsesToAnthropicRequestWithOptions(&req, opts)
 }
 
 func preserveChatCompletionTokenLimit(request *apicompat.ChatCompletionsRequest, claudeRequest *apicompat.AnthropicRequest) {

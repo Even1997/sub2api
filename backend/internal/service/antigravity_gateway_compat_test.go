@@ -365,6 +365,11 @@ func TestAntigravityCompatPreservesChatTokenLimit(t *testing.T) {
 		want int64
 	}{
 		{
+			name: "small Gemini limit with high reasoning",
+			body: `{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"ok"}],"max_tokens":512,"reasoning_effort":"high"}`,
+			want: 512,
+		},
+		{
 			name: "legacy max_tokens below bridge floor",
 			body: `{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"ok"}],"max_tokens":8}`,
 			want: 8,

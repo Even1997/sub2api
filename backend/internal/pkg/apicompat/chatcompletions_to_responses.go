@@ -63,17 +63,16 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 	out.Store = &storeFalse
 
 	// max_tokens / max_completion_tokens → max_output_tokens, prefer max_completion_tokens
-	maxTokens := 0
-	if req.MaxTokens != nil {
-		maxTokens = *req.MaxTokens
+	limit := req.MaxCompletionTokens
+	if limit == nil {
+		limit = req.MaxTokens
 	}
-	if req.MaxCompletionTokens != nil {
-		maxTokens = *req.MaxCompletionTokens
-	}
-	if maxTokens > 0 {
-		v := maxTokens
-		if v < minOutputTokens {
-			v = minOutputTokens
+	if limit != nil && (minOutputTokens == 0 || *limit > 0) {
+		// A zero floor preserves explicit limits (including invalid ones)
+		// for the final target to validate when Responses is only a bridge.
+		v := *limit
+		if minOutputTokens > 0 {
+			v = max(v, minOutputTokens)
 		}
 		out.MaxOutputTokens = &v
 	}

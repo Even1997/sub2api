@@ -21,13 +21,14 @@ func TestResponsesToAnthropicRequestKeepsMaxTokensAboveThinkingBudget(t *testing
 	}{
 		{name: "medium default fits", effort: "medium", wantBudget: 4096, wantMaxTokens: 8192},
 		{name: "high default is raised", effort: "high", wantBudget: 10240, wantMaxTokens: 11240},
-		{name: "high 8192 is raised", effort: "high", maxOutput: intPtr(8192), wantBudget: 10240, wantMaxTokens: 11240},
-		{name: "high 10000 is raised", effort: "high", maxOutput: intPtr(10000), wantBudget: 10240, wantMaxTokens: 11240},
-		{name: "high equal to budget is raised", effort: "high", maxOutput: intPtr(10240), wantBudget: 10240, wantMaxTokens: 11240},
+		{name: "high 8192 is honored", effort: "high", maxOutput: intPtr(8192), wantBudget: 7192, wantMaxTokens: 8192},
+		{name: "high 10000 is honored", effort: "high", maxOutput: intPtr(10000), wantBudget: 9000, wantMaxTokens: 10000},
+		{name: "high equal to budget is honored", effort: "high", maxOutput: intPtr(10240), wantBudget: 9240, wantMaxTokens: 10240},
 		{name: "high 12000 already fits", effort: "high", maxOutput: intPtr(12000), wantBudget: 10240, wantMaxTokens: 12000},
 		{name: "xhigh default is raised", effort: "xhigh", wantBudget: 32768, wantMaxTokens: 33768},
-		{name: "xhigh 32000 is raised", effort: "xhigh", maxOutput: intPtr(32000), wantBudget: 32768, wantMaxTokens: 33768},
+		{name: "xhigh 32000 is honored", effort: "xhigh", maxOutput: intPtr(32000), wantBudget: 31000, wantMaxTokens: 32000},
 		{name: "xhigh 64000 already fits", effort: "xhigh", maxOutput: intPtr(64000), wantBudget: 32768, wantMaxTokens: 64000},
+		{name: "minimum explicit limit", effort: "high", maxOutput: intPtr(1025), wantBudget: 1024, wantMaxTokens: 1025},
 		{name: "max default is raised", effort: "max", wantBudget: 32768, wantMaxTokens: 33768},
 	}
 	for _, tt := range tests {
@@ -63,13 +64,9 @@ func TestResponsesToAnthropicRequestLeavesMaxTokensWithoutEnabledThinking(t *tes
 	require.Equal(t, 8192, noReasoning.MaxTokens)
 }
 
-func TestEnsureMaxTokensAboveThinkingBudgetIgnoresNonEnabledThinking(t *testing.T) {
-	adaptive := &AnthropicRequest{MaxTokens: 8192, Thinking: &AnthropicThinking{Type: "adaptive", BudgetTokens: 10240}}
-	ensureMaxTokensAboveThinkingBudget(adaptive)
-	require.Equal(t, 8192, adaptive.MaxTokens)
-
-	ensureMaxTokensAboveThinkingBudget(nil)
-	noThinking := &AnthropicRequest{MaxTokens: 100}
-	ensureMaxTokensAboveThinkingBudget(noThinking)
-	require.Equal(t, 100, noThinking.MaxTokens)
+func TestResponsesToAnthropicRejectsImpossibleLimit(t *testing.T) {
+	for _, limit := range []int{-1, 0, 512, 1024} {
+		_, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: "claude-opus-4-6", Input: json.RawMessage(`"hi"`), MaxOutputTokens: &limit, Reasoning: &ResponsesReasoning{Effort: "high"}})
+		require.ErrorIs(t, err, ErrOutputTokenLimit)
+	}
 }

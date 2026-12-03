@@ -42,7 +42,7 @@ func (s *UpstreamBillingProbeService) RefreshAccountOpsBalance(ctx context.Conte
 			// The persisted failure is consumed on the subsequent read.
 			return out, nil
 		}
-		if result != nil && result.Success && result.Available && result.Persisted {
+		if result != nil && result.Success && result.Persisted {
 			latest, err := s.accountRepo.GetByID(ctx, accountID)
 			if err != nil {
 				return nil, err

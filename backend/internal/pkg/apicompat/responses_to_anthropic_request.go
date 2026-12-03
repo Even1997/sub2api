@@ -3,6 +3,7 @@ package apicompat
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -15,6 +16,8 @@ type ResponsesToAnthropicOptions struct {
 	// StrictMedia validates MIME and encoding for an actual Anthropic target.
 	// Leave false when these blocks are only an intermediate representation.
 	StrictMedia bool
+	// Gemini targets consume the thinking intent but have their own budget constraints.
+	GeminiTarget bool
 }
 
 // ResponsesToAnthropicRequest retains the permissive media carrier policy for
@@ -25,7 +28,7 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 }
 
 // ResponsesToAnthropicRequestWithOptions converts a request with an explicit
-// target media policy; all other request conversion semantics are shared.
+// target policy for media and thinking budgets.
 func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts ResponsesToAnthropicOptions) (*AnthropicRequest, error) {
 	isOpus55 := claude.IsOpus55(req.Model)
 	isSonnet55 := claude.IsSonnet55(req.Model)
@@ -50,12 +53,12 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 	}
 
 	// max_output_tokens → max_tokens
-	if req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0 {
+	out.MaxTokens = 8192
+	if req.MaxOutputTokens != nil {
+		if *req.MaxOutputTokens <= 0 {
+			return nil, fmt.Errorf("%w: must be positive", ErrOutputTokenLimit)
+		}
 		out.MaxTokens = *req.MaxOutputTokens
-	}
-	if out.MaxTokens == 0 {
-		// Anthropic requires max_tokens; default to a sensible value.
-		out.MaxTokens = 8192
 	}
 
 	// Convert tools
@@ -160,29 +163,26 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 			}
 		}
 	}
-	ensureMaxTokensAboveThinkingBudget(out)
-
+	// Only the default ceiling may grow. For an explicit ceiling, leave
+	// room for output and respect Anthropic's 1024-token thinking minimum.
+	if t := out.Thinking; t != nil && t.Type == "enabled" && out.MaxTokens <= t.BudgetTokens {
+		const padding = 1000
+		if req.MaxOutputTokens == nil {
+			out.MaxTokens = t.BudgetTokens + padding
+		} else if opts.GeminiTarget {
+			// Keep both the client ceiling and the intent for the Gemini converter.
+			return out, nil
+		} else if out.MaxTokens <= 1024 {
+			return nil, fmt.Errorf("%w: enabled thinking requires at least 1025 tokens", ErrOutputTokenLimit)
+		} else {
+			t.BudgetTokens = max(1024, out.MaxTokens-padding)
+		}
+	}
 	return out, nil
 }
 
-// thinkingBudgetMaxTokensPadding is the room left above budget_tokens when
-// max_tokens has to be raised; same value as antigravity.MaxTokensBudgetPadding.
-const thinkingBudgetMaxTokensPadding = 1000
-
-// ensureMaxTokensAboveThinkingBudget keeps an enabled thinking budget valid.
-// Anthropic requires max_tokens > thinking.budget_tokens, but the effort-derived
-// budget (high 10240, max 32768) is larger than the 8192 default used when the
-// Responses request carries no max_output_tokens, and Codex never sends one,
-// so every effort above medium was rejected with a 400. Raise max_tokens the
-// same way the Antigravity transformer does (ensureMaxTokensGreaterThanBudget).
-func ensureMaxTokensAboveThinkingBudget(out *AnthropicRequest) {
-	if out == nil || out.Thinking == nil || out.Thinking.Type != "enabled" {
-		return
-	}
-	if budget := out.Thinking.BudgetTokens; budget > 0 && out.MaxTokens <= budget {
-		out.MaxTokens = budget + thinkingBudgetMaxTokensPadding
-	}
-}
+// ErrOutputTokenLimit identifies a client limit that cannot be honored.
+var ErrOutputTokenLimit = errors.New("invalid output token limit")
 
 // defaultThinkingBudget returns a sensible thinking budget based on effort level.
 func defaultThinkingBudget(effort string) int {

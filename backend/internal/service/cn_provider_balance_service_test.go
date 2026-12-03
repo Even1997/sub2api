@@ -95,6 +95,25 @@ func TestCNProviderBalanceService_RequiresGuardedObservationRepository(t *testin
 	require.Zero(t, repo.writes, "never fall back to an unguarded snapshot merge")
 }
 
+type cnFailedClockRepo struct{ *cnBalanceProbeRepo }
+
+func (*cnFailedClockRepo) CNBalanceObservationTime(context.Context) (time.Time, error) {
+	return time.Time{}, errors.New("clock unavailable")
+}
+
+func TestCNProviderBalanceService_ClockFailureCannotPublish(t *testing.T) {
+	a := newDeepSeekBalanceProbeAccount()
+	a.Credentials["base_url"] = DefaultDeepseekBaseURL
+	repo := &cnFailedClockRepo{&cnBalanceProbeRepo{account: a}}
+	upstream := &cnBalanceResponseUpstream{statusCode: 200, body: `{"is_available":false,"balance_infos":[{"currency":"CNY","total_balance":"0"}]}`}
+	svc := NewCNProviderBalanceService(repo, nil, upstream, nil)
+	result, err := svc.QueryBalance(context.Background(), a.ID)
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	require.False(t, result.Persisted)
+	require.Empty(t, repo.extraWrites)
+}
+
 func newDeepSeekBalanceProbeAccount() *Account {
 	return &Account{
 		ID:       42,

@@ -452,6 +452,49 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 		return lastTurnReasoning
 	}
 
+	// Tool calls attach directly to the last assistant message. Keep its text
+	// unencoded while more fragments can arrive; encode once at the role boundary.
+	var joinedText, joinedReasoning strings.Builder
+	flushText := func() {
+		if joinedText.Len() > 0 {
+			messages[len(messages)-1].Content, _ = json.Marshal(joinedText.String())
+			joinedText.Reset()
+		}
+		joinedReasoning.Reset()
+	}
+	appendMessage := func(msg ChatMessage) {
+		n := len(messages)
+		if msg.Role != "assistant" || n == 0 || messages[n-1].Role != "assistant" {
+			flushText()
+			messages = append(messages, msg)
+			return
+		}
+		prev := &messages[n-1]
+		if text := chatMessageContentText(msg.Content); text != "" {
+			if joinedText.Len() == 0 {
+				joinedText.WriteString(chatMessageContentText(prev.Content))
+			}
+			if joinedText.Len() == 0 {
+				prev.Content = msg.Content // Preserve a single structured fragment.
+			} else {
+				joinedText.WriteString("\n\n")
+				joinedText.WriteString(text)
+			}
+		}
+		if reason := msg.ReasoningContent; reason != "" && reason != prev.ReasoningContent {
+			if prev.ReasoningContent == "" {
+				prev.ReasoningContent = reason
+			} else {
+				if joinedReasoning.Len() == 0 {
+					joinedReasoning.WriteString(prev.ReasoningContent)
+				}
+				joinedReasoning.WriteString("\n\n")
+				joinedReasoning.WriteString(reason)
+				prev.ReasoningContent = joinedReasoning.String()
+			}
+		}
+	}
+
 	for _, raw := range rawItems {
 		raw = bytesTrimSpace(raw)
 		if len(raw) == 0 || string(raw) == "null" {
@@ -463,7 +506,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			var text string
 			if textErr := json.Unmarshal(raw, &text); textErr == nil {
 				content, _ := json.Marshal(text)
-				messages = append(messages, ChatMessage{Role: "user", Content: content})
+				appendMessage(ChatMessage{Role: "user", Content: content})
 				pendingReasoning = ""
 				lastTurnReasoning = ""
 				continue
@@ -598,7 +641,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 				}
 			}
 			content, _ := json.Marshal(outputText)
-			messages = append(messages, ChatMessage{
+			appendMessage(ChatMessage{
 				Role:       "tool",
 				ToolCallID: callID,
 				Content:    content,
@@ -616,13 +659,13 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 				continue
 			}
 			content, _ := json.Marshal(text)
-			messages = append(messages, ChatMessage{Role: "user", Content: content})
+			appendMessage(ChatMessage{Role: "user", Content: content})
 			pendingReasoning = ""
 			lastTurnReasoning = ""
 			continue
 		case "input_text", "text":
 			content, _ := json.Marshal(rawString(item["text"]))
-			messages = append(messages, ChatMessage{Role: "user", Content: content})
+			appendMessage(ChatMessage{Role: "user", Content: content})
 			pendingReasoning = ""
 			lastTurnReasoning = ""
 			continue
@@ -631,7 +674,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			if err != nil {
 				return nil, nil, err
 			}
-			messages = append(messages, ChatMessage{Role: "user", Content: content})
+			appendMessage(ChatMessage{Role: "user", Content: content})
 			pendingReasoning = ""
 			lastTurnReasoning = ""
 			continue
@@ -668,52 +711,15 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 		// ReasoningContent when it is still empty.
 		if role == "assistant" {
 			msg.ReasoningContent = reasoningForAssistant()
-			pendingReasoning = ""
 		} else {
-			pendingReasoning = ""
 			lastTurnReasoning = ""
 		}
-		if role == "assistant" {
-			messages = appendAssistantMessage(messages, msg)
-		} else {
-			messages = append(messages, msg)
-		}
+		pendingReasoning = ""
+		appendMessage(msg)
 	}
 
+	flushText()
 	return messages, mediaByCallID, nil
-}
-
-// appendAssistantMessage merges consecutive assistant items into one message.
-// Codex can put a commentary message after a function_call but before that
-// call's output. Keeping it separate makes normalizeChatMessagesWithToolOutputMedia
-// move the tool reply ahead of the text and leave an assistant message last,
-// which Gemini AI Studio rejects with "Requests ending with a model turn are
-// not supported."
-func appendAssistantMessage(messages []ChatMessage, msg ChatMessage) []ChatMessage {
-	if len(messages) == 0 || messages[len(messages)-1].Role != "assistant" {
-		return append(messages, msg)
-	}
-
-	prev := &messages[len(messages)-1]
-	if !isBlankChatContent(msg.Content) {
-		if isBlankChatContent(prev.Content) {
-			prev.Content = msg.Content
-		} else {
-			joined, _ := json.Marshal(chatMessageContentText(prev.Content) + "\n\n" + chatMessageContentText(msg.Content))
-			prev.Content = joined
-		}
-	}
-	if len(msg.ToolCalls) > 0 {
-		prev.ToolCalls = append(prev.ToolCalls, msg.ToolCalls...)
-	}
-	if msg.ReasoningContent != "" {
-		if prev.ReasoningContent == "" {
-			prev.ReasoningContent = msg.ReasoningContent
-		} else if prev.ReasoningContent != msg.ReasoningContent {
-			prev.ReasoningContent += "\n\n" + msg.ReasoningContent
-		}
-	}
-	return messages
 }
 
 // AgentMessageText concatenates agent_message text and plaintext encrypted_content

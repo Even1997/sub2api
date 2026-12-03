@@ -124,6 +124,16 @@ func (s *CNProviderBalanceService) QueryBalanceForAccount(ctx context.Context, a
 
 func (s *CNProviderBalanceService) queryBalanceForAccount(ctx context.Context, account *Account) (out *CNProviderBalanceResult, queryErr error) {
 	eligible := cnBalanceObservationEligible(account)
+	// Order attempts before network I/O, even if the older response arrives last.
+	var observed time.Time
+	if writer, ok := s.accountRepo.(cnBalanceSnapshotWriter); eligible && ok {
+		at, err := writer.CNBalanceObservationTime(ctx)
+		if err != nil {
+			slog.Warn("cn_balance_clock_failed", "account_id", account.ID, "error", err)
+		} else {
+			observed = at
+		}
+	}
 	defer func() {
 		if eligible && (queryErr != nil || out == nil || !out.Success) {
 			// Do not overwrite the historical amount on failure, but invalidate its
@@ -131,7 +141,7 @@ func (s *CNProviderBalanceService) queryBalanceForAccount(ctx context.Context, a
 			updates := map[string]any{}
 			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			if _, err := s.persistCNBalanceSnapshot(persistCtx, account, nil, updates); err != nil {
+			if _, err := s.persistCNBalanceSnapshot(persistCtx, account, observed, nil, updates); err != nil {
 				slog.Warn("cn_balance_observation_persist_failed", "account_id", account.ID, "error", err)
 			}
 		}
@@ -253,7 +263,7 @@ func (s *CNProviderBalanceService) queryBalanceForAccount(ctx context.Context, a
 	result.Success = true
 
 	updates := cnBalanceExtraUpdates(provider, result, now)
-	if persisted, err := s.persistCNBalanceSnapshot(ctx, account, result, updates); err != nil {
+	if persisted, err := s.persistCNBalanceSnapshot(ctx, account, observed, result, updates); err != nil {
 		slog.Warn("cn_balance_persist_failed", "account_id", account.ID, "provider", provider, "error", err)
 	} else {
 		result.Persisted = persisted

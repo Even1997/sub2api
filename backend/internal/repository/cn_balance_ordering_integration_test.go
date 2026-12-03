@@ -23,25 +23,21 @@ type cnGuardedWriter interface {
 	UpdateCNBalanceSnapshot(context.Context, *service.Account, time.Time, map[string]any) (bool, error)
 }
 
-type cnWriteBarrier struct {
-	service.AccountRepository
-	cnGuardedWriter
-	entered chan time.Time
+// Pause the old response inside HTTP, before the service can persist it.
+type cnSlowHTTP struct {
+	cnOrderingHTTP
+	entered chan struct{}
 	release chan struct{}
 }
 
-func (r *cnWriteBarrier) UpdateCNBalanceSnapshot(ctx context.Context, a *service.Account, at time.Time, updates map[string]any) (bool, error) {
+func (u cnSlowHTTP) Do(r *http.Request, p string, id int64, n int) (*http.Response, error) {
+	close(u.entered)
 	select {
-	case r.entered <- at:
-	case <-ctx.Done():
-		return false, ctx.Err()
+	case <-u.release:
+		return u.cnOrderingHTTP.Do(r, p, id, n)
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
 	}
-	select {
-	case <-r.release:
-	case <-ctx.Done():
-		return false, ctx.Err()
-	}
-	return r.cnGuardedWriter.UpdateCNBalanceSnapshot(ctx, a, at, updates)
 }
 
 type cnOrderingHTTP struct {
@@ -62,14 +58,15 @@ func (u cnOrderingHTTP) DoWithTLS(r *http.Request, p string, id int64, n int, _ 
 
 func TestCNBalanceCrossReplicaObservationAdmission(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		old, newer     float64
-		failed, rotate bool
+		name                      string
+		old, newer                float64
+		failed, rotate, oldFailed bool
 	}{
-		{"new failure fences old healthy", 100, 0, true, false},
-		{"new healthy fences old low", 0, 100, false, false},
-		{"new low fences old healthy", 100, 0, false, false},
-		{"credential swap fences old identity", 100, 2, false, true},
+		{"late old failure cannot invalidate new low", 100, 0, false, false, true},
+		{"new failure fences old healthy", 100, 0, true, false, false},
+		{"new healthy fences old low", 0, 100, false, false, false},
+		{"new low fences old healthy", 100, 0, false, false, false},
+		{"credential swap fences old identity", 100, 2, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -92,18 +89,21 @@ func TestCNBalanceCrossReplicaObservationAdmission(t *testing.T) {
 			initial, err := repoB.GetByID(ctx, entity.ID)
 			require.NoError(t, err)
 			require.NoError(t, ops.ObserveThresholdForTesting(ctx, initial, "balance_threshold", time.Now()))
-			barrier := &cnWriteBarrier{AccountRepository: repoA, cnGuardedWriter: repoA.(cnGuardedWriter), entered: make(chan time.Time, 1), release: make(chan struct{}, 1)}
-			defer close(barrier.release)
-			older := service.NewCNProviderBalanceService(barrier, nil, cnOrderingHTTP{200, tc.old}, nil)
+			oldStatus := http.StatusOK
+			if tc.oldFailed {
+				oldStatus = http.StatusServiceUnavailable
+			}
+			slow := cnSlowHTTP{cnOrderingHTTP{oldStatus, tc.old}, make(chan struct{}), make(chan struct{}, 1)}
+			defer close(slow.release)
+			older := service.NewCNProviderBalanceService(repoA, nil, slow, nil)
 			type result struct {
 				value *service.CNProviderBalanceResult
 				err   error
 			}
 			done := make(chan result, 1)
 			go func() { v, e := older.QueryBalance(ctx, entity.ID); done <- result{v, e} }()
-			var oldTime time.Time
 			select {
-			case oldTime = <-barrier.entered:
+			case <-slow.entered:
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
@@ -127,7 +127,6 @@ func TestCNBalanceCrossReplicaObservationAdmission(t *testing.T) {
 			observation := before.Extra["deepseek_balance_observation"].(map[string]any)
 			newTime, err := time.Parse(time.RFC3339Nano, observation["observed_at"].(string))
 			require.NoError(t, err)
-			require.True(t, newTime.After(oldTime))
 			if tc.rotate {
 				// Prove the identity predicate independently of the time predicate:
 				// even an apparently newer timestamp cannot admit the old key.
@@ -135,7 +134,7 @@ func TestCNBalanceCrossReplicaObservationAdmission(t *testing.T) {
 				require.NoError(t, err)
 				require.False(t, applied)
 			}
-			barrier.release <- struct{}{}
+			slow.release <- struct{}{}
 			select {
 			case got := <-done:
 				require.NoError(t, got.err)

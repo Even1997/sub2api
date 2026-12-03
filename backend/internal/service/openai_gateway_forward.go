@@ -283,7 +283,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if normalized {
 		body = normalizedBody
 	}
-	legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
+	legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeResponsesLegacyIngress(body, func() int {
+		// Only legacy Chat-shaped input needs a floor. An Anthropic target must
+		// receive the client's exact ceiling before thinking-budget validation.
+		if s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, upstreamRoutingModel(account, body, "")) == APIProtocolAnthropic {
+			return 0
+		}
+		return configuredMinOutputTokens(s.cfg)
+	})
 	if legacyIngressErr != nil {
 		return nil, legacyIngressErr
 	}

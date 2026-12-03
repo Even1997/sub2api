@@ -2,6 +2,8 @@ package apicompat
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -223,4 +225,40 @@ func TestGolden_AssistantCommentaryBeforeAndAfterFunctionCall(t *testing.T) {
 	require.Equal(t, "assistant", asst.Role)
 	require.Len(t, asst.ToolCalls, 1)
 	require.Equal(t, "before\n\nafter", chatMessageContentText(asst.Content))
+}
+
+func TestAssistantFragmentRunKeepsToolAndReasoningBoundaries(t *testing.T) {
+	items := []string{`{"type":"reasoning","summary":[{"text":"first"}]}`}
+	var parts []string
+	for i := range 128 {
+		if i == 64 {
+			items = append(items, `{"type":"function_call","name":"lookup","call_id":"c","arguments":"{}"}`)
+		}
+		part := fmt.Sprintf("line %d", i)
+		parts = append(parts, part)
+		items = append(items, fmt.Sprintf(`{"role":"assistant","content":%q}`, part))
+	}
+	items = append(items, `{"type":"reasoning","summary":[{"text":"second"}]}`, `{"role":"assistant","content":"end"}`, `{"type":"function_call_output","call_id":"c","output":"ok"}`, `{"role":"user","content":"next"}`, `{"role":"assistant","content":"new turn"}`)
+	msgs := convertGolden(t, "["+strings.Join(items, ",")+"]")
+	assertChatInvariants(t, msgs)
+	require.Len(t, msgs, 5)
+	require.Equal(t, strings.Join(append(parts, "end"), "\n\n"), chatMessageContentText(msgs[1].Content))
+	require.Equal(t, "first\n\nsecond", msgs[1].ReasoningContent)
+	require.Equal(t, "c", msgs[2].ToolCallID)
+	require.Empty(t, msgs[4].ReasoningContent)
+}
+
+func BenchmarkAssistantHistoryConversion(b *testing.B) {
+	for _, n := range []int{32, 128} {
+		item := `{"role":"assistant","content":"` + strings.Repeat("x", 128) + `"},`
+		req := &ResponsesRequest{Model: "fixture", Input: json.RawMessage("[" + strings.Repeat(item, n) + `{"role":"user","content":"continue"}]`)}
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := ResponsesToChatCompletionsRequest(req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

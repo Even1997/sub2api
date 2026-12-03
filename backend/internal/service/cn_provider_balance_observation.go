@@ -19,7 +19,7 @@ type cnBalanceSnapshotWriter interface {
 	UpdateCNBalanceSnapshot(context.Context, *Account, time.Time, map[string]any) (bool, error)
 }
 
-func (s *CNProviderBalanceService) persistCNBalanceSnapshot(ctx context.Context, a *Account, result *CNProviderBalanceResult, updates map[string]any) (bool, error) {
+func (s *CNProviderBalanceService) persistCNBalanceSnapshot(ctx context.Context, a *Account, observed time.Time, result *CNProviderBalanceResult, updates map[string]any) (bool, error) {
 	if !cnBalanceObservationEligible(a) {
 		err := s.accountRepo.UpdateExtra(ctx, a.ID, updates)
 		return err == nil, err
@@ -28,9 +28,8 @@ func (s *CNProviderBalanceService) persistCNBalanceSnapshot(ctx context.Context,
 	if !ok {
 		return false, errors.New("CN balance repository does not support guarded observations")
 	}
-	observed, err := writer.CNBalanceObservationTime(ctx)
-	if err != nil {
-		return false, err
+	if observed.IsZero() {
+		return false, errors.New("missing CN balance observation start time")
 	}
 	updates[cnExtraKey(a.Platform, cnBalanceExtraSuffixObservation)] = s.balanceObservation(a, result, observed)
 	return writer.UpdateCNBalanceSnapshot(ctx, a, observed, updates)
@@ -93,7 +92,8 @@ func opsCNBalanceAccount(a *Account, now time.Time) (AccountOpsBalanceAccount, b
 	}
 	item := AccountOpsBalanceAccount{AccountID: a.ID, AccountName: a.Name, Platform: a.Platform, Type: a.Type,
 		Unit: o.Currency, BalanceStatus: "unknown", ReceivedAt: &o.ObservedAt, UsageWindows: []AccountOpsUsageWindow{}}
-	if o.Status == "failed" || (o.Status == "ok" && !o.Available) {
+	// DeepSeek is_available describes spending ability; a zero balance is still a valid reading.
+	if o.Status == "failed" {
 		item.BalanceStatus = "failed"
 		return item, true
 	}
