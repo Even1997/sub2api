@@ -87,6 +87,8 @@ jobs:
           retention-days: 1
 
   build-reauth-runtime:
+    # v2.27.0 ships the gateway only.
+    if: (inputs.tag || github.ref_name) != 'v2.27.0'
     needs: update-version
     strategy:
       fail-fast: false
@@ -130,6 +132,10 @@ jobs:
 
   release:
     needs: [update-version, build-frontend, build-reauth-runtime]
+    if: >-
+      !cancelled() && needs.update-version.result == 'success' && needs.build-frontend.result == 'success' &&
+      (needs.build-reauth-runtime.result == 'success' ||
+      ((inputs.tag || github.ref_name) == 'v2.27.0' && needs.build-reauth-runtime.result == 'skipped'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -230,6 +236,7 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || 'skip' }}
 
       - name: Download re-login runtime artifacts
+        if: needs.build-reauth-runtime.result == 'success'
         uses: actions/download-artifact@v8
         with:
           pattern: reauth-runtime-*
@@ -237,6 +244,7 @@ jobs:
           merge-multiple: true
 
       - name: Publish verified re-login runtimes
+        if: needs.build-reauth-runtime.result == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
