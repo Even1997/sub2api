@@ -142,3 +142,9 @@ func TestScopedAdminGroupModelsAreExplicitAndScoped(t *testing.T) {
 	require.False(t, RouteAllowed(p, "DELETE", "/api/v1/admin/groups/:id"))
 	require.Error(t, ValidatePolicy(Policy{GlobalPermissions: []string{"groups.models.write"}}))
 }
+
+func TestBatchPlatformQuotaRequiresQuotaRead(t *testing.T) {
+	path := "/api/v1/admin/users/platform-quotas/batch"
+	require.False(t, RouteAllowed(Policy{GlobalPermissions: []string{"users.read"}}, "GET", path))
+	require.True(t, RouteAllowed(Policy{GlobalPermissions: []string{"users.quotas.read"}}, "GET", path))
+}

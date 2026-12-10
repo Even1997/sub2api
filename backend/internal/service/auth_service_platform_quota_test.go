@@ -233,3 +233,7 @@ func TestResolveSignupGrantPlan_DisabledAuthSourceStillCarriesGlobalQuota(t *tes
 		t.Error("P1 violated: disabled auth source path dropped global platform quota")
 	}
 }
+
+func (f *fakeInsertRecorder) ListByUsers(context.Context, []int64) ([]UserPlatformQuotaRecord, error) {
+	panic("unexpected batch quota read")
+}

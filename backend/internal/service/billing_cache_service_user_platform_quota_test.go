@@ -830,3 +830,7 @@ func TestHasUserPlatformQuotaLimit(t *testing.T) {
 		})
 	}
 }
+
+func (f *fakeQuotaRepo) ListByUsers(context.Context, []int64) ([]UserPlatformQuotaRecord, error) {
+	panic("unexpected batch quota read")
+}

@@ -92,3 +92,7 @@ func TestGenericAdapter_ResetExpiredWindow_PropagatesError(t *testing.T) {
 		t.Errorf("expected %v, got %v", wantErr, err)
 	}
 }
+
+func (f *fakeRepoForAdapter) ListByUsers(context.Context, []int64) ([]UserPlatformQuotaRecord, error) {
+	panic("unexpected batch quota read")
+}

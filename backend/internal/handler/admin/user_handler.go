@@ -727,6 +727,41 @@ func (h *UserHandler) BatchUpdateLimits(c *gin.Context) {
 	response.Success(c, gin.H{"affected": affected})
 }
 
+// GetBatchUserPlatformQuotas reads one bounded slice of the admin list without
+// issuing a user-existence lookup or a quota query per row.
+func (h *UserHandler) GetBatchUserPlatformQuotas(c *gin.Context) {
+	raw := c.Query("ids")
+	if raw == "" || len(raw) > 2000 || strings.Count(raw, ",") >= 100 {
+		response.BadRequest(c, "expected 1 to 100 user ids")
+		return
+	}
+	var ids []int64
+	out := make(map[int64][]map[string]any)
+	for _, part := range strings.Split(raw, ",") {
+		id, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || id <= 0 {
+			response.BadRequest(c, "invalid user id")
+			return
+		}
+		if _, ok := out[id]; !ok {
+			ids = append(ids, id)
+			out[id] = []map[string]any{}
+		}
+	}
+	if h.userPlatformQuotaRepo != nil {
+		rows, err := h.userPlatformQuotaRepo.ListByUsers(c.Request.Context(), ids)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		now := time.Now().UTC()
+		for _, r := range rows {
+			out[r.UserID] = append(out[r.UserID], quotaview.LazyZeroQuotaForResponse(r, now, true))
+		}
+	}
+	response.Success(c, out)
+}
+
 // GetUserPlatformQuotas GET /admin/users/:id/platform-quotas
 // admin 视角：D14 lazy 归零 + 暴露 *_window_start 调试字段
 func (h *UserHandler) GetUserPlatformQuotas(c *gin.Context) {

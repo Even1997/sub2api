@@ -178,15 +178,16 @@ export type BalanceUpdate = Pick<AdminUser, 'id'> & Partial<Pick<AdminUser, 'bal
 export async function updateBalance(
   id: number,
   balance: number,
-  operation: 'set' | 'add' | 'subtract' = 'set',
-  notes?: string
+  operation: 'set' | 'add' | 'subtract',
+  notes: string,
+  operationKey: string
 ): Promise<BalanceUpdate> {
-  const { data } = await apiClient.post<BalanceUpdate>(`/admin/users/${id}/balance`, {
+  const { data, headers } = await apiClient.post<BalanceUpdate>(`/admin/users/${id}/balance`, {
     balance,
     operation,
     notes: notes || ''
-  })
-  return data
+  }, { headers: { 'Idempotency-Key': operationKey } })
+  return headers['x-idempotency-replayed'] === 'true' ? { id } : data
 }
 
 /**
@@ -379,9 +380,14 @@ export interface PlatformQuotasResponse {
   platform_quotas: PlatformQuotaItem[]
 }
 
-/**
- * Get user's platform quotas
- */
+/** Load the quota column for up to 100 users on the current page. */
+export async function getBatchPlatformQuotas(ids: number[], signal?: AbortSignal): Promise<Record<number, PlatformQuotaItem[]>> {
+  const { data } = await apiClient.get<Record<number, PlatformQuotaItem[]>>('/admin/users/platform-quotas/batch', {
+    params: { ids: ids.join(',') }, signal
+  })
+  return data
+}
+
 export async function getPlatformQuotas(id: number): Promise<PlatformQuotasResponse> {
   const { data } = await apiClient.get<PlatformQuotasResponse>(
     `/admin/users/${id}/platform-quotas`
@@ -434,6 +440,7 @@ export const usersAPI = {
   replaceGroup,
   bindUserAuthIdentity,
   getPlatformQuotas,
+  getBatchPlatformQuotas,
   updatePlatformQuotas,
   resetPlatformQuotaWindow,
 }

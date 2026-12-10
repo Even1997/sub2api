@@ -39,6 +39,37 @@ describe('balance operation', () => {
     expect(w.emitted('success')).toEqual([[{ id: 1 }]])
     expect(w.emitted('close')).toBeUndefined()
   })
+  it('keeps a reopened dialog for the same user open when the first request finishes', async () => {
+    const user = { id: 1, email: 'a@example.com', balance: 5 } as AdminUser
+    let finish!: (user: AdminUser) => void
+    mocks.updateBalance.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const w = mount(UserBalanceModal, { props: { show: true, operation: 'add', user },
+      global: { stubs: { BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' } } } })
+    await w.get('input').setValue('1')
+    await w.get('form').trigger('submit')
+    await w.setProps({ show: false })
+    await w.setProps({ show: true })
+    finish({ ...user, balance: 6 })
+    await flushPromises()
+    expect(w.emitted('success')).toEqual([[{ id: 1 }]])
+    expect(w.emitted('close')).toBeUndefined()
+  })
+
+  it('reuses a key after an uncertain result and rotates it for a changed amount', async () => {
+    mocks.updateBalance.mockRejectedValue(new Error('response lost'))
+    const user = { id: 1, email: 'a@example.com', balance: 5 } as AdminUser
+    const w = mount(UserBalanceModal, { props: { show: true, operation: 'add', user },
+      global: { stubs: { BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' } } } })
+    for (const amount of ['1', '1', '2']) {
+      await w.get('input').setValue(amount)
+      await w.get('form').trigger('submit')
+      await flushPromises()
+    }
+    const [first, retry, changed] = mocks.updateBalance.mock.calls.map(args => args[4])
+    expect(first).toBeTruthy()
+    expect(retry).toBe(first)
+    expect(changed).not.toBe(first)
+  })
   it.each([
     [{ message: 'User balance changed; retry' }, 'User balance changed; retry'],
     [{ response: { data: { detail: 'Legacy detail' } } }, 'Legacy detail'],

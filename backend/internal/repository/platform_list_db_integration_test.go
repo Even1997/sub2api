@@ -141,3 +141,27 @@ func TestCompositeModelRouteRepository_RejectsUnregisteredTargetPlatform(t *test
 	require.Len(t, routes, 1)
 	require.Equal(t, service.PlatformZhipu, routes[0].TargetPlatform)
 }
+
+func TestPlatformQuotaBatchIsPageScoped(t *testing.T) {
+	tx := testEntTx(t)
+	ctx := dbent.NewTxContext(t.Context(), tx)
+	client := tx.Client()
+	repo := NewUserPlatformQuotaRepository(client)
+	ids := make([]int64, 4)
+	for i := range ids {
+		ids[i] = mustCreateUserForQuota(t, client)
+	}
+	limit := 5.0
+	for _, id := range ids {
+		require.NoError(t, repo.UpsertForUser(ctx, id, []UserPlatformQuotaRecord{{UserID: id, Platform: service.PlatformOpenAI, DailyLimitUSD: &limit}}))
+	}
+	_, err := client.ExecContext(ctx, "UPDATE users SET deleted_at=NOW() WHERE id=$1", ids[1])
+	require.NoError(t, err)
+	require.NoError(t, repo.UpsertForUser(ctx, ids[2], nil))
+	rows, err := repo.ListByUsers(ctx, ids[:3])
+	require.NoError(t, err)
+	one, err := repo.ListByUser(ctx, ids[0])
+	require.NoError(t, err)
+	require.Len(t, one, 1)
+	require.Equal(t, one, rows)
+}

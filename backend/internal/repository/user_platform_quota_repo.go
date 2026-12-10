@@ -11,6 +11,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/userplatformquota"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/lib/pq"
 )
 
 // UserPlatformQuotaRecord 是 repository 层的传输结构体，
@@ -62,6 +63,7 @@ type UserPlatformQuotaRepository interface {
 	GetByUserPlatform(ctx context.Context, userID int64, platform string) (*UserPlatformQuotaRecord, error)
 	// ListByUser 查询用户的所有平台配额记录（排除软删除）。
 	ListByUser(ctx context.Context, userID int64) ([]UserPlatformQuotaRecord, error)
+	ListByUsers(ctx context.Context, ids []int64) ([]UserPlatformQuotaRecord, error)
 	// IncrementUsageWithReset 原子地累加用量，若窗口已过期则先重置再累加；记录不存在时不建行、直接返回 nil。
 	IncrementUsageWithReset(ctx context.Context, userID int64, platform string, cost float64, now time.Time) error
 	// ResetExpiredWindow 重置指定窗口（daily/weekly/monthly）的用量与起始时间。
@@ -147,6 +149,20 @@ func (r *userPlatformQuotaRepository) readEffective(ctx context.Context, userID 
 		query += " AND platform=$2"
 		args = append(args, platform)
 	}
+	return queryEffectiveQuotas(ctx, client, query, args...)
+}
+
+// ListByUsers returns quota rows only for live users in the requested page.
+func (r *userPlatformQuotaRepository) ListByUsers(ctx context.Context, ids []int64) ([]UserPlatformQuotaRecord, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return queryEffectiveQuotas(ctx, clientFromContext(ctx, r.client), "SELECT "+effectivePlatformQuotaColumns+
+		" FROM usage_platform_quota_effective q WHERE q.user_id = ANY($1::bigint[]) AND q.deleted_at IS NULL"+
+		" AND EXISTS (SELECT 1 FROM users u WHERE u.id=q.user_id AND u.deleted_at IS NULL)", pq.Array(ids))
+}
+
+func queryEffectiveQuotas(ctx context.Context, client *dbent.Client, query string, args ...any) ([]UserPlatformQuotaRecord, error) {
 	rows, err := client.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

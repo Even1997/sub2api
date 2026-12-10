@@ -37,7 +37,14 @@ const props = defineProps<{ show: boolean, user: AdminUser | null, operation: 'a
 const emit = defineEmits<{ close: []; success: [update: BalanceUpdate] }>(); const { t } = useI18n(); const appStore = useAppStore()
 
 const submitting = ref(false); const form = reactive({ amount: 0, notes: '' })
-watch(() => props.show, (v) => { if(v) { form.amount = 0; form.notes = '' } })
+let attempt: { signature: string, key: string } | undefined
+let dialogGeneration = 0
+watch([() => props.show, () => props.user?.id, () => props.operation], () => {
+  dialogGeneration++
+  attempt = undefined
+  form.amount = 0
+  form.notes = ''
+})
 
 // 格式化余额：显示完整精度，去除尾部多余的0
 const formatBalance = (value: number) => {
@@ -66,7 +73,7 @@ const calculateNewBalance = () => {
 }
 const handleBalanceSubmit = async () => {
   if (!props.user || submitting.value) return
-  if (!form.amount || form.amount <= 0) {
+  if (!Number.isFinite(form.amount) || form.amount <= 0) {
     appStore.showError(t('admin.users.amountRequired'))
     return
   }
@@ -79,10 +86,17 @@ const handleBalanceSubmit = async () => {
   const operation = props.operation
   submitting.value = true
   try {
-    const update = await adminAPI.users.updateBalance(userID, form.amount, operation, form.notes)
+    const generation = dialogGeneration
+    const signature = JSON.stringify([userID, operation, form.amount, form.notes])
+    if (attempt?.signature !== signature) {
+      const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+      attempt = { signature, key }
+    }
+    const update = await adminAPI.users.updateBalance(userID, form.amount, operation, form.notes, attempt.key)
+    if (dialogGeneration === generation) attempt = undefined
     appStore.showSuccess(t('common.success'))
-    emit('success', update?.id === userID ? update : { id: userID })
-    if (props.user?.id === userID && props.operation === operation) emit('close')
+    emit('success', dialogGeneration === generation && update?.id === userID ? update : { id: userID })
+    if (dialogGeneration === generation) emit('close')
   } catch (e: any) {
     console.error('Failed to update balance:', e)
     appStore.showError(e.response?.data?.detail || e.message || t('common.error'))

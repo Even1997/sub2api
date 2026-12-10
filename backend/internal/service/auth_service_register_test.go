@@ -1043,3 +1043,7 @@ func (s *emailCacheStub) IncrNotifyVerifyCodeAttempts(context.Context, string) (
 func (s *emailCacheStub) ConsumePasswordResetToken(context.Context, string, string) (bool, error) {
 	return false, nil
 }
+
+func (s *userPlatformQuotaRepoStub) ListByUsers(context.Context, []int64) ([]UserPlatformQuotaRecord, error) {
+	panic("unexpected batch quota read")
+}

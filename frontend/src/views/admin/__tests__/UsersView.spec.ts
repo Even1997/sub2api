@@ -9,6 +9,7 @@ enableAutoUnmount(afterEach)
 
 const {
   listUsers,
+  getBatchPlatformQuotas,
   deleteUser,
   showError,
   showSuccess,
@@ -18,6 +19,7 @@ const {
   getBatchUserAttributes
 } = vi.hoisted(() => ({
   listUsers: vi.fn(),
+  getBatchPlatformQuotas: vi.fn(),
   deleteUser: vi.fn(),
   showError: vi.fn(),
   showSuccess: vi.fn(),
@@ -31,6 +33,7 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     users: {
       list: listUsers,
+      getBatchPlatformQuotas,
       toggleStatus: vi.fn(),
       delete: deleteUser
     },
@@ -180,6 +183,7 @@ describe('admin UsersView', () => {
     vi.useRealTimers()
     localStorage.clear()
 
+    getBatchPlatformQuotas.mockReset().mockResolvedValue({})
     listUsers.mockReset()
     deleteUser.mockReset()
     showError.mockReset()
@@ -205,6 +209,18 @@ describe('admin UsersView', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
+  })
+
+  it('loads visible platform quotas once per 100 users on the current page', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('user-column-settings-version', '3')
+    localStorage.setItem('user-hidden-columns', '[]')
+    const ids = Array.from({ length: 101 }, (_, i) => i + 1)
+    listUsers.mockResolvedValueOnce({ items: ids.map(id => createAdminUser({ id })), total: 101, pages: 1 })
+    mountBulkDeleteView()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(getBatchPlatformQuotas.mock.calls.map(([batch]) => batch)).toEqual([ids.slice(0, 100), [101]])
   })
 
   it('updates the confirmed balance without reloading list-only data', async () => {

@@ -18,8 +18,10 @@ import (
 
 type fakeQuotaRepoForAdmin struct {
 	service.UserPlatformQuotaRepository
-	records []service.UserPlatformQuotaRecord
-	err     error
+	batchCalls int
+	ids        []int64
+	records    []service.UserPlatformQuotaRecord
+	err        error
 }
 
 func (f *fakeQuotaRepoForAdmin) ListByUser(_ context.Context, _ int64) ([]service.UserPlatformQuotaRecord, error) {
@@ -120,5 +122,36 @@ func TestAdminGetUserPlatformQuotas_UserNotFoundReturns404(t *testing.T) {
 	h.GetUserPlatformQuotas(c)
 	if w.Code != http.StatusNotFound {
 		t.Errorf("expected 404 for non-existent user, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func (f *fakeQuotaRepoForAdmin) ListByUsers(_ context.Context, ids []int64) ([]service.UserPlatformQuotaRecord, error) {
+	f.batchCalls++
+	f.ids = ids
+	return f.records, f.err
+}
+
+func TestBatchPlatformQuotasPage(t *testing.T) {
+	repo := &fakeQuotaRepoForAdmin{records: []service.UserPlatformQuotaRecord{{UserID: 2, Platform: "openai"}}}
+	h := &UserHandler{userPlatformQuotaRepo: repo}
+	for _, tc := range []struct {
+		ids    string
+		status int
+	}{
+		{"", 400}, {"1,0", 400}, {"2,x", 400}, {strings.Repeat("1,", 100) + "1", 400}, {"2,3,2", 200},
+	} {
+		w := httptest.NewRecorder()
+		c := newAdminQuotaTestContext(w)
+		c.Request.URL.RawQuery = "ids=" + tc.ids
+		h.GetBatchUserPlatformQuotas(c)
+		if w.Code != tc.status {
+			t.Fatalf("status %d: %s", w.Code, w.Body.String())
+		}
+		if w.Code == 200 && (!strings.Contains(w.Body.String(), `"3":[]`) || !strings.Contains(w.Body.String(), "openai")) {
+			t.Fatal(w.Body.String())
+		}
+	}
+	if repo.batchCalls != 1 || len(repo.ids) != 2 || repo.ids[0] != 2 || repo.ids[1] != 3 {
+		t.Fatalf("calls %d, ids %v", repo.batchCalls, repo.ids)
 	}
 }

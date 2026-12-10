@@ -61,6 +61,7 @@ type UserPlatformQuotaRepository interface {
 	IncrementUsageWithReset(ctx context.Context, userID int64, platform string, cost float64, now time.Time) error
 	// ListByUser 查询用户的所有平台配额记录。
 	ListByUser(ctx context.Context, userID int64) ([]UserPlatformQuotaRecord, error)
+	ListByUsers(ctx context.Context, ids []int64) ([]UserPlatformQuotaRecord, error)
 	// UpsertForUser 全量替换该用户所有平台限额配置（事务内）：
 	//   1. 软删除未在 records 中出现、或在 records 中但三档全空的所有 active 行
 	//   2. 对每条至少配置了一档限额的 record：UPDATE 已存在的 active 行；未命中时 INSERT

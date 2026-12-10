@@ -1396,8 +1396,8 @@ let secondaryDataSeq = 0
 
 const loadUsersSecondaryData = async (
   userIds: number[],
-  signal?: AbortSignal,
-  expectedSeq?: number
+  signal: AbortSignal | undefined,
+  expectedSeq: number
 ) => {
   if (userIds.length === 0) return
 
@@ -1409,7 +1409,7 @@ const loadUsersSecondaryData = async (
         try {
           const usageResponse = await adminAPI.dashboard.getBatchUsersUsage(userIds)
           if (signal?.aborted) return
-          if (typeof expectedSeq === 'number' && expectedSeq !== secondaryDataSeq) return
+          if (expectedSeq !== secondaryDataSeq) return
           usageStats.value = usageResponse.stats
         } catch (e) {
           if (signal?.aborted) return
@@ -1425,7 +1425,7 @@ const loadUsersSecondaryData = async (
         try {
           const attrResponse = await adminAPI.userAttributes.getBatchUserAttributes(userIds)
           if (signal?.aborted) return
-          if (typeof expectedSeq === 'number' && expectedSeq !== secondaryDataSeq) return
+          if (expectedSeq !== secondaryDataSeq) return
           userAttributeValues.value = attrResponse.attributes
         } catch (e) {
           if (signal?.aborted) return
@@ -1439,24 +1439,12 @@ const loadUsersSecondaryData = async (
     tasks.push(
       (async () => {
         try {
-          // 无批量端点：对当前页用户逐个拉取，分块并发（每批 6），批间检查中止条件，避免大 pageSize 时请求洪峰
-          const CHUNK = 6
-          for (let i = 0; i < userIds.length; i += CHUNK) {
-            if (signal?.aborted) return
-            if (typeof expectedSeq === 'number' && expectedSeq !== secondaryDataSeq) return
-            const chunk = userIds.slice(i, i + CHUNK)
-            const results = await Promise.allSettled(
-              chunk.map((id) => adminAPI.users.getPlatformQuotas(id))
-            )
-            if (signal?.aborted) return
-            if (typeof expectedSeq === 'number' && expectedSeq !== secondaryDataSeq) return
-            const merged = { ...platformQuotaStats.value }
-            results.forEach((r, idx) => {
-              if (r.status === 'fulfilled') {
-                merged[chunk[idx]] = r.value.platform_quotas || []
-              }
-            })
-            platformQuotaStats.value = merged
+          const batchSize = 100
+          for (let i = 0; i < userIds.length; i += batchSize) {
+            if (signal?.aborted || expectedSeq !== secondaryDataSeq) return
+            const quotas = await adminAPI.users.getBatchPlatformQuotas(userIds.slice(i, i + batchSize), signal)
+            if (signal?.aborted || expectedSeq !== secondaryDataSeq) return
+            Object.assign(platformQuotaStats.value, quotas)
           }
         } catch (e) {
           if (signal?.aborted) return
@@ -1475,7 +1463,7 @@ const refreshCurrentPageSecondaryData = () => {
   const userIds = users.value.map((u) => u.id)
   if (userIds.length === 0) return
   const seq = ++secondaryDataSeq
-  void loadUsersSecondaryData(userIds, undefined, seq)
+  void loadUsersSecondaryData(userIds, abortController?.signal, seq)
 }
 
 // Action Menu State
