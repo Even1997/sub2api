@@ -2569,40 +2569,6 @@ func loadAccountGroupAllowedModels(ctx context.Context, exec sqlExecutor, accoun
 	return out, rows.Err()
 }
 
-func loadAccountGroupsAllowedModels(ctx context.Context, exec sqlExecutor, accountIDs []int64) (map[int64]map[int64][]string, error) {
-	out := map[int64]map[int64][]string{}
-	if exec == nil || len(accountIDs) == 0 {
-		return out, nil
-	}
-	rows, err := exec.QueryContext(ctx, `SELECT account_id, group_id, allowed_models FROM account_groups WHERE account_id = ANY($1) AND allowed_models IS NOT NULL`, pq.Array(accountIDs))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var accountID, groupID int64
-		var raw []byte
-		if err := rows.Scan(&accountID, &groupID, &raw); err != nil {
-			return nil, err
-		}
-		var models []string
-		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &models); err != nil {
-				return nil, err
-			}
-		}
-		if models = service.NormalizeGroupAllowedModels(models); len(models) > 0 {
-			byGroup := out[accountID]
-			if byGroup == nil {
-				byGroup = map[int64][]string{}
-				out[accountID] = byGroup
-			}
-			byGroup[groupID] = models
-		}
-	}
-	return out, rows.Err()
-}
-
 func (r *accountRepository) ListSchedulable(ctx context.Context) ([]service.Account, error) {
 	accounts, err := r.schedulableAccountsQuery(ctx, time.Now()).All(ctx)
 	if err != nil {
@@ -4255,9 +4221,8 @@ func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		allowedByAccount, err := loadAccountGroupsAllowedModels(ctx, r.sql, accountIDs[start:end])
-		if err != nil {
-			return nil, nil, nil, err
+		if len(entries) == 0 {
+			continue
 		}
 		groupIDs := make([]int64, 0, len(entries))
 		for _, ag := range entries {
@@ -4274,7 +4239,7 @@ func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []
 				AccountID:     ag.AccountID,
 				GroupID:       ag.GroupID,
 				Priority:      ag.Priority,
-				AllowedModels: service.NormalizeGroupAllowedModels(allowedByAccount[ag.AccountID][ag.GroupID]),
+				AllowedModels: service.NormalizeGroupAllowedModels(ag.AllowedModels),
 				CreatedAt:     ag.CreatedAt,
 				Group:         groupSvc,
 			}

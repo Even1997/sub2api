@@ -2,10 +2,10 @@ package service
 
 import (
 	"bytes"
-	"encoding/json"
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -34,7 +34,7 @@ func NormalizeCompactionTriggerInputOrder(body []byte) ([]byte, bool, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) > 0 && trimmed[0] == '{' &&
 		!bytes.Contains(body, []byte("compaction_trigger")) &&
-		!bytes.Contains(body, []byte(`\u`)) && json.Valid(body) {
+		!jsonfast.HasASCIIIdentUnicodeEscape(body) && jsonfast.Valid(body) {
 		return body, false, nil
 	}
 	var payload map[string]any

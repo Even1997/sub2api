@@ -305,40 +305,61 @@ func (s *OpenAIGatewayService) checkToolAnchors(ctx context.Context, anchors map
 // Called on the final CLIENT representation before its physical write. A done
 // item reserves identity but only a successfully delivered terminal can commit.
 func (d *openAIAgentRecoveryDelivery) observeTools(body []byte, nested bool) {
+	view := parseRawJSONView(body)
+	var outputRes, itemRes gjson.Result
+	if nested {
+		outputRes = view.Get("response.output")
+		itemRes = view.Get("item")
+	} else {
+		outputRes = view.Get("output")
+	}
+	d.observeToolsValidated(view, outputRes, itemRes, nested, openAIAgentCompletedResponse(body, nested))
+}
+
+func (d *openAIAgentRecoveryDelivery) observeToolsValidated(root, outputRes, itemRes gjson.Result, nested, terminal bool) {
 	r := d.request
 	if !d.toolEnabled || r.keyID <= 0 {
 		return
 	}
-	if d.tools == nil {
-		d.tools = make(map[string]openAIToolObservation)
-	}
-	storeCtx, cancel := context.WithTimeout(d.ctx, 3*time.Second)
-	defer cancel()
-	path := "output"
-	if nested {
-		path = "response.output"
-	}
-	items := gjson.GetBytes(body, path).Array()
-	if nested && gjson.GetBytes(body, "item").IsObject() {
-		items = append(items, gjson.GetBytes(body, "item"))
-	}
-	terminal := openAIAgentCompletedResponse(body, nested)
+	hasItemObj := nested && itemRes.IsObject()
+	hasOutputArr := outputRes.IsArray()
 	if terminal {
 		d.toolTerminal = true
-		if len(items) > 0 {
+		hasItems := hasItemObj
+		if !hasItems && hasOutputArr {
+			outputRes.ForEach(func(_, _ gjson.Result) bool {
+				hasItems = true
+				return false
+			})
+		}
+		if hasItems {
 			d.toolFinal = make(map[string]bool)
 		}
 	}
-	seen := make(map[string]bool)
-	for _, item := range items {
+	if !hasOutputArr && !hasItemObj {
+		return
+	}
+	var storeCtx context.Context
+	var cancel context.CancelFunc
+	var seen map[string]bool
+	checkedEventType := false
+	eventIsOutputItemDone := false
+	visitItem := func(item gjson.Result) {
 		kind := item.Get("type").String()
 		if kind != "function_call" && kind != "custom_tool_call" {
-			continue
+			return
+		}
+		if d.tools == nil {
+			d.tools = make(map[string]openAIToolObservation)
+		}
+		if seen == nil {
+			seen = make(map[string]bool)
+			storeCtx, cancel = context.WithTimeout(d.ctx, 3*time.Second)
 		}
 		id := item.Get("call_id")
 		if id.Type != gjson.String || id.String() == "" || len(d.tools) >= 64 {
 			d.toolInvalid = true
-			continue
+			return
 		}
 		key := r.toolKey(id.String())
 		if seen[key] {
@@ -354,7 +375,11 @@ func (d *openAIAgentRecoveryDelivery) observeTools(body []byte, nested bool) {
 				d.toolInvalid = true
 			}
 		}
-		complete := terminal || (nested && gjson.GetBytes(body, "type").String() == "response.output_item.done")
+		if !terminal && nested && !checkedEventType {
+			eventIsOutputItemDone = root.Get("type").String() == "response.output_item.done"
+			checkedEventType = true
+		}
+		complete := terminal || eventIsOutputItemDone
 		fingerprint, valid := openAIToolFingerprint(item)
 		if complete && !valid {
 			d.toolInvalid = true
@@ -366,6 +391,18 @@ func (d *openAIAgentRecoveryDelivery) observeTools(body []byte, nested bool) {
 			old = openAIToolObservation{fingerprint: fingerprint, complete: valid}
 		}
 		d.tools[key] = old
+	}
+	if hasOutputArr {
+		outputRes.ForEach(func(_, item gjson.Result) bool {
+			visitItem(item)
+			return true
+		})
+	}
+	if hasItemObj {
+		visitItem(itemRes)
+	}
+	if cancel != nil {
+		cancel()
 	}
 }
 

@@ -1,10 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
@@ -40,8 +42,107 @@ type openAIRecoveryToolCounts struct {
 
 func inspectOpenAIWSCompletedTools(body []byte) (openAIRecoveryToolCounts, string) {
 	d := openAIRecoveryToolCounts{observed: true}
+	hasASCIIEscape := jsonfast.HasASCIIIdentUnicodeEscape(body)
+	if !hasASCIIEscape &&
+		!bytes.Contains(body, []byte("function_call")) &&
+		!bytes.Contains(body, []byte("custom_tool_call")) {
+		return d, ""
+	}
+	var calls, results map[string]string
+	arrOK := true
+	topOK := jsonfast.StreamObjectFields(body, func(key, quoted []byte, needsDecode bool, valStart int) (int, bool) {
+		if !jsonfast.KeyEquals(key, quoted, needsDecode, "input") {
+			return 0, true
+		}
+		if valStart >= len(body) || body[valStart] != '[' {
+			return 0, false
+		}
+		_, ok := jsonfast.StreamArrayItemsFrom(body, valStart, func(itemStart int) (int, bool) {
+			if itemStart >= len(body) || body[itemStart] != '{' {
+				return 0, true
+			}
+			var typeRaw, callIDRaw, statusRaw, outputRaw []byte
+			var hasType, hasCallID, hasStatus, hasOutput bool
+			itemEnd, objOK := jsonfast.ScanObjectFieldsFrom(body, itemStart, func(k, q []byte, nd bool, s, e int) bool {
+				switch {
+				case !hasType && jsonfast.KeyEquals(k, q, nd, "type"):
+					typeRaw, hasType = body[s:e], true
+				case !hasCallID && jsonfast.KeyEquals(k, q, nd, "call_id"):
+					callIDRaw, hasCallID = body[s:e], true
+				case !hasStatus && jsonfast.KeyEquals(k, q, nd, "status"):
+					statusRaw, hasStatus = body[s:e], true
+				case !hasOutput && jsonfast.KeyEquals(k, q, nd, "output"):
+					outputRaw, hasOutput = body[s:e], true
+				}
+				return true
+			})
+			if !objOK {
+				return 0, true
+			}
+			if !hasType {
+				return itemEnd, true
+			}
+			var kind string
+			switch {
+			case jsonfast.StringValueEquals(typeRaw, "function_call"):
+				kind = "function_call"
+			case jsonfast.StringValueEquals(typeRaw, "custom_tool_call"):
+				kind = "custom_tool_call"
+			case jsonfast.StringValueEquals(typeRaw, "function_call_output"):
+				kind = "function_call_output"
+			case jsonfast.StringValueEquals(typeRaw, "custom_tool_call_output"):
+				kind = "custom_tool_call_output"
+			default:
+				return itemEnd, true
+			}
+			id := ""
+			idIsString := hasCallID && len(callIDRaw) >= 2 && callIDRaw[0] == '"'
+			if idIsString {
+				id, _ = jsonfast.StringValueView(callIDRaw)
+			}
+			if id == "" || !idIsString {
+				d.invalid++
+			}
+			if hasStatus && !jsonfast.StringValueEquals(statusRaw, "completed") {
+				d.incomplete++
+			}
+			if strings.HasSuffix(kind, "_output") {
+				d.results++
+				if results == nil {
+					results = make(map[string]string, 16)
+				}
+				if results[id] != "" {
+					d.duplicate++
+				}
+				if !hasOutput || bytes.Equal(outputRaw, []byte("null")) {
+					d.invalid++
+				}
+				results[id] = kind
+			} else {
+				d.calls++
+				if calls == nil {
+					calls = make(map[string]string, 16)
+				}
+				if calls[id] != "" {
+					d.duplicate++
+				}
+				calls[id] = kind + "_output"
+			}
+			return itemEnd, true
+		})
+		arrOK = ok
+		return 0, false
+	})
+	if !topOK || !arrOK {
+		return inspectOpenAIWSCompletedToolsFallback(body)
+	}
+	return finalizeOpenAIWSCompletedToolCounts(d, calls, results)
+}
+
+func inspectOpenAIWSCompletedToolsFallback(body []byte) (openAIRecoveryToolCounts, string) {
+	d := openAIRecoveryToolCounts{observed: true}
 	calls, results := map[string]string{}, map[string]string{}
-	for _, item := range gjson.GetBytes(body, "input").Array() {
+	for _, item := range parseRawJSONView(body).Get("input").Array() {
 		kind, id := item.Get("type").String(), item.Get("call_id").String()
 		switch kind {
 		case "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output":
@@ -69,6 +170,10 @@ func inspectOpenAIWSCompletedTools(body []byte) (openAIRecoveryToolCounts, strin
 			}
 		}
 	}
+	return finalizeOpenAIWSCompletedToolCounts(d, calls, results)
+}
+
+func finalizeOpenAIWSCompletedToolCounts(d openAIRecoveryToolCounts, calls, results map[string]string) (openAIRecoveryToolCounts, string) {
 	for id, kind := range calls {
 		if results[id] == kind && id != "" {
 			d.pairs++

@@ -40,29 +40,27 @@ func shouldSanitizeOpenAIResponsesToolSchemaPatterns(platform string) bool {
 }
 
 func sanitizeOpenAIResponsesToolSchemasForPlatform(body []byte, platform string) ([]byte, bool, error) {
-	normalized := body
-	changed := false
-	if shouldRepairOpenAIResponsesNullToolSchemaType(platform) {
-		next, repaired, err := sanitizeOpenAIResponsesToolParameterTypes(normalized)
-		if err != nil {
+	if len(body) == 0 {
+		return body, false, nil
+	}
+	repairTypes := shouldRepairOpenAIResponsesNullToolSchemaType(platform)
+	sanitizePatterns := shouldSanitizeOpenAIResponsesToolSchemaPatterns(platform) && openAIResponsesBodyMayContainUnsupportedRegex(body)
+	if !repairTypes && !sanitizePatterns {
+		return body, false, nil
+	}
+	opts := openAIResponsesToolSchemaOptions{
+		replaceNullParameterTypes:       repairTypes,
+		injectObjectUnionRootObjectType: repairTypes,
+		removeUnsupportedRegexPatterns:  sanitizePatterns,
+	}
+	sanitized, changed, err := sanitizeOpenAIResponsesToolSchemas(body, opts)
+	if err != nil {
+		if repairTypes {
 			return body, false, fmt.Errorf("sanitize OpenAI Responses tool parameters: %w", err)
 		}
-		if repaired {
-			normalized = next
-			changed = true
-		}
+		return body, false, fmt.Errorf("sanitize OpenAI Responses tool schema patterns: %w", err)
 	}
-	if shouldSanitizeOpenAIResponsesToolSchemaPatterns(platform) {
-		next, sanitized, err := sanitizeOpenAIResponsesToolSchemaPatterns(normalized)
-		if err != nil {
-			return body, false, fmt.Errorf("sanitize OpenAI Responses tool schema patterns: %w", err)
-		}
-		if sanitized {
-			normalized = next
-			changed = true
-		}
-	}
-	return normalized, changed, nil
+	return sanitized, changed, nil
 }
 
 // sanitizeOpenAIResponsesToolSchemaPatterns removes schema constraints whose
@@ -229,9 +227,6 @@ func sanitizeOpenAIResponsesToolSchemas(
 	if p.pos != len(body) {
 		return nil, false, fmt.Errorf("sanitize OpenAI Responses tool schemas: trailing data at byte %d", p.pos)
 	}
-	if !json.Valid(body) {
-		return nil, false, fmt.Errorf("sanitize OpenAI Responses tool schemas: invalid JSON")
-	}
 	if len(p.edits) == 0 {
 		return body, false, nil
 	}
@@ -267,7 +262,10 @@ func (p *openAIResponsesToolSchemaParser) parseValue(
 		case "additional_tools":
 			context = openAIResponsesToolSchemaToolCarrier
 		default:
-			context = openAIResponsesToolSchemaSkip
+			// probe already parsed and syntax-validated the entire item object;
+			// skip directly to probe.pos instead of parsing it a second time.
+			p.pos = probe.pos
+			return nil
 		}
 	}
 	switch p.body[p.pos] {
@@ -612,50 +610,66 @@ func openAIResponsesToolSchemaChildContext(
 	return openAIResponsesToolSchemaSkip, false
 }
 
+var toolSchemaStringStopTable = func() [256]uint8 {
+	var t [256]uint8
+	for i := 0; i < 0x20; i++ {
+		t[i] = 1
+	}
+	t['"'] = 2
+	t['\\'] = 3
+	return t
+}()
+
 func (p *openAIResponsesToolSchemaParser) parseString() (int, int, error) {
 	if p.pos >= len(p.body) || p.body[p.pos] != '"' {
 		return 0, 0, p.syntaxError("expected string")
 	}
 	start := p.pos
-	p.pos++
-	const special = "\"\\\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"
-	for p.pos < len(p.body) {
-		next := bytes.IndexAny(p.body[p.pos:], special)
-		if next < 0 {
-			p.pos = len(p.body)
-			break
+	d := p.body
+	n := len(d)
+	pos := start + 1
+	for pos < n {
+		st := toolSchemaStringStopTable[d[pos]]
+		if st == 0 {
+			pos++
+			continue
 		}
-		p.pos += next
-		switch p.body[p.pos] {
-		case '"':
-			p.pos++
-			return start, p.pos, nil
-		case '\\':
-			p.pos++
-			if p.pos >= len(p.body) {
-				return 0, 0, p.syntaxError("unterminated string escape")
-			}
-			switch p.body[p.pos] {
-			case 'u':
-				if p.pos+4 >= len(p.body) {
-					return 0, 0, p.syntaxError("short unicode escape")
-				}
-				for _, digit := range p.body[p.pos+1 : p.pos+5] {
-					if !isOpenAIResponsesJSONHexDigit(digit) {
-						return 0, 0, p.syntaxError("invalid unicode escape")
-					}
-				}
-				p.pos += 5
-				continue
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-				p.pos++
-			default:
-				return 0, 0, p.syntaxError("invalid string escape")
-			}
-		default:
+		if st == 2 { // '"'
+			p.pos = pos + 1
+			return start, pos + 1, nil
+		}
+		if st == 1 { // control char < 0x20
+			p.pos = pos
 			return 0, 0, p.syntaxError("control character in string")
 		}
+		// st == 3: '\\'
+		pos++
+		if pos >= n {
+			p.pos = pos
+			return 0, 0, p.syntaxError("unterminated string escape")
+		}
+		switch d[pos] {
+		case 'u':
+			if pos+4 >= n {
+				p.pos = pos
+				return 0, 0, p.syntaxError("short unicode escape")
+			}
+			if !isOpenAIResponsesJSONHexDigit(d[pos+1]) ||
+				!isOpenAIResponsesJSONHexDigit(d[pos+2]) ||
+				!isOpenAIResponsesJSONHexDigit(d[pos+3]) ||
+				!isOpenAIResponsesJSONHexDigit(d[pos+4]) {
+				p.pos = pos
+				return 0, 0, p.syntaxError("invalid unicode escape")
+			}
+			pos += 5
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			pos++
+		default:
+			p.pos = pos
+			return 0, 0, p.syntaxError("invalid string escape")
+		}
 	}
+	p.pos = pos
 	return 0, 0, p.syntaxError("unterminated string")
 }
 

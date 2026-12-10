@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/tidwall/gjson"
 )
 
@@ -67,7 +68,10 @@ func openAIBodyMayDeclareImageGeneration(body []byte) bool {
 	if containsASCIIFold(body, imageModelFoldBytes) {
 		return true
 	}
-	return bytes.Contains(body, []byte(`\u`)) || bytes.Contains(body, []byte("İ"))
+	return jsonfast.HasASCIIIdentUnicodeEscape(body) ||
+		bytes.Contains(body, []byte("İ")) ||
+		bytes.Contains(body, []byte(`\u0130`)) ||
+		bytes.Contains(body, []byte(`\u0131`))
 }
 
 // IsImageGenerationIntent classifies requests that can produce generated images.
@@ -304,16 +308,17 @@ func openAIRequestBodyHasImageGenerationDeclaration(body []byte) bool {
 	if len(body) == 0 || !openAIBodyMayDeclareImageGeneration(body) || !gjson.ValidBytes(body) {
 		return false
 	}
-	return openAIJSONToolsContainImageGeneration(gjson.GetBytes(body, "tools")) ||
-		openAIJSONInputContainsImageGenTool(gjson.GetBytes(body, "input")) ||
-		openAIJSONToolChoiceSelectsImageGeneration(gjson.GetBytes(body, "tool_choice"))
+	root := parseRawJSONView(body)
+	return openAIJSONToolsContainImageGeneration(root.Get("tools")) ||
+		openAIJSONInputContainsImageGenTool(root.Get("input")) ||
+		openAIJSONToolChoiceSelectsImageGeneration(root.Get("tool_choice"))
 }
 
 func openAIRequestBodyImageGenerationToolNeedsNormalization(body []byte) bool {
-	if len(body) == 0 || !openAIBodyMayDeclareImageGeneration(body) || !gjson.ValidBytes(body) {
+	if len(body) == 0 || !openAIBodyMayDeclareImageGeneration(body) || !jsonfast.Valid(body) {
 		return false
 	}
-	tools := gjson.GetBytes(body, "tools")
+	tools := parseRawJSONView(body).Get("tools")
 	if !tools.IsArray() {
 		return false
 	}
@@ -563,14 +568,19 @@ func openAIJSONString(value gjson.Result) string {
 // Keep this filter aligned with the recognized tool types and tool choices
 // whenever those rules gain new forms.
 func mayContainExplicitImageGenerationIntent(body []byte) bool {
-	if bytes.Contains(body, []byte("_generation")) || bytes.Contains(body, []byte(`\u`)) {
+	if bytes.Contains(body, []byte("_generation")) ||
+		jsonfast.HasASCIIIdentUnicodeEscape(body) ||
+		bytes.Contains(body, []byte("İ")) ||
+		bytes.Contains(body, []byte(`\u0130`)) ||
+		bytes.Contains(body, []byte(`\u0131`)) {
 		return true
 	}
-	if isOpenAIImageGenerationModel(gjson.GetBytes(body, "model").String()) {
+	root := parseRawJSONView(body)
+	if isOpenAIImageGenerationModel(root.Get("model").String()) {
 		return true
 	}
 	if !bytes.Contains(body, []byte("_gen")) || !bytes.Contains(body, []byte("_choice")) {
 		return false
 	}
-	return strings.Contains(gjson.GetBytes(body, "tool_choice").Raw, "image_gen")
+	return strings.Contains(root.Get("tool_choice").Raw, "image_gen")
 }

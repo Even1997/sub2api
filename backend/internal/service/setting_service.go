@@ -202,6 +202,12 @@ type SettingService struct {
 	openAIResponseHeaderTimeoutMu    sync.Mutex
 	openAIResponseHeaderTimeoutGen   uint64 // guarded by Mu; successful saves supersede in-flight reads
 
+	// openAI409OmitHistoryCache caches the hot-path bookkeeping toggle for
+	// openai_409_omit_encrypted_history_enabled. Actual lossy rebuild / unowned
+	// pointer waiver gates still read the persisted setting directly.
+	openAI409OmitHistoryCache atomic.Value // *cachedBoolSetting
+	openAI409OmitHistorySF    singleflight.Group
+
 	channelMonitorRuntimeListenersMu sync.Mutex
 	channelMonitorRuntimeListeners   []func()
 }

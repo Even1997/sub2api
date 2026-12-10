@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -65,9 +66,78 @@ func shouldStripOpenAIResponsesNonPairCallID(itemType string) bool {
 
 func sanitizeOpenAIResponsesInputItemIDs(body []byte) ([]byte, bool, error) {
 	// Escaped keys need the full parser; absent ID keys cannot require stripping.
-	if !bytes.Contains(body, []byte(`"id"`)) && !bytes.Contains(body, []byte(`"call_id"`)) && !bytes.Contains(body, []byte(`\u`)) {
+	hasASCIIEscape := jsonfast.HasASCIIIdentUnicodeEscape(body)
+	if !hasASCIIEscape && !bytes.Contains(body, []byte(`"id"`)) && !bytes.Contains(body, []byte(`"call_id"`)) {
 		return body, false, nil
 	}
+
+	// Fast zero-allocation single-pass check: stream directly into "input" items
+	// without first skipping the whole array or allocating per-item strings.
+	hasInput := false
+	inputNotArray := false
+	arrOK := true
+	needsStrip := false
+	topOK := jsonfast.StreamObjectFields(body, func(key, quoted []byte, needsDecode bool, valStart int) (int, bool) {
+		if !jsonfast.KeyEquals(key, quoted, needsDecode, "input") {
+			return 0, true
+		}
+		hasInput = true
+		if valStart >= len(body) || body[valStart] != '[' {
+			inputNotArray = true
+			return 0, false
+		}
+		_, ok := jsonfast.StreamArrayItemsFrom(body, valStart, func(itemStart int) (int, bool) {
+			if itemStart >= len(body) || body[itemStart] != '{' {
+				return 0, true
+			}
+			var typeRaw, idRaw []byte
+			var hasType, hasID, hasCallID bool
+			itemEnd, objOK := jsonfast.ScanObjectFieldsFrom(body, itemStart, func(k, q []byte, nd bool, s, e int) bool {
+				switch {
+				case !hasType && jsonfast.KeyEquals(k, q, nd, "type"):
+					typeRaw, hasType = body[s:e], true
+				case !hasID && jsonfast.KeyEquals(k, q, nd, "id"):
+					idRaw, hasID = body[s:e], true
+				case !hasCallID && jsonfast.KeyEquals(k, q, nd, "call_id"):
+					hasCallID = true
+				}
+				return true
+			})
+			if !objOK {
+				return 0, true
+			}
+			if !hasType || (!hasID && !hasCallID) {
+				return itemEnd, true
+			}
+			itemType, ok := jsonfast.StringValueView(typeRaw)
+			if !ok {
+				return itemEnd, true
+			}
+			trimmedItemType := strings.TrimSpace(itemType)
+			if hasCallID && shouldStripOpenAIResponsesNonPairCallID(trimmedItemType) {
+				needsStrip = true
+				return 0, false
+			}
+			if hasID && len(idRaw) >= 2 && idRaw[0] == '"' {
+				if idVal, ok := jsonfast.StringValueView(idRaw); ok && shouldStripOpenAIResponsesInputItemID(trimmedItemType, idVal) {
+					needsStrip = true
+					return 0, false
+				}
+			}
+			return itemEnd, true
+		})
+		arrOK = ok
+		return 0, false
+	})
+	if topOK {
+		if !hasInput || inputNotArray {
+			return body, false, nil
+		}
+		if arrOK && !needsStrip {
+			return body, false, nil
+		}
+	}
+
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
 		return body, false, nil

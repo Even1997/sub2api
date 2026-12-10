@@ -139,7 +139,7 @@ func stampForwardRequestedReasoningEffort(result *service.ForwardResult, request
 }
 
 func applyOpenAIReasoningEffortPolicyForRequest(c *gin.Context, apiKey *service.APIKey, body []byte) ([]byte, bool, error) {
-	requestModel := clientRequestedModel(c, gjson.GetBytes(body, "model").String())
+	requestModel := clientRequestedModel(c, rawJSONView(body).Get("model").String())
 	bindRequestedReasoningEffort(c, body, requestModel)
 	maxEffort, mappings, overLimit, ok := openAIReasoningEffortPolicyForRequest(c, apiKey)
 	if !ok {
@@ -172,11 +172,11 @@ func prepareOpenAIReasoningEffortPolicyForMessagesRequest(c *gin.Context, apiKey
 	if c == nil || c.Request == nil {
 		return body, nil
 	}
-	requestModel := clientRequestedModel(c, gjson.GetBytes(body, "model").String())
+	requestModel := clientRequestedModel(c, rawJSONView(body).Get("model").String())
 	bindRequestedReasoningEffort(c, body, requestModel)
 	isCNTarget := service.IsCNProvider(effectiveAPIKeyPlatform(c, apiKey))
 	if isCNTarget {
-		effort := gjson.GetBytes(body, "output_config.effort")
+		effort := rawJSONView(body).Get("output_config.effort")
 		if effort.Type != gjson.String || strings.TrimSpace(effort.String()) == "" {
 			return body, nil
 		}

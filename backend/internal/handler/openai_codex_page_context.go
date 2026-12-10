@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"unsafe"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -15,21 +17,83 @@ import (
 // including when replaying tool history.
 // Unrecognized outputs and items carrying a call identity remain untouched.
 func normalizeCodexPageContext(body []byte) ([]byte, bool) {
-	if previous := gjson.GetBytes(body, "previous_response_id"); previous.Exists() && previous.Type != gjson.String {
+	hasASCIIEscape := jsonfast.HasASCIIIdentUnicodeEscape(body)
+	if !hasASCIIEscape &&
+		(!bytes.Contains(body, []byte("function_call_output")) ||
+			!bytes.Contains(body, []byte("namespace")) ||
+			!bytes.Contains(body, []byte("agent"))) {
 		return body, false
 	}
-	input := gjson.GetBytes(body, "input")
-	if !input.IsArray() {
-		return body, false
-	}
+	var inputStart, inputEnd int
+	hasInput := false
+	hasPrev := false
+	prevInvalid := false
 	hasContext := false
-	input.ForEach(func(_, item gjson.Result) bool {
-		hasContext = isCodexDesktopContext(item)
-		return !hasContext
+	ok := jsonfast.StreamObjectFields(body, func(key, quoted []byte, needsDecode bool, valStart int) (int, bool) {
+		if !hasPrev && jsonfast.KeyEquals(key, quoted, needsDecode, "previous_response_id") {
+			hasPrev = true
+			if valStart >= len(body) || body[valStart] != '"' {
+				prevInvalid = true
+				return 0, false
+			}
+			return 0, true
+		}
+		if !hasInput && jsonfast.KeyEquals(key, quoted, needsDecode, "input") {
+			hasInput = true
+			if valStart >= len(body) || body[valStart] != '[' {
+				return 0, false
+			}
+			inputStart = valStart
+			endPos, arrOK := jsonfast.StreamArrayItemsFrom(body, valStart, func(itemStart int) (int, bool) {
+				if itemStart >= len(body) || body[itemStart] != '{' {
+					return 0, true
+				}
+				var typeOK, nsOK, seenType, seenNS bool
+				itemEnd, objOK := jsonfast.ScanObjectFieldsFrom(body, itemStart, func(ik, iq []byte, iNeeds bool, vs, ve int) bool {
+					if !seenType && jsonfast.KeyEquals(ik, iq, iNeeds, "type") {
+						seenType = true
+						typeOK = jsonfast.StringValueEquals(body[vs:ve], "function_call_output")
+					} else if !seenNS && jsonfast.KeyEquals(ik, iq, iNeeds, "namespace") {
+						seenNS = true
+						nsOK = jsonfast.StringValueEquals(body[vs:ve], "agent")
+					}
+					return true
+				})
+				if !objOK {
+					return 0, true
+				}
+				if !typeOK || !nsOK {
+					return itemEnd, true
+				}
+				itemBytes := body[itemStart:itemEnd]
+				item := gjson.Parse(unsafe.String(unsafe.SliceData(itemBytes), len(itemBytes)))
+				if isCodexDesktopContext(item) {
+					hasContext = true
+					return 0, false
+				}
+				return itemEnd, true
+			})
+			if !arrOK {
+				return 0, false
+			}
+			if endPos > valStart {
+				inputEnd = endPos
+				return endPos, true
+			}
+			endPos, skipped := jsonfast.SkipValueAt(body, valStart)
+			if !skipped {
+				return 0, false
+			}
+			inputEnd = endPos
+			return endPos, true
+		}
+		return 0, true
 	})
-	if !hasContext || !hasUniqueJSONMembers(body) {
+	if !ok || prevInvalid || !hasInput || !hasContext || inputEnd <= inputStart || !hasUniqueJSONMembers(body) {
 		return body, false
 	}
+	inputRaw := body[inputStart:inputEnd]
+	input := gjson.Parse(unsafe.String(unsafe.SliceData(inputRaw), len(inputRaw)))
 	var items []json.RawMessage
 	changed := false
 	input.ForEach(func(_, item gjson.Result) bool {

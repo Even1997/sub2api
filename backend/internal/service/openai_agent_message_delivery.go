@@ -47,7 +47,7 @@ type openAIAgentRecoveryDelivery struct {
 }
 
 func newOpenAIAgentRecoveryDelivery(s *OpenAIGatewayService, ctx context.Context, r *openAIAgentRecoveryRequest, b openAIAgentRecoveryBinding) *openAIAgentRecoveryDelivery {
-	enabled := r.userID > 0 && s.settingService != nil && s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx)
+	enabled := r.userID > 0 && s.settingService != nil && s.settingService.IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx)
 	var anchors map[string]openAIToolAnchor
 	valid := false
 	if enabled {

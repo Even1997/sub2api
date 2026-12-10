@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -32,7 +33,14 @@ const (
 	outboxRebuildRetryBaseDelay           = 5 * time.Second
 	outboxRebuildRetryMaxDelay            = 5 * time.Minute
 	outboxMaxIDErrorLogSampleInterval     = time.Minute
+	schedulerGroupLiteCacheTTL            = 5 * time.Second
+	schedulerGroupLiteLoadTimeout         = 5 * time.Second
 )
+
+type schedulerGroupLiteCacheEntry struct {
+	group     *Group
+	expiresAt time.Time
+}
 
 // batchSeenKey tracks completed per-platform rebuilds and group lifecycle work
 // within one pollOutbox call.
@@ -149,6 +157,11 @@ type SchedulerSnapshotService struct {
 	fullRebuildRequested uint64
 	fullRebuildCompleted uint64
 	fullRebuildLastErr   error
+
+	groupLiteMu    sync.RWMutex
+	groupLiteEpoch uint64
+	groupLiteCache map[int64]schedulerGroupLiteCacheEntry
+	groupLiteSF    singleflight.Group
 }
 
 func NewSchedulerSnapshotService(
@@ -397,7 +410,80 @@ func (s *SchedulerSnapshotService) GetGroupByIDLite(ctx context.Context, groupID
 	if s.groupRepo == nil {
 		return nil, nil
 	}
-	return s.groupRepo.GetByIDLite(ctx, groupID)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if groupID <= 0 {
+		return s.groupRepo.GetByIDLite(ctx, groupID)
+	}
+	now := time.Now()
+	s.groupLiteMu.RLock()
+	entry, ok := s.groupLiteCache[groupID]
+	s.groupLiteMu.RUnlock()
+	if ok && entry.group != nil && now.Before(entry.expiresAt) {
+		copyGroup := *entry.group
+		return &copyGroup, nil
+	}
+	key := strconv.FormatInt(groupID, 10)
+	ch := s.groupLiteSF.DoChan(key, func() (any, error) {
+		s.groupLiteMu.RLock()
+		epoch := s.groupLiteEpoch
+		s.groupLiteMu.RUnlock()
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), schedulerGroupLiteLoadTimeout)
+		defer cancel()
+		loaded, err := s.groupRepo.GetByIDLite(loadCtx, groupID)
+		if err != nil {
+			return nil, err
+		}
+		if loaded != nil {
+			stored := *loaded
+			s.groupLiteMu.Lock()
+			if s.groupLiteEpoch == epoch {
+				if s.groupLiteCache == nil {
+					s.groupLiteCache = make(map[int64]schedulerGroupLiteCacheEntry)
+				}
+				s.groupLiteCache[groupID] = schedulerGroupLiteCacheEntry{
+					group:     &stored,
+					expiresAt: time.Now().Add(schedulerGroupLiteCacheTTL),
+				}
+			}
+			s.groupLiteMu.Unlock()
+		}
+		return loaded, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		loaded, _ := res.Val.(*Group)
+		if loaded == nil {
+			return nil, nil
+		}
+		copyGroup := *loaded
+		return &copyGroup, nil
+	}
+}
+
+// InvalidateGroupLiteCache drops the short-TTL GetGroupByIDLite cache entry for
+// groupID (or clears all entries when groupID <= 0).
+func (s *SchedulerSnapshotService) InvalidateGroupLiteCache(groupID int64) {
+	if s == nil {
+		return
+	}
+	s.groupLiteMu.Lock()
+	s.groupLiteEpoch++
+	if groupID <= 0 {
+		s.groupLiteCache = nil
+	} else {
+		delete(s.groupLiteCache, groupID)
+	}
+	s.groupLiteMu.Unlock()
+	if groupID > 0 {
+		s.groupLiteSF.Forget(strconv.FormatInt(groupID, 10))
+	}
 }
 
 // UpdateAccountInCache 立即更新 Redis 中单个账号的数据（用于模型限流后立即生效）。
@@ -817,6 +903,9 @@ func (s *SchedulerSnapshotService) handleAccountEvent(ctx context.Context, accou
 }
 
 func (s *SchedulerSnapshotService) handleGroupEvent(ctx context.Context, groupID *int64, seen map[batchSeenKey]struct{}) error {
+	if groupID != nil && *groupID > 0 {
+		s.InvalidateGroupLiteCache(*groupID)
+	}
 	if groupID == nil || *groupID <= 0 || s.isRunModeSimple() {
 		return nil
 	}
@@ -1220,6 +1309,7 @@ func (s *SchedulerSnapshotService) triggerFullRebuild(reason string) error {
 }
 
 func (s *SchedulerSnapshotService) rebuildFullSnapshot(ctx context.Context, reason string) error {
+	s.InvalidateGroupLiteCache(0)
 	if !s.writesSnapshots() || s.cache == nil {
 		return ErrSchedulerCacheNotReady
 	}

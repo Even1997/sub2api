@@ -1,10 +1,11 @@
 package service
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 
-	"github.com/tidwall/gjson"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/tidwall/sjson"
 )
 
@@ -12,10 +13,16 @@ import (
 // search controls that the ChatGPT/Codex inference endpoint does not accept.
 // BPS requests never reach this helper; only native OAuth/Codex forwarding does.
 func stripOpenAICodexUnsupportedWebSearchFields(body []byte) ([]byte, bool, error) {
-	if len(body) == 0 || !gjson.ValidBytes(body) {
+	if len(body) == 0 {
 		return body, false, nil
 	}
-	tools := gjson.GetBytes(body, "tools")
+	if !bytes.Contains(body, []byte("external_web_access")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
+		return body, false, nil
+	}
+	if !jsonfast.Valid(body) {
+		return body, false, nil
+	}
+	tools := parseRawJSONView(body).Get("tools")
 	if !tools.IsArray() {
 		return body, false, nil
 	}
@@ -26,7 +33,7 @@ func stripOpenAICodexUnsupportedWebSearchFields(body []byte) ([]byte, bool, erro
 			continue
 		}
 		path := fmt.Sprintf("tools.%d.external_web_access", index)
-		if !gjson.GetBytes(body, path).Exists() {
+		if !parseRawJSONView(body).Get(path).Exists() {
 			continue
 		}
 		updated, err := sjson.DeleteBytes(body, path)

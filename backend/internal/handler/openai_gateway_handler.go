@@ -22,6 +22,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
@@ -760,19 +761,19 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	defer stopCompactKeepalive()
 
 	// 校验请求体 JSON 合法性
-	if !gjson.ValidBytes(body) {
+	if !jsonfast.Valid(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
 
-	// 使用 gjson 只读提取字段做校验，避免完整 Unmarshal
-	modelResult := gjson.GetBytes(body, "model")
+	// 使用零拷贝只读视图提取字段做校验，避免复制大 body 或完整 Unmarshal
+	modelResult := rawJSONView(body).Get("model")
 	if !modelResult.Exists() || modelResult.Type != gjson.String || modelResult.String() == "" {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
-	reqModel := modelResult.String()
+	reqModel := strings.Clone(modelResult.String())
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !openAICompatibleTextTargetAllowed(c, apiKey, reqModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
@@ -815,7 +816,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	stopHeaderWait := service.WrapOpenAIResponsesHeaderWait(c, reqStream)
 	defer stopHeaderWait()
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
-	previousResponseID := strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
+	previousResponseID := strings.Clone(strings.TrimSpace(rawJSONView(body).Get("previous_response_id").String()))
 	mustDiscardUnownedPointer := false
 	if previousResponseID != "" {
 		previousResponseIDKind := service.ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
@@ -855,8 +856,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 	}
 	service.SetOpenAIHTTPResponseOwner(c, subject.UserID, apiKey.ID)
+	sessionHash := ""
+	sessionHashComputed := false
 	if openAICompatibleRequestPlatform(c.Request.Context(), apiKey) == service.PlatformOpenAI {
-		shadowCtx, restored := h.gatewayService.RestoreOpenAIReadableShadow(c.Request.Context(), c, body, h.gatewayService.GenerateSessionHash(c, sessionHashBody))
+		sessionHash = h.gatewayService.GenerateSessionHash(c, sessionHashBody)
+		sessionHashComputed = true
+		shadowCtx, restored := h.gatewayService.RestoreOpenAIReadableShadow(c.Request.Context(), c, body, sessionHash)
 		c.Request = c.Request.WithContext(shadowCtx)
 		body = restored
 	}
@@ -969,7 +974,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	defer inflightRelease()
 
 	// Generate session hash (header first; fallback to prompt_cache_key)
-	sessionHash := h.gatewayService.GenerateSessionHash(c, sessionHashBody)
+	if !sessionHashComputed {
+		sessionHash = h.gatewayService.GenerateSessionHash(c, sessionHashBody)
+	}
 	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
 		return
 	}
@@ -1014,7 +1021,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	applyReadableRebuild := func(next context.Context, clean []byte, stage string) error {
 		// Keep the channel model mapping, but detach provider state atomically
 		// from both body copies, the selection argument and recovery context.
-		mapped, err := sjson.SetRawBytes(forwardBody, "input", []byte(gjson.GetBytes(clean, "input").Raw))
+		mapped, err := sjson.SetRawBytes(forwardBody, "input", []byte(rawJSONView(clean).Get("input").Raw))
 		if err != nil {
 			return err
 		}
@@ -1053,7 +1060,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 	}
 	if mustDiscardUnownedPointer && (!omittedEncryptedHistory || previousResponseID != "" ||
-		gjson.GetBytes(body, "previous_response_id").Exists() || gjson.GetBytes(forwardBody, "previous_response_id").Exists()) {
+		rawJSONView(body).Get("previous_response_id").Exists() || rawJSONView(forwardBody).Get("previous_response_id").Exists()) {
 		// Permission to discard never grants permission to consume provider
 		// state. A changed/failed setting or unsupported rebuild must deny.
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "previous_response_id could not be safely detached for this user")
@@ -1532,8 +1539,11 @@ func isBareOpenAIResponsesPath(c *gin.Context) bool {
 }
 
 func isOpenAIRemoteCompactionV2Request(body []byte) bool {
+	if !service.HasCompactionTriggerInInput(body) {
+		return false
+	}
 	stream, valid := parseOpenAICompatibleStream(body)
-	return valid && stream && service.HasCompactionTriggerInInput(body)
+	return valid && stream
 }
 
 // normalizeOpenAIResponsesCompactRequest keeps Codex remote compaction v2 on
@@ -1553,7 +1563,7 @@ func (h *OpenAIGatewayHandler) normalizeOpenAIResponsesCompactRequest(c *gin.Con
 		}
 		c.Request.URL.Path = strings.TrimRight(c.Request.URL.Path, "/") + "/compact"
 		isCompactRequest = true
-		clientStream := gjson.GetBytes(body, "stream").Bool()
+		clientStream := rawJSONView(body).Get("stream").Bool()
 		if clientStream {
 			service.MarkOpenAICompactClientStream(c)
 		}
@@ -1562,7 +1572,7 @@ func (h *OpenAIGatewayHandler) normalizeOpenAIResponsesCompactRequest(c *gin.Con
 	if !isCompactRequest {
 		return body, true
 	}
-	if compactSeed := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String()); compactSeed != "" {
+	if compactSeed := strings.Clone(strings.TrimSpace(rawJSONView(body).Get("prompt_cache_key").String())); compactSeed != "" {
 		c.Set(service.OpenAICompactSessionSeedKeyForTest(), compactSeed)
 	}
 	normalizedCompactBody, normalizedCompact, compactErr := service.NormalizeOpenAICompactRequestBodyForTest(body)
@@ -1718,18 +1728,18 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
-	if !gjson.ValidBytes(body) {
+	if !jsonfast.Valid(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
 
-	modelResult := gjson.GetBytes(body, "model")
+	modelResult := rawJSONView(body).Get("model")
 	if !modelResult.Exists() || modelResult.Type != gjson.String || modelResult.String() == "" {
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
-	reqModel := modelResult.String()
+	reqModel := strings.Clone(modelResult.String())
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !openAICompatibleTextTargetAllowed(c, apiKey, reqModel) {
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
@@ -1746,7 +1756,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	routingModel := service.NormalizeOpenAICompatRequestedModel(reqModel)
 	preferredMappedModel := resolveOpenAIMessagesDispatchMappedModel(c, apiKey, reqModel)
 	c.Request = c.Request.WithContext(service.WithMixedGroupMessagesDispatchModel(c.Request.Context(), reqModel))
-	reqStream := gjson.GetBytes(body, "stream").Bool()
+	reqStream := rawJSONView(body).Get("stream").Bool()
 
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 
@@ -2152,7 +2162,7 @@ func resolveOpenAIMessagesMetadataSession(c *gin.Context, sessionHash, promptCac
 	if sessionHash != "" {
 		return sessionHash, promptCacheKey
 	}
-	if userID := strings.TrimSpace(gjson.GetBytes(body, "metadata.user_id").String()); userID != "" {
+	if userID := strings.TrimSpace(rawJSONView(body).Get("metadata.user_id").String()); userID != "" {
 		seed := reqModel + "-" + userID
 		sessionHash = service.DeriveSessionHashFromSeed(seed)
 	}
@@ -2237,7 +2247,10 @@ func (h *OpenAIGatewayHandler) ensureAnthropicErrorResponse(c *gin.Context, stre
 }
 
 func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger) bool {
-	if !gjson.GetBytes(body, `input.#(type=="function_call_output")`).Exists() {
+	if !bytes.Contains(body, []byte("function_call_output")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
+		return true
+	}
+	if !rawJSONView(body).Get(`input.#(type=="function_call_output")`).Exists() {
 		return true
 	}
 
@@ -2246,7 +2259,7 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 		return true
 	}
 
-	previousResponseID := gjson.GetBytes(body, "previous_response_id").String()
+	previousResponseID := rawJSONView(body).Get("previous_response_id").String()
 	if strings.TrimSpace(previousResponseID) != "" || validation.HasToolCallContext {
 		return true
 	}
@@ -2273,11 +2286,83 @@ func normalizeCodexDelegationBootstrap(body []byte) ([]byte, bool) {
 	// 已有任务通过 send_message_to_thread 唤醒时会携带 previous_response_id；
 	// 完整历史回放还会带有已配对的调用项。delegation 仍是客户端注入的用户输入，
 	// 不属于这些历史调用的结果，因此允许它与可明确配对的历史上下文共存。
+	hasASCIIEscape := jsonfast.HasASCIIIdentUnicodeEscape(body)
+	if !hasASCIIEscape &&
+		(!bytes.Contains(body, []byte("function_call_output")) ||
+			(!bytes.Contains(body, []byte("codex_app")) && !bytes.Contains(body, []byte("codex_tui"))) ||
+			(!bytes.Contains(body, []byte("create_thread")) && !bytes.Contains(body, []byte("send_message_to_thread")))) {
+		return body, false
+	}
+	if !codexInputHasBootstrapCandidate(body, hasASCIIEscape, true) {
+		return body, false
+	}
 	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true)
 }
 
 func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
+	hasASCIIEscape := jsonfast.HasASCIIIdentUnicodeEscape(body)
+	if !hasASCIIEscape &&
+		(!bytes.Contains(body, []byte("function_call_output")) ||
+			!bytes.Contains(body, []byte("codex_app")) ||
+			!bytes.Contains(body, []byte("automation_update"))) {
+		return body, false
+	}
+	if !codexInputHasBootstrapCandidate(body, hasASCIIEscape, false) {
+		return body, false
+	}
 	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
+}
+
+func codexInputHasBootstrapCandidate(body []byte, _ bool, delegation bool) bool {
+	found := false
+	jsonfast.StreamObjectFields(body, func(key, quoted []byte, needsDecode bool, valStart int) (int, bool) {
+		if !jsonfast.KeyEquals(key, quoted, needsDecode, "input") {
+			return 0, true
+		}
+		if valStart >= len(body) || body[valStart] != '[' {
+			return 0, false
+		}
+		jsonfast.StreamArrayItemsFrom(body, valStart, func(itemStart int) (int, bool) {
+			if itemStart >= len(body) || body[itemStart] != '{' {
+				return 0, true
+			}
+			var typeOK, nsOK, nameOK bool
+			var seenType, seenNS, seenName bool
+			itemEnd, objOK := jsonfast.ScanObjectFieldsFrom(body, itemStart, func(ik, iq []byte, iNeeds bool, vs, ve int) bool {
+				if !seenType && jsonfast.KeyEquals(ik, iq, iNeeds, "type") {
+					seenType = true
+					typeOK = jsonfast.StringValueEquals(body[vs:ve], "function_call_output")
+				} else if !seenNS && jsonfast.KeyEquals(ik, iq, iNeeds, "namespace") {
+					seenNS = true
+					if delegation {
+						nsOK = jsonfast.StringValueEquals(body[vs:ve], "codex_app") ||
+							jsonfast.StringValueEquals(body[vs:ve], "codex_tui")
+					} else {
+						nsOK = jsonfast.StringValueEquals(body[vs:ve], "codex_app")
+					}
+				} else if !seenName && jsonfast.KeyEquals(ik, iq, iNeeds, "name") {
+					seenName = true
+					if delegation {
+						nameOK = jsonfast.StringValueEquals(body[vs:ve], "create_thread") ||
+							jsonfast.StringValueEquals(body[vs:ve], "send_message_to_thread")
+					} else {
+						nameOK = jsonfast.StringValueEquals(body[vs:ve], "automation_update")
+					}
+				}
+				return true
+			})
+			if !objOK {
+				return 0, true
+			}
+			if typeOK && nsOK && nameOK {
+				found = true
+				return 0, false
+			}
+			return itemEnd, true
+		})
+		return 0, false
+	})
+	return found
 }
 
 func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]any) bool, allowHistoricalContext bool) ([]byte, bool) {
@@ -2364,57 +2449,7 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 }
 
 func hasUniqueJSONMembers(body []byte) bool {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	if !consumeUniqueJSONValue(decoder) {
-		return false
-	}
-	_, err := decoder.Token()
-	return err == io.EOF
-}
-
-func consumeUniqueJSONValue(decoder *json.Decoder) bool {
-	token, err := decoder.Token()
-	if err != nil {
-		return false
-	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return true
-	}
-
-	switch delim {
-	case '{':
-		members := make(map[string]struct{})
-		for decoder.More() {
-			keyToken, err := decoder.Token()
-			if err != nil {
-				return false
-			}
-			key, ok := keyToken.(string)
-			if !ok {
-				return false
-			}
-			if _, duplicate := members[key]; duplicate {
-				return false
-			}
-			members[key] = struct{}{}
-			if !consumeUniqueJSONValue(decoder) {
-				return false
-			}
-		}
-		end, err := decoder.Token()
-		return err == nil && end == json.Delim('}')
-	case '[':
-		for decoder.More() {
-			if !consumeUniqueJSONValue(decoder) {
-				return false
-			}
-		}
-		end, err := decoder.Token()
-		return err == nil && end == json.Delim(']')
-	default:
-		return false
-	}
+	return jsonfast.HasUniqueKeys(body, 10000)
 }
 
 func isResponsesCallOutputType(typ string) bool {
@@ -3163,7 +3198,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "unsupported websocket message type")
 		return
 	}
-	if !gjson.ValidBytes(firstMessage) {
+	if !jsonfast.Valid(firstMessage) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "invalid JSON payload")
 		return
 	}
@@ -3175,7 +3210,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, middleware2.GroupCodexClientMessage(result))
 		return
 	}
-	reqModel := strings.TrimSpace(gjson.GetBytes(firstMessage, "model").String())
+	reqModel := strings.Clone(strings.TrimSpace(rawJSONView(firstMessage).Get("model").String()))
 	if reqModel == "" {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "model is required in first response.create payload")
 		return
@@ -3258,7 +3293,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return
 		}
 	}
-	previousResponseID := strings.TrimSpace(gjson.GetBytes(firstMessage, "previous_response_id").String())
+	previousResponseID := strings.Clone(strings.TrimSpace(rawJSONView(firstMessage).Get("previous_response_id").String()))
 	previousResponseIDKind := service.ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 	if previousResponseID != "" && previousResponseIDKind == service.OpenAIPreviousResponseIDKindMessageID {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "previous_response_id must be a response.id (resp_*), not a message id")

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 const (
@@ -34,7 +34,7 @@ const (
 
 func openAIWSMayContainClientMetadata(body []byte) bool {
 	// Escaped JSON keys still require the existing metadata parser.
-	return bytes.Contains(body, []byte("client_metadata")) || bytes.Contains(body, []byte(`\u`))
+	return bytes.Contains(body, []byte("client_metadata")) || jsonfast.HasASCIIIdentUnicodeEscape(body)
 }
 
 type openAIWSClientMetadataLookup struct {
@@ -54,7 +54,7 @@ func (l *openAIWSClientMetadataLookup) get(path string) string {
 	if len(l.body) == 0 {
 		return ""
 	}
-	return gjson.GetBytes(l.body, path).String()
+	return parseRawJSONView(l.body).Get(path).String()
 }
 
 func resolveOpenAIWSClientThreadID(c *gin.Context, body []byte) string {

@@ -619,12 +619,19 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			observer.ObserveOpenAI(dataBytes, eventType)
 			// 初始上游 data 的 type 只解析一次：原始值保持终止事件的精确匹配，规范化值供后续分支复用。
+			dataUnambiguousState := openAIUnambiguousUnknown
 			if openAIStreamEventIsTerminalWithType(data, eventType) {
 				sawTerminalEvent = true
 				terminalSuccessful = IsSuccessfulStreamTerminal(dataBytes)
 				switch eventType {
 				case "response.completed":
-					agentCompleted = openAIAgentCompletedResponse(dataBytes, true)
+					var validUnambiguous bool
+					agentCompleted, validUnambiguous = openAIAgentCompletedResponseWithUnambiguous(dataBytes, true)
+					if validUnambiguous {
+						dataUnambiguousState = openAIUnambiguousValid
+					} else {
+						dataUnambiguousState = openAIUnambiguousInvalid
+					}
 				case "error", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 					agentCompleted = false
 				}
@@ -763,6 +770,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				dataBytes = normalizedData
 				data = string(normalizedData)
 				line = "data: " + data
+				dataUnambiguousState = openAIUnambiguousUnknown
 			}
 			imageCounter.AddSSEData(dataBytes)
 			searchCounter += countGrokNativeSearchCallsInSSEDataDedup(dataBytes, streamSearchSeen)
@@ -776,6 +784,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				data = string(correctedData)
 				line = "data: " + data
 				eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
+				dataUnambiguousState = openAIUnambiguousUnknown
 			}
 			if imageOutput, ok := extractImageGenerationOutputFromSSEData(dataBytes, streamSeenImages); ok {
 				streamImageOutputs = append(streamImageOutputs, imageOutput)
@@ -792,6 +801,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				data = string(normalizedData)
 				line = "data: " + data
 				eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
+				dataUnambiguousState = openAIUnambiguousUnknown
 			}
 			restoredData, restoreErr := restoreGrokResponsesClientToolPayload(c, dataBytes)
 			if restoreErr != nil {
@@ -809,6 +819,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				data = string(restoredData)
 				line = "data: " + data
 				eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
+				dataUnambiguousState = openAIUnambiguousUnknown
 			}
 			if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClient(
 				dataBytes,
@@ -818,13 +829,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				dataBytes = sanitizedData
 				data = string(sanitizedData)
 				line = "data: " + data
+				dataUnambiguousState = openAIUnambiguousUnknown
 			}
 			if stampedData, stamped := createdAtStamper.Stamp(dataBytes, eventType); stamped {
 				dataBytes = stampedData
 				data = string(stampedData)
 				line = "data: " + data
+				dataUnambiguousState = openAIUnambiguousUnknown
 			}
-			if err := observeOpenAIAgentRecoveryOutput(c, dataBytes, true); err != nil {
+			if err := observeOpenAIAgentRecoveryOutputWithState(c, dataBytes, true, dataUnambiguousState); err != nil {
 				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 				streamEarlyErr = err
 				return

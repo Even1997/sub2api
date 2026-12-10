@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -72,6 +73,8 @@ type openAIAgentRecoveryRequest struct {
 	shadowModel          string // original requested model, independent of account/channel projection
 	shadowReadableIntent bool
 	shadowCandidate      *openAIReadableShadow
+	shadowEligible       bool
+	shadowSource         []byte
 	shadowOutputSafe     bool
 	shadowUnsafeOutput   bool
 	shadowFences         map[string]string
@@ -109,12 +112,13 @@ type openAIAgentRecoveryRequest struct {
 // Ordinary sticky writes, HTTP 200 and reasoning are not proof.
 func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Context, c *gin.Context, body []byte, sessionHash, model string) context.Context {
 	request := &openAIAgentRecoveryRequest{groupID: getOpenAIGroupIDFromContext(c), model: model, session: sessionHash}
-	request.previousResponseID = strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
+	root := parseRawJSONView(body)
+	request.previousResponseID = strings.TrimSpace(root.Get("previous_response_id").String())
 	keyID := getAPIKeyIDFromContext(c)
 	request.keyID = keyID
 	request.userID = openAIReadableRecoveryUser(c, keyID)
 	request.httpResponsePointer = openAIAgentRecoveryHTTPUser(c, keyID) > 0
-	request.shadowModel = gjson.GetBytes(body, "model").String()
+	request.shadowModel = root.Get("model").String()
 	if strings.TrimSpace(request.shadowModel) == "" {
 		// A follow-up WS frame may legally inherit its client model. Use the
 		// authenticated current-frame preflight value, never the mapped model
@@ -129,11 +133,11 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 	request.nativeCompaction = isOpenAINativeCompactionV2(c)
 	request.disallowLearning = isOpenAIResponsesCompactPath(c) || request.nativeCompaction
 	request.disableOwnerBinding = !request.disallowLearning && request.previousResponseID == "" &&
-		(s == nil || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx))
+		(s == nil || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx))
 	if s == nil || keyID <= 0 || sessionHash == "" || model == "" {
 		return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 	}
-	if (bytes.Contains(body, []byte("agent_message")) || bytes.Contains(body, []byte(`\u`))) &&
+	if (bytes.Contains(body, []byte("agent_message")) || jsonfast.HasASCIIIdentUnicodeEscape(body)) &&
 		(!utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body)) {
 		request.conflict = true
 		request.diagnostics.subreason = "input_invalid"
@@ -147,10 +151,14 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 		request.inputDigest = openAIAgentRecoveryInputDigest(body)
 		request.replaySource = append([]byte(nil), body...)
 	}
-	gjson.GetBytes(body, "input").ForEach(func(_, item gjson.Result) bool {
-		request.toolResult = request.toolResult || isCodexToolCallOutputItemType(item.Get("type").String())
-		return !request.toolResult
-	})
+	if request.diagnostics.tools.results > 0 {
+		request.toolResult = true
+	} else if bytes.Contains(body, []byte("_call_output")) || bytes.Contains(body, []byte("tool_search_output")) || jsonfast.HasASCIIIdentUnicodeEscape(body) {
+		root.Get("input").ForEach(func(_, item gjson.Result) bool {
+			request.toolResult = request.toolResult || isCodexToolCallOutputItemType(item.Get("type").String())
+			return !request.toolResult
+		})
+	}
 	for _, item := range request.items {
 		request.keys = append(request.keys, request.itemKey(item))
 	}
@@ -275,7 +283,14 @@ func openAIAgentRecoveryItemDigests(body []byte) [][32]byte {
 }
 
 func openAIAgentRecoveryDigests(body []byte, path string) [][32]byte {
-	if !bytes.Contains(body, []byte("agent_message")) && !bytes.Contains(body, []byte(`\u`)) {
+	if !bytes.Contains(body, []byte("agent_message")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
+		return nil
+	}
+	return openAIAgentRecoveryDigestsFromResult(parseRawJSONView(body).Get(path))
+}
+
+func openAIAgentRecoveryDigestsFromResult(input gjson.Result) [][32]byte {
+	if !input.Exists() {
 		return nil
 	}
 	var items [][32]byte
@@ -293,7 +308,7 @@ func openAIAgentRecoveryDigests(body []byte, path string) [][32]byte {
 			// readable envelope. Do not interpret/decrypt the opaque value.
 			// Canonicalize JSON object order only; numbers remain exact. Normal
 			// request transforms can reorder fields without changing the item.
-			decoder := json.NewDecoder(bytes.NewReader([]byte(item.Raw)))
+			decoder := json.NewDecoder(strings.NewReader(item.Raw))
 			decoder.UseNumber()
 			var value any
 			if decoder.Decode(&value) == nil {
@@ -304,7 +319,6 @@ func openAIAgentRecoveryDigests(body []byte, path string) [][32]byte {
 			}
 		}
 	}
-	input := gjson.GetBytes(body, path)
 	if input.IsArray() {
 		input.ForEach(func(_, item gjson.Result) bool { visit(item); return true })
 	} else if input.IsObject() {
@@ -329,12 +343,21 @@ func openAIAgentRecoveryConfig(account *Account, model string) [32]byte {
 }
 
 func openAIAgentCompletedResponse(body []byte, nested bool) bool {
+	completed, _ := openAIAgentCompletedResponseWithUnambiguous(body, nested)
+	return completed
+}
+
+func openAIAgentCompletedResponseWithUnambiguous(body []byte, nested bool) (completed bool, unambiguous bool) {
 	if !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
-		return false
+		return false, false
 	}
-	response := gjson.Parse(openAIWSPayloadStringView(body))
+	return openAIAgentCompletedResponseFromView(parseRawJSONView(body), nested), true
+}
+
+func openAIAgentCompletedResponseFromView(root gjson.Result, nested bool) bool {
+	response := root
 	if nested {
-		response = response.Get("response")
+		response = root.Get("response")
 	}
 	return response.Get("status").String() == "completed" && response.Get("error").Type == gjson.Null
 }
@@ -394,7 +417,7 @@ func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryDispatch(ctx context.Cont
 	if !openAIAgentRecoveryBound(ctx) {
 		return nil
 	}
-	model := gjson.GetBytes(body, "model").String()
+	model := parseRawJSONView(body).Get("model").String()
 	// Native remote compaction v2 stays on the proven HTTP Responses route and is
 	// rechecked against the owner's exact wire at send time. The legacy
 	// /responses/compact bridge rewrites the body and endpoint, so it remains
@@ -443,6 +466,8 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 	request.shadowOutputSafe = false
 	request.shadowUnsafeOutput = false
 	request.shadowCandidate = nil
+	request.shadowEligible = false
+	request.shadowSource = nil
 	request.delivery = nil
 	if err := s.checkOpenAIAgentRecoveryAccount(ctx, account); err != nil {
 		return noop, err
@@ -531,7 +556,7 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 			return noop, openAIRecoveryControlsWireRefusal(ctx, report)
 		}
 	}
-	if request.previousResponseID != "" && gjson.GetBytes(body, "previous_response_id").String() != request.previousResponseID {
+	if request.previousResponseID != "" && parseRawJSONView(body).Get("previous_response_id").String() != request.previousResponseID {
 		return noop, openAIAgentRecoveryError("owner_unavailable")
 	}
 	items := openAIAgentRecoveryItemDigests(body)
@@ -549,7 +574,7 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 			return noop, nil
 		}
 	}
-	wire := openAIAgentRecoveryWireDigest(req.URL.String(), req.Header, gjson.GetBytes(body, "model").String())
+	wire := openAIAgentRecoveryWireDigest(req.URL.String(), req.Header, parseRawJSONView(body).Get("model").String())
 	binding := openAIAgentRecoveryBinding{accountID: account.ID, config: openAIAgentRecoveryConfig(account, request.model), wire: wire, expiresAt: time.Now().Add(s.openAIWSSessionStickyTTL())}
 	if request.owner != nil && !sameOpenAIAgentRecoveryRoute(*request.owner, binding) &&
 		(!request.canSwitchAccount() || (request.owner.accountID == binding.accountID && request.owner.config == binding.config)) {
@@ -685,38 +710,99 @@ func (r *openAIAgentRecoveryRequest) itemKey(item [32]byte) [32]byte {
 	return sha256.Sum256(scope)
 }
 
+const (
+	openAIUnambiguousUnknown uint8 = iota
+	openAIUnambiguousValid
+	openAIUnambiguousInvalid
+)
+
 // Capture only hashes from the final client representation, after terminal
 // output reconstruction and tool/name restoration. The attempt's completion
 // callback decides whether delivery succeeded; item.done alone grants nothing.
 func observeOpenAIAgentRecoveryOutput(c *gin.Context, body []byte, nested bool) error {
+	return observeOpenAIAgentRecoveryOutputWithState(c, body, nested, openAIUnambiguousUnknown)
+}
+
+func observeOpenAIAgentRecoveryOutputWithState(c *gin.Context, body []byte, nested bool, unambiguousState uint8) error {
 	request := openAIAgentRecoveryFromContext(c.Request.Context())
 	if request == nil || request.delivery == nil {
 		return nil
 	}
-	if !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
+	if unambiguousState == openAIUnambiguousInvalid {
 		return nil
 	}
-	path := "output"
-	if nested {
-		path = "response.output"
+	if nested && unambiguousState == openAIUnambiguousUnknown {
+		// Fast exit on delta/keepalive SSE frames that carry neither "response"
+		// nor "item": all recovery/shadow/tool observers are guaranteed no-ops.
+		var hasResponse, hasItem bool
+		if !jsonfast.ScanObjectFields(body, func(key, quoted []byte, needsDecode bool, _, _ int) bool {
+			if !hasResponse && jsonfast.KeyEquals(key, quoted, needsDecode, "response") {
+				hasResponse = true
+			} else if !hasItem && jsonfast.KeyEquals(key, quoted, needsDecode, "item") {
+				hasItem = true
+			}
+			return !(hasResponse && hasItem)
+		}) {
+			return nil
+		}
+		if !hasResponse && !hasItem {
+			return nil
+		}
 	}
-	if request.shadowCandidate != nil {
-		request.shadowUnsafeOutput = request.shadowUnsafeOutput || !openAIReadableShadowOutputSafe(body, path)
-		if nested && gjson.GetBytes(body, "item").IsObject() {
-			kind := gjson.GetBytes(body, "item.type").String()
+	if unambiguousState == openAIUnambiguousUnknown {
+		if !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
+			return nil
+		}
+	}
+	view := parseRawJSONView(body)
+	var outputRes, itemRes gjson.Result
+	if nested {
+		outputRes = view.Get("response.output")
+		itemRes = view.Get("item")
+	} else {
+		outputRes = view.Get("output")
+	}
+	completed := openAIAgentCompletedResponseFromView(view, nested)
+	outputSafeComputed := false
+	outputSafe := true
+	checkOutputSafe := func() bool {
+		if !outputSafeComputed {
+			outputSafe = openAIReadableShadowOutputSafeResult(outputRes)
+			outputSafeComputed = true
+		}
+		return outputSafe
+	}
+	if request.shadowCandidate != nil || request.shadowEligible {
+		request.shadowUnsafeOutput = request.shadowUnsafeOutput || !checkOutputSafe()
+		if nested && itemRes.IsObject() {
+			kind := itemRes.Get("type").String()
 			request.shadowUnsafeOutput = request.shadowUnsafeOutput || (kind != "agent_message" && kind != "message" && kind != "reasoning")
 		}
 	}
-	request.delivery.observeTools(body, nested)
-	items := openAIAgentRecoveryDigests(body, path)
-	// Even an early item/response event can already contain the entire opaque
-	// item. Fence it before any bytes are released, without granting success.
-	if nested {
-		items = append(items, openAIAgentRecoveryDigests(body, "item")...)
+	request.delivery.observeToolsValidated(view, outputRes, itemRes, nested, completed)
+	var outputDigests [][32]byte
+	var items [][32]byte
+	if bytes.Contains(body, []byte("agent_message")) || jsonfast.HasASCIIIdentUnicodeEscape(body) {
+		outputDigests = openAIAgentRecoveryDigestsFromResult(outputRes)
+		items = outputDigests
+		// Even an early item/response event can already contain the entire opaque
+		// item. Fence it before any bytes are released, without granting success.
+		if nested && itemRes.Exists() {
+			if itemDigests := openAIAgentRecoveryDigestsFromResult(itemRes); len(itemDigests) > 0 {
+				if len(items) == 0 {
+					items = itemDigests
+				} else {
+					combined := make([][32]byte, 0, len(items)+len(itemDigests))
+					combined = append(combined, items...)
+					combined = append(combined, itemDigests...)
+					items = combined
+				}
+			}
+		}
 	}
-	if openAIAgentCompletedResponse(body, nested) {
-		request.outputs = openAIAgentRecoveryDigests(body, path)
-		request.shadowOutputSafe = !request.shadowUnsafeOutput && openAIReadableShadowOutputSafe(body, path)
+	if completed {
+		request.outputs = outputDigests
+		request.shadowOutputSafe = !request.shadowUnsafeOutput && checkOutputSafe()
 	}
 	return request.delivery.reserve(items)
 }
@@ -798,7 +884,7 @@ func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryCompaction(ctx context.Co
 	if request.preservesHistory() && openAIAgentRecoveryInputDigest(body) != request.inputDigest {
 		return openAIAgentRecoveryError("wire_changed")
 	}
-	if request.previousResponseID != "" && gjson.GetBytes(body, "previous_response_id").String() != request.previousResponseID {
+	if request.previousResponseID != "" && parseRawJSONView(body).Get("previous_response_id").String() != request.previousResponseID {
 		return openAIAgentRecoveryError("owner_unavailable")
 	}
 	items := openAIAgentRecoveryItemDigests(body)
@@ -813,7 +899,7 @@ func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryCompaction(ctx context.Co
 	if request.disableOwnerBinding {
 		return s.checkOpenAIAgentRecoveryRecords(ctx, request, openAIAgentRecoveryBinding{})
 	}
-	model := gjson.GetBytes(body, "model").String()
+	model := parseRawJSONView(body).Get("model").String()
 	url := req.URL.String()
 	if openAIAgentRecoveryWireDigest(url, req.Header, model) == request.owner.wire ||
 		openAIAgentRecoveryWireDigest(url, withoutOpenAIRemoteCompactionV2Feature(req.Header), model) == request.owner.wire {

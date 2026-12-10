@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -154,7 +155,7 @@ func resolveOpenAIClientSessionIdentity(c *gin.Context, body []byte) openAIClien
 	bodyThreadIdentity := openAIIdentityValue{status: OpenAIClientSessionIdentityMissing}
 	bodySessionIdentity := openAIIdentityValue{status: OpenAIClientSessionIdentityMissing}
 	// Escaped keys must use the original parser to preserve identity conflicts.
-	if bytes.Contains(body, []byte("client_metadata")) || bytes.Contains(body, []byte(`\u`)) {
+	if bytes.Contains(body, []byte("client_metadata")) || jsonfast.HasASCIIIdentUnicodeEscape(body) {
 		root := parseRawJSONView(body)
 		bodyThreadIdentity = openAIClientMetadataIdentityAcrossEnvelope(root, "thread_id")
 		bodySessionIdentity = openAIClientMetadataIdentityAcrossEnvelope(root, "session_id")

@@ -3,7 +3,9 @@ package handler
 import (
 	"bytes"
 	"context"
+	"math"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -22,11 +24,89 @@ var inflightOutputLimitPaths = [...]string{
 	"generation_config.max_output_tokens",
 }
 
+func parsePositiveJSONInt(raw []byte) int {
+	if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' {
+		return 0
+	}
+	var n int64
+	simple := true
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < '0' || c > '9' {
+			simple = false
+			break
+		}
+		if n > (math.MaxInt64-int64(c-'0'))/10 {
+			simple = false
+			break
+		}
+		n = n*10 + int64(c-'0')
+	}
+	if simple {
+		if n > 0 {
+			return int(n)
+		}
+		return 0
+	}
+	if v := gjson.ParseBytes(raw); v.Type == gjson.Number && v.Int() > 0 {
+		return int(v.Int())
+	}
+	return 0
+}
+
 // requestMaxOutputTokens 从请求体中提取输出 token 上限（兼容 Anthropic / OpenAI Chat / Responses / Gemini）。
 func requestMaxOutputTokens(body []byte) int {
-	// Every supported field contains "max". Escaped keys must still be
-	// decoded by gjson, so only skip the lookups when neither can occur.
-	if !bytes.Contains(body, []byte("max")) && !bytes.Contains(body, []byte(`\u`)) {
+	// Every supported field contains "max". Escaped ASCII identifier keys
+	// still need scanning, while ordinary \u003c / CJK escapes cannot spell "max".
+	if !bytes.Contains(body, []byte("max")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
+		return 0
+	}
+	var vals [5]int
+	var seen [5]bool
+	if jsonfast.ScanObjectFields(body, func(key, quoted []byte, needsDecode bool, valStart, valEnd int) bool {
+		switch {
+		case !seen[0] && jsonfast.KeyEquals(key, quoted, needsDecode, "max_tokens"):
+			seen[0] = true
+			vals[0] = parsePositiveJSONInt(body[valStart:valEnd])
+			return vals[0] <= 0
+		case !seen[1] && jsonfast.KeyEquals(key, quoted, needsDecode, "max_completion_tokens"):
+			seen[1] = true
+			vals[1] = parsePositiveJSONInt(body[valStart:valEnd])
+		case !seen[2] && jsonfast.KeyEquals(key, quoted, needsDecode, "max_output_tokens"):
+			seen[2] = true
+			vals[2] = parsePositiveJSONInt(body[valStart:valEnd])
+		case !seen[3] && jsonfast.KeyEquals(key, quoted, needsDecode, "generationConfig"):
+			seen[3] = true
+			if valStart < valEnd && body[valStart] == '{' {
+				sub := body[valStart:valEnd]
+				jsonfast.ScanObjectFields(sub, func(sk, sq []byte, sNeeds bool, svs, sve int) bool {
+					if jsonfast.KeyEquals(sk, sq, sNeeds, "maxOutputTokens") {
+						vals[3] = parsePositiveJSONInt(sub[svs:sve])
+						return false
+					}
+					return true
+				})
+			}
+		case !seen[4] && jsonfast.KeyEquals(key, quoted, needsDecode, "generation_config"):
+			seen[4] = true
+			if valStart < valEnd && body[valStart] == '{' {
+				sub := body[valStart:valEnd]
+				jsonfast.ScanObjectFields(sub, func(sk, sq []byte, sNeeds bool, svs, sve int) bool {
+					if jsonfast.KeyEquals(sk, sq, sNeeds, "max_output_tokens") {
+						vals[4] = parsePositiveJSONInt(sub[svs:sve])
+						return false
+					}
+					return true
+				})
+			}
+		}
+		return true
+	}) {
+		for _, v := range vals {
+			if v > 0 {
+				return v
+			}
+		}
 		return 0
 	}
 	for _, path := range inflightOutputLimitPaths {

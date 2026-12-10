@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/tidwall/gjson"
 )
 
@@ -13,10 +14,10 @@ type openAIEncryptedReasoningAffinityKey struct{}
 // account selection. It does not change hard admission or capacity decisions.
 func WithOpenAIEncryptedReasoningAffinity(ctx context.Context, body []byte) context.Context {
 	// Escaped keys may still contain the field, so retain the original lookup.
-	if !bytes.Contains(body, []byte("encrypted_content")) && !bytes.Contains(body, []byte(`\u`)) {
+	if !bytes.Contains(body, []byte("encrypted_content")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
 		return context.WithValue(ctx, openAIEncryptedReasoningAffinityKey{}, false)
 	}
-	input := gjson.GetBytes(body, "input")
+	input := parseRawJSONView(body).Get("input")
 	found := false
 	visit := func(item gjson.Result) {
 		if item.Get("type").String() == "reasoning" {

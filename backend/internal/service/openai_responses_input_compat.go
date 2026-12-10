@@ -2,8 +2,9 @@ package service
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 )
 
 const openAIResponsesInputTextMaxChars = 10000000
@@ -15,7 +16,7 @@ func openAIResponsesMayNeedOrphanCleanup(body []byte) bool {
 }
 
 func openAIResponsesMayNeedOrphanCleanupWithTypes(body []byte, outputTypes []string) bool {
-	if bytes.Contains(body, []byte("_output")) || bytes.Contains(body, []byte(`\u`)) {
+	if bytes.Contains(body, []byte("_output")) || jsonfast.HasASCIIIdentUnicodeEscape(body) {
 		return true
 	}
 	for _, outputType := range outputTypes {
@@ -23,7 +24,7 @@ func openAIResponsesMayNeedOrphanCleanupWithTypes(body []byte, outputTypes []str
 			return true
 		}
 	}
-	return !json.Valid(body)
+	return !jsonfast.Valid(body)
 }
 
 // sanitizeOpenAIResponsesOrphanToolOutputs removes tool-output items that have

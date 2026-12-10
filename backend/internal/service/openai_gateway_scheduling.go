@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/gin-gonic/gin"
@@ -121,7 +122,7 @@ func explicitOpenAIRequestSessionID(c *gin.Context, body []byte) string {
 		sessionID = strings.TrimSpace(c.GetHeader(grokConversationIDHeader))
 	}
 	// Escaped keys still require the original envelope-aware lookup.
-	if sessionID == "" && (bytes.Contains(body, []byte("prompt_cache_key")) || bytes.Contains(body, []byte(`\u`))) {
+	if sessionID == "" && (bytes.Contains(body, []byte("prompt_cache_key")) || jsonfast.HasASCIIIdentUnicodeEscape(body)) {
 		sessionID = strings.TrimSpace(openAIRequestPayloadView(body).Get("prompt_cache_key").String())
 	}
 	if sessionID == "" && isGrokRequestContext(c) && len(body) > 0 {
@@ -216,7 +217,7 @@ func grokStickyAffinitySeed(sessionID string, body []byte) string {
 	}
 	model := ""
 	if len(body) > 0 {
-		model = strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
+		model = strings.ToLower(strings.TrimSpace(parseRawJSONView(body).Get("model").String()))
 	}
 	if model == "" {
 		return "grok-affinity:v1:" + sessionID

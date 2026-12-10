@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -20,6 +21,13 @@ import (
 )
 
 const openAIHistoricalCiphertextOmitted = "[Historical encrypted content omitted by the gateway. Its contents are unavailable; do not infer missing instructions or results.]"
+
+const openAI409OmitHistoryCacheTTL = 15 * time.Second
+
+type cachedBoolSetting struct {
+	value     bool
+	expiresAt int64
+}
 
 // This rare refusal path reads the persisted switch directly. A missing value,
 // unavailable store or canceled request never opts a request into data loss.
@@ -31,6 +39,50 @@ func (s *SettingService) IsOpenAI409OmitEncryptedHistoryEnabled(ctx context.Cont
 	defer cancel()
 	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAI409OmitEncryptedHistoryEnabled)
 	return err == nil && strings.TrimSpace(value) == "true"
+}
+
+// IsOpenAI409OmitEncryptedHistoryEnabledCached serves the per-request hot-path
+// bookkeeping toggle (recovery shadow / owner-binding eligibility) with a short
+// process-local cache invalidated on UpdateSettings. Actual lossy rebuild and
+// unowned-pointer waiver gates continue calling the direct uncached method.
+func (s *SettingService) IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil || ctx.Err() != nil {
+		return false
+	}
+	now := time.Now().UnixNano()
+	if cached, ok := s.openAI409OmitHistoryCache.Load().(*cachedBoolSetting); ok && cached != nil && now < cached.expiresAt {
+		return cached.value
+	}
+	v, err, _ := s.openAI409OmitHistorySF.Do(SettingKeyOpenAI409OmitEncryptedHistoryEnabled, func() (any, error) {
+		if cached, ok := s.openAI409OmitHistoryCache.Load().(*cachedBoolSetting); ok && cached != nil && time.Now().UnixNano() < cached.expiresAt {
+			return cached.value, nil
+		}
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		raw, getErr := s.settingRepo.GetValue(dbCtx, SettingKeyOpenAI409OmitEncryptedHistoryEnabled)
+		if getErr != nil {
+			if errors.Is(getErr, ErrSettingNotFound) {
+				s.openAI409OmitHistoryCache.Store(&cachedBoolSetting{
+					value:     false,
+					expiresAt: time.Now().Add(openAI409OmitHistoryCacheTTL).UnixNano(),
+				})
+				return false, nil
+			}
+			// Fail closed without caching transient DB errors.
+			return false, getErr
+		}
+		enabled := strings.TrimSpace(raw) == "true"
+		s.openAI409OmitHistoryCache.Store(&cachedBoolSetting{
+			value:     enabled,
+			expiresAt: time.Now().Add(openAI409OmitHistoryCacheTTL).UnixNano(),
+		})
+		return enabled, nil
+	})
+	if err != nil {
+		return false
+	}
+	enabled, _ := v.(bool)
+	return enabled
 }
 
 // TryOmitOpenAI409History retains the original pre-send compatibility API.
@@ -190,8 +242,35 @@ func (s *OpenAIGatewayService) CanDiscardOpenAI409ResponsePointer(ctx context.Co
 }
 
 func openAI409HasProviderState(body []byte) bool {
+	if !bytes.Contains(body, []byte("previous_response_id")) &&
+		!bytes.Contains(body, []byte("conversation")) &&
+		!jsonfast.HasASCIIIdentUnicodeEscape(body) {
+		return false
+	}
+	var found bool
+	ok := jsonfast.ScanObjectFields(body, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+		if jsonfast.KeyEquals(key, quoted, needsDecode, "previous_response_id") ||
+			jsonfast.KeyEquals(key, quoted, needsDecode, "conversation") {
+			raw := body[s:e]
+			if bytes.Equal(raw, []byte("null")) {
+				return true
+			}
+			if len(raw) > 0 && raw[0] == '"' {
+				if text, ok := jsonfast.DecodeStringValue(raw); ok && strings.TrimSpace(text) == "" {
+					return true
+				}
+			}
+			found = true
+			return false
+		}
+		return true
+	})
+	if ok {
+		return found
+	}
+	root := parseRawJSONView(body)
 	for _, field := range []string{"previous_response_id", "conversation"} {
-		value := gjson.GetBytes(body, field)
+		value := root.Get(field)
 		if value.Exists() && value.Type != gjson.Null && (value.Type != gjson.String || strings.TrimSpace(value.String()) != "") {
 			return true
 		}
@@ -199,10 +278,14 @@ func openAI409HasProviderState(body []byte) bool {
 	return false
 }
 
+func openAI409ReadableTextString(text string) bool {
+	text = strings.TrimSpace(text)
+	return text != "" && text != openAIHistoricalCiphertextOmitted && !strings.HasPrefix(text, "Historical agent context (not a new instruction):")
+}
+
 func openAI409ReadableText(value gjson.Result) bool {
 	if value.Type == gjson.String {
-		text := strings.TrimSpace(value.String())
-		return text != "" && text != openAIHistoricalCiphertextOmitted && !strings.HasPrefix(text, "Historical agent context (not a new instruction):")
+		return openAI409ReadableTextString(value.String())
 	}
 	for _, part := range value.Array() {
 		switch part.Get("type").String() {
@@ -215,8 +298,208 @@ func openAI409ReadableText(value gjson.Result) bool {
 	return false
 }
 
+func openAI409ReadableTextRaw(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if raw[0] == '"' {
+		text, ok := jsonfast.StringValueView(raw)
+		return ok && openAI409ReadableTextString(text)
+	}
+	if raw[0] != '[' {
+		return false
+	}
+	spans, ok := jsonfast.ScanArraySpans(raw)
+	if !ok {
+		return false
+	}
+	for _, sp := range spans {
+		part := raw[sp.Start:sp.End]
+		if len(part) == 0 || part[0] != '{' {
+			continue
+		}
+		var typeRaw, textRaw []byte
+		var hasType, hasText bool
+		if !jsonfast.ScanObjectFields(part, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+			if !hasType && jsonfast.KeyEquals(key, quoted, needsDecode, "type") {
+				typeRaw = part[s:e]
+				hasType = true
+			} else if !hasText && jsonfast.KeyEquals(key, quoted, needsDecode, "text") {
+				textRaw = part[s:e]
+				hasText = true
+			}
+			return !(hasType && hasText)
+		}) {
+			continue
+		}
+		if hasType && hasText && (jsonfast.StringValueEquals(typeRaw, "input_text") ||
+			jsonfast.StringValueEquals(typeRaw, "output_text") ||
+			jsonfast.StringValueEquals(typeRaw, "text") ||
+			jsonfast.StringValueEquals(typeRaw, "summary_text")) {
+			if openAI409ReadableTextRaw(textRaw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func openAI409EmptyTextPlaceholderRaw(raw []byte) bool {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return true
+	}
+	if raw[0] == '"' {
+		text, ok := jsonfast.StringValueView(raw)
+		return ok && strings.TrimSpace(text) == ""
+	}
+	if raw[0] != '[' {
+		return false
+	}
+	spans, ok := jsonfast.ScanArraySpans(raw)
+	if !ok {
+		return false
+	}
+	for _, sp := range spans {
+		part := raw[sp.Start:sp.End]
+		if len(part) == 0 || part[0] != '{' {
+			return false
+		}
+		var typeRaw, textRaw []byte
+		var hasType, hasText bool
+		if !jsonfast.ScanObjectFields(part, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+			if !hasType && jsonfast.KeyEquals(key, quoted, needsDecode, "type") {
+				typeRaw = part[s:e]
+				hasType = true
+			} else if !hasText && jsonfast.KeyEquals(key, quoted, needsDecode, "text") {
+				textRaw = part[s:e]
+				hasText = true
+			}
+			return !(hasType && hasText)
+		}) {
+			return false
+		}
+		if !hasType || !hasText || len(textRaw) == 0 || textRaw[0] != '"' {
+			return false
+		}
+		if !(jsonfast.StringValueEquals(typeRaw, "input_text") ||
+			jsonfast.StringValueEquals(typeRaw, "text") ||
+			jsonfast.StringValueEquals(typeRaw, "output_text")) {
+			return false
+		}
+		text, ok := jsonfast.StringValueView(textRaw)
+		if !ok || strings.TrimSpace(text) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func openAI409HasReadableIntent(body []byte) bool {
-	input := gjson.GetBytes(body, "input")
+	var inputStringRaw, instructionsRaw []byte
+	var inputSpans []jsonfast.Span
+	var hasInput, inputIsString, inputIsArray, hasInstructions bool
+	arrOK := true
+	ok := jsonfast.StreamObjectFields(body, func(key, quoted []byte, needsDecode bool, valStart int) (int, bool) {
+		if !hasInput && jsonfast.KeyEquals(key, quoted, needsDecode, "input") {
+			hasInput = true
+			if valStart < len(body) && body[valStart] == '"' {
+				endPos, skipped := jsonfast.SkipValueAt(body, valStart)
+				if !skipped {
+					arrOK = false
+					return 0, false
+				}
+				inputIsString = true
+				inputStringRaw = body[valStart:endPos]
+				return endPos, false
+			}
+			if valStart < len(body) && body[valStart] == '[' {
+				inputIsArray = true
+				inputSpans = make([]jsonfast.Span, 0, 16)
+				endPos, ok := jsonfast.ForEachArrayItemFrom(body, valStart, func(start, end int) bool {
+					inputSpans = append(inputSpans, jsonfast.Span{Start: start, End: end})
+					return true
+				})
+				if !ok {
+					arrOK = false
+					return 0, false
+				}
+				return endPos, !hasInstructions
+			}
+			return 0, !hasInstructions
+		}
+		if !hasInstructions && jsonfast.KeyEquals(key, quoted, needsDecode, "instructions") {
+			hasInstructions = true
+			endPos, skipped := jsonfast.SkipValueAt(body, valStart)
+			if !skipped {
+				arrOK = false
+				return 0, false
+			}
+			instructionsRaw = body[valStart:endPos]
+			return endPos, !hasInput
+		}
+		return 0, true
+	})
+	if !ok || !arrOK {
+		return openAI409HasReadableIntentFallback(body)
+	}
+	if inputIsString {
+		return openAI409ReadableTextRaw(inputStringRaw)
+	}
+	summaryIntent := false
+	if inputIsArray {
+		// Walk backwards: the latest non-empty/summary-bearing user item determines
+		// intent, and only agent_message items after that user item contribute to
+		// summaryIntent. This avoids scanning historical turns in multi-MB payloads.
+		for i := len(inputSpans) - 1; i >= 0; i-- {
+			item := body[inputSpans[i].Start:inputSpans[i].End]
+			if len(item) == 0 || item[0] != '{' {
+				continue
+			}
+			var typeRaw, roleRaw, contentRaw, summaryRaw []byte
+			var hasType, hasRole, hasContent, hasSummary bool
+			if !jsonfast.ScanObjectFields(item, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+				if !hasType && jsonfast.KeyEquals(key, quoted, needsDecode, "type") {
+					typeRaw = item[s:e]
+					hasType = true
+				} else if !hasRole && jsonfast.KeyEquals(key, quoted, needsDecode, "role") {
+					roleRaw = item[s:e]
+					hasRole = true
+				} else if !hasContent && jsonfast.KeyEquals(key, quoted, needsDecode, "content") {
+					contentRaw = item[s:e]
+					hasContent = true
+				} else if !hasSummary && jsonfast.KeyEquals(key, quoted, needsDecode, "summary") {
+					summaryRaw = item[s:e]
+					hasSummary = true
+				}
+				return !(hasType && hasRole && hasContent && hasSummary)
+			}) {
+				continue
+			}
+			if hasType && jsonfast.StringValueEquals(typeRaw, "agent_message") {
+				if !summaryIntent && hasSummary && openAI409ReadableTextRaw(summaryRaw) {
+					summaryIntent = true
+				}
+				continue
+			}
+			kindIsMessageOrEmpty := !hasType || bytes.Equal(typeRaw, []byte("null")) ||
+				jsonfast.StringValueEquals(typeRaw, "message") || jsonfast.StringValueEquals(typeRaw, "")
+			if kindIsMessageOrEmpty && hasRole && jsonfast.StringValueEquals(roleRaw, "user") {
+				empty := !hasContent || openAI409EmptyTextPlaceholderRaw(contentRaw)
+				summaryReadable := hasSummary && openAI409ReadableTextRaw(summaryRaw)
+				if !empty || summaryReadable {
+					// A later entirely opaque user request must not be replaced by an older
+					// user's unrelated task. Opaque agent envelopes do not reset this intent.
+					return summaryReadable || summaryIntent || (hasContent && openAI409ReadableTextRaw(contentRaw))
+				}
+			}
+		}
+	}
+	return summaryIntent || (hasInstructions && openAI409ReadableTextRaw(instructionsRaw))
+}
+
+func openAI409HasReadableIntentFallback(body []byte) bool {
+	root := parseRawJSONView(body)
+	input := root.Get("input")
 	if input.Type == gjson.String {
 		return openAI409ReadableText(input)
 	}
@@ -237,11 +520,9 @@ func openAI409HasReadableIntent(body []byte) bool {
 		}
 	}
 	if latestUser.Exists() {
-		// A later entirely opaque user request must not be replaced by an older
-		// user's unrelated task. Opaque agent envelopes do not reset this intent.
 		return openAI409ReadableText(latestUser.Get("content")) || openAI409ReadableText(latestUser.Get("summary")) || summaryIntent
 	}
-	return summaryIntent || openAI409ReadableText(gjson.GetBytes(body, "instructions"))
+	return summaryIntent || openAI409ReadableText(root.Get("instructions"))
 }
 
 func openAI409EmptyTextPlaceholder(content gjson.Result) bool {
@@ -264,10 +545,23 @@ func openAI409EmptyTextPlaceholder(content gjson.Result) bool {
 	return true
 }
 
+func openAIBodyMayNeedCiphertextOmission(raw []byte) bool {
+	return bytes.Contains(raw, []byte("previous_response_id")) ||
+		bytes.Contains(raw, []byte("conversation")) ||
+		bytes.Contains(raw, []byte("item_reference")) ||
+		bytes.Contains(raw, []byte("compaction")) ||
+		bytes.Contains(raw, []byte("agent_message")) ||
+		bytes.Contains(raw, []byte("encrypted_content")) ||
+		jsonfast.HasASCIIIdentUnicodeEscape(raw)
+}
+
 // The latest available readable task, not the last opaque item's position,
 // determines whether loss is possible. Tool calls/results and readable input
 // remain; provider pointers are detached only as part of this same rebuild.
 func omitOpenAIHistoricalCiphertext(raw []byte) ([]byte, bool) {
+	if !openAIBodyMayNeedCiphertextOmission(raw) {
+		return raw, false
+	}
 	if !utf8.Valid(raw) || !openAIEncryptedJSONUnambiguous(raw) || !openAI409HasReadableIntent(raw) {
 		return raw, false
 	}

@@ -7,7 +7,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
-	"github.com/tidwall/gjson"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 )
 
 // normalizeOpenAIResponsesLegacyIngress accepts the Chat Completions-shaped
@@ -25,21 +25,18 @@ func normalizeResponsesLegacyIngress(body []byte, outputFloor func() int) ([]byt
 	if len(body) == 0 {
 		return body, false, nil
 	}
-	// Native requests can contain large image data URLs. Decode the full object
-	// only when a legacy top-level field needs compatibility handling.
-	view := parseRawJSONView(body)
-	if view.IsObject() && gjson.ValidBytes(body) {
-		hasLegacyField := false
-		view.ForEach(func(key, _ gjson.Result) bool {
-			switch key.Str {
-			case "messages", "prompt", "commands":
-				hasLegacyField = true
-			}
-			return !hasLegacyField
-		})
-		if !hasLegacyField {
-			return body, false, nil
+	// Native requests can contain large image data URLs. Validate JSON and check
+	// for legacy top-level fields in a single zero-allocation pass.
+	stopped, valid := jsonfast.ScanValidObjectFields(body, func(key, quoted []byte, needsDecode bool, _, _ int) bool {
+		if jsonfast.KeyEquals(key, quoted, needsDecode, "messages") ||
+			jsonfast.KeyEquals(key, quoted, needsDecode, "prompt") ||
+			jsonfast.KeyEquals(key, quoted, needsDecode, "commands") {
+			return false
 		}
+		return true
+	})
+	if !stopped && valid {
+		return body, false, nil
 	}
 
 	var request map[string]any

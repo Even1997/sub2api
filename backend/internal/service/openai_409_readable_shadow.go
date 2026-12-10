@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -72,16 +74,24 @@ func (r *openAIAgentRecoveryRequest) shadowEpochKey(item [32]byte) string {
 func (s *OpenAIGatewayService) RestoreOpenAIReadableShadow(ctx context.Context, c *gin.Context, body []byte, session string) (restoredCtx context.Context, restoredBody []byte) {
 	state := openAIRecoveryShadowState{lookup: "not_consulted", epoch: "not_checked"}
 	defer func() { restoredCtx = context.WithValue(restoredCtx, openAIRecoveryShadowStateKey{}, state) }()
-	if s == nil || s.settingService == nil || openAI409HasReadableIntent(body) ||
+	if s == nil || s.settingService == nil ||
+		(!bytes.Contains(body, []byte("agent_message")) && !jsonfast.HasASCIIIdentUnicodeEscape(body)) ||
 		isOpenAIResponsesCompactPath(c) || isOpenAINativeCompactionV2(c) ||
+		openAI409HasReadableIntent(body) ||
 		!utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
 		return ctx, body
 	}
 	items := openAIAgentRecoveryItemDigests(body)
-	if len(items) != 1 || !gjson.GetBytes(body, "input").IsArray() || len(gjson.GetBytes(body, "input").Array()) != 1 {
+	root := parseRawJSONView(body)
+	inputView := root.Get("input")
+	if len(items) != 1 || !inputView.IsArray() {
 		return ctx, body
 	}
-	for _, item := range gjson.GetBytes(body, "input").Array() {
+	inputItems := inputView.Array()
+	if len(inputItems) != 1 {
+		return ctx, body
+	}
+	for _, item := range inputItems {
 		if item.Get("type").String() != "agent_message" {
 			// A media/opaque user request or new tool result can be a distinct
 			// task. Never replace that unknown intent with an older objective.
@@ -90,10 +100,10 @@ func (s *OpenAIGatewayService) RestoreOpenAIReadableShadow(ctx context.Context, 
 	}
 	keyID := getAPIKeyIDFromContext(c)
 	r := &openAIAgentRecoveryRequest{keyID: keyID, userID: openAIReadableRecoveryUser(c, keyID),
-		groupID: getOpenAIGroupIDFromContext(c), session: session, shadowModel: gjson.GetBytes(body, "model").String()}
+		groupID: getOpenAIGroupIDFromContext(c), session: session, shadowModel: root.Get("model").String()}
 	store, ok := s.cache.(OpenAIReadableShadowCache)
 	if !ok || r.userID <= 0 || r.keyID <= 0 || r.session == "" || r.shadowModel == "" ||
-		!s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
+		!s.settingService.IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx) {
 		return ctx, body
 	}
 	storeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -235,15 +245,209 @@ func (s *OpenAIGatewayService) checkOpenAIReadableShadowFences(ctx context.Conte
 	return nil
 }
 
+// openAIReadableShadowFastEligible performs a single zero-allocation precheck
+// to reject requests that can never fit within OpenAIReadableShadowMaxBytes or
+// contain unsupported item types/roles/parts, avoiding multi-MB decode/marshal
+// churn on ordinary large requests.
+//
+// Any malformed JSON or ambiguous escape falls through (returns true) so the
+// full validator keeps exact error/refusal semantics.
+func openAIReadableShadowFastEligible(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	eligible := true
+	minBytes := 0
+	seenInput := false
+	seenInstructions := false
+
+	ok := jsonfast.StreamObjectFields(body, func(key, quoted []byte, needsDecode bool, valStart int) (int, bool) {
+		if !seenInstructions && jsonfast.KeyEquals(key, quoted, needsDecode, "instructions") {
+			seenInstructions = true
+			valEnd, vOK := jsonfast.SkipValueAt(body, valStart)
+			if !vOK {
+				return 0, false
+			}
+			instructionsRaw := body[valStart:valEnd]
+			if len(instructionsRaw) > 0 && !bytes.Equal(instructionsRaw, []byte("null")) {
+				if instructionsRaw[0] != '"' || len(instructionsRaw) > OpenAIReadableShadowMaxBytes {
+					eligible = false
+					return 0, false
+				}
+				minBytes += len(instructionsRaw)
+				if minBytes > OpenAIReadableShadowMaxBytes {
+					eligible = false
+					return 0, false
+				}
+			}
+			return valEnd, !(seenInput && seenInstructions)
+		}
+
+		if !seenInput && jsonfast.KeyEquals(key, quoted, needsDecode, "input") {
+			seenInput = true
+			if valStart >= len(body) {
+				return 0, false
+			}
+			switch body[valStart] {
+			case '"':
+				valEnd, vOK := jsonfast.SkipValueAt(body, valStart)
+				if !vOK {
+					return 0, false
+				}
+				if minBytes+(valEnd-valStart) > OpenAIReadableShadowMaxBytes {
+					eligible = false
+					return 0, false
+				}
+				minBytes += valEnd - valStart
+				return valEnd, !(seenInput && seenInstructions)
+			case '[':
+				// Stream each array element and bail out the instant minBytes > 64 KB
+				// or an unsupported item shape is encountered, without scanning the
+				// remainder of a multi-MB input array.
+				endPos, arrOK := jsonfast.ForEachArrayItemFrom(body, valStart, func(start, end int) bool {
+					item := body[start:end]
+					if len(item) == 0 || item[0] != '{' {
+						eligible = false
+						return false
+					}
+					var typeRaw, roleRaw, contentRaw, outputRaw, argsRaw, statusRaw, callIDRaw []byte
+					var hasType, hasRole, hasContent, hasOutput, hasArgs, hasStatus, hasCallID bool
+					if !jsonfast.ScanObjectFields(item, func(k, q []byte, nd bool, s, e int) bool {
+						switch {
+						case !hasType && jsonfast.KeyEquals(k, q, nd, "type"):
+							typeRaw, hasType = item[s:e], true
+						case !hasRole && jsonfast.KeyEquals(k, q, nd, "role"):
+							roleRaw, hasRole = item[s:e], true
+						case !hasContent && jsonfast.KeyEquals(k, q, nd, "content"):
+							contentRaw, hasContent = item[s:e], true
+						case !hasOutput && jsonfast.KeyEquals(k, q, nd, "output"):
+							outputRaw, hasOutput = item[s:e], true
+						case !hasArgs && jsonfast.KeyEquals(k, q, nd, "arguments"):
+							argsRaw, hasArgs = item[s:e], true
+						case !hasStatus && jsonfast.KeyEquals(k, q, nd, "status"):
+							statusRaw, hasStatus = item[s:e], true
+						case !hasCallID && jsonfast.KeyEquals(k, q, nd, "call_id"):
+							callIDRaw, hasCallID = item[s:e], true
+						}
+						return true
+					}) {
+						// Malformed item: fall back to full validator.
+						return false
+					}
+
+					kindIsEmptyOrMsg := !hasType || bytes.Equal(typeRaw, []byte("null")) ||
+						jsonfast.StringValueEquals(typeRaw, "") || jsonfast.StringValueEquals(typeRaw, "message")
+					switch {
+					case kindIsEmptyOrMsg:
+						if !hasRole || !(jsonfast.StringValueEquals(roleRaw, "user") ||
+							jsonfast.StringValueEquals(roleRaw, "assistant") ||
+							jsonfast.StringValueEquals(roleRaw, "system") ||
+							jsonfast.StringValueEquals(roleRaw, "developer")) {
+							eligible = false
+							return false
+						}
+						if hasContent && len(contentRaw) > 0 && !bytes.Equal(contentRaw, []byte("null")) {
+							if contentRaw[0] == '"' {
+								minBytes += len(contentRaw)
+							} else if contentRaw[0] == '[' {
+								if !bytes.Contains(contentRaw, []byte("encrypted_content")) && !jsonfast.HasASCIIIdentUnicodeEscape(contentRaw) {
+									minBytes += len(contentRaw)
+								}
+							} else {
+								eligible = false
+								return false
+							}
+						}
+					case jsonfast.StringValueEquals(typeRaw, "function_call") || jsonfast.StringValueEquals(typeRaw, "custom_tool_call"):
+						if !hasCallID || len(callIDRaw) <= 2 || callIDRaw[0] != '"' {
+							eligible = false
+							return false
+						}
+						if hasStatus && !jsonfast.StringValueEquals(statusRaw, "completed") {
+							eligible = false
+							return false
+						}
+						if hasArgs {
+							minBytes += len(argsRaw)
+						}
+					case jsonfast.StringValueEquals(typeRaw, "function_call_output") || jsonfast.StringValueEquals(typeRaw, "custom_tool_call_output"):
+						if !hasCallID || len(callIDRaw) <= 2 || callIDRaw[0] != '"' {
+							eligible = false
+							return false
+						}
+						if hasStatus && !jsonfast.StringValueEquals(statusRaw, "completed") {
+							eligible = false
+							return false
+						}
+						if !hasOutput || len(outputRaw) == 0 || bytes.Equal(outputRaw, []byte("null")) {
+							eligible = false
+							return false
+						}
+						if outputRaw[0] == '"' {
+							minBytes += len(outputRaw)
+						} else if outputRaw[0] == '[' {
+							if !bytes.Contains(outputRaw, []byte("encrypted_content")) && !jsonfast.HasASCIIIdentUnicodeEscape(outputRaw) {
+								minBytes += len(outputRaw)
+							}
+						} else {
+							eligible = false
+							return false
+						}
+					case jsonfast.StringValueEquals(typeRaw, "agent_message") ||
+						jsonfast.StringValueEquals(typeRaw, "reasoning") ||
+						jsonfast.StringValueEquals(typeRaw, "item_reference") ||
+						jsonfast.StringValueEquals(typeRaw, "compaction") ||
+						jsonfast.StringValueEquals(typeRaw, "compaction_summary"):
+						// May shrink or be dropped during omission/replay.
+					default:
+						eligible = false
+						return false
+					}
+
+					if minBytes > OpenAIReadableShadowMaxBytes {
+						eligible = false
+						return false
+					}
+					return true
+				})
+				if !eligible {
+					return 0, false
+				}
+				if !arrOK || endPos <= valStart {
+					return 0, false
+				}
+				return endPos, !(seenInput && seenInstructions)
+			case 'n':
+				valEnd, vOK := jsonfast.SkipValueAt(body, valStart)
+				if !vOK {
+					return 0, false
+				}
+				return valEnd, !(seenInput && seenInstructions)
+			default:
+				eligible = false
+				return 0, false
+			}
+		}
+		return 0, true
+	})
+	if !ok {
+		return true
+	}
+	return eligible
+}
+
 // Only portable text and already paired tool calls/results are retained. An
 // unknown item or an unpaired call/result loses shadow availability; it does
 // not reject an otherwise valid original request or resubmit a tool.
 func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
+	if !openAIReadableShadowFastEligible(body) {
+		return nil
+	}
 	if !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) || !openAI409HasReadableIntent(body) {
 		return nil
 	}
 	clean := body
-	if input := gjson.GetBytes(clean, "input"); input.Type == gjson.String {
+	if input := parseRawJSONView(clean).Get("input"); input.Type == gjson.String {
 		value, _ := json.Marshal([]any{map[string]any{"type": "message", "role": "user", "content": input.String()}})
 		clean, _ = sjson.SetRawBytes(clean, "input", value)
 	}
@@ -252,15 +456,19 @@ func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
 	// contributes only gateway attribution/omission notices, not a newer task.
 	// Its identity still belongs to the original request's owner/epoch fences.
 	// Never identify generated messages by text: clients can supply that text.
-	items := gjson.GetBytes(clean, "input").Array()
+	items := parseRawJSONView(clean).Get("input").Array()
+	hasAgentMessage := false
 	portable := make([]json.RawMessage, 0, len(items))
 	independent := make([]json.RawMessage, 0, len(items))
 	removed := false
 	for _, item := range items {
-		if item.Get("type").String() != "agent_message" {
+		isAgent := item.Get("type").String() == "agent_message"
+		if !isAgent {
 			independent = append(independent, json.RawMessage(item.Raw))
+		} else {
+			hasAgentMessage = true
 		}
-		if item.Get("type").String() == "agent_message" &&
+		if isAgent &&
 			openAIReadableShadowAgentTextEmpty(item.Get("content")) &&
 			openAIReadableShadowAgentTextEmpty(item.Get("summary")) {
 			removed = true
@@ -282,19 +490,26 @@ func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
 	// classify retained envelopes as assistant history when the original
 	// non-agent input/instructions supplies intent independently. This uses
 	// the unchanged latest-user rules, including opaque-user boundaries.
-	encoded, err := json.Marshal(independent)
-	if err != nil {
-		return nil
+	hasIndependentIntent := true
+	if hasAgentMessage {
+		encoded, err := json.Marshal(independent)
+		if err != nil {
+			return nil
+		}
+		independentBody, err := sjson.SetRawBytes(clean, "input", encoded)
+		if err != nil {
+			return nil
+		}
+		hasIndependentIntent = openAI409HasReadableIntent(independentBody)
 	}
-	independentBody, err := sjson.SetRawBytes(clean, "input", encoded)
-	if err != nil {
-		return nil
+	var originalItems []gjson.Result
+	if hasAgentMessage && hasIndependentIntent {
+		originalItems = parseRawJSONView(clean).Get("input").Array()
 	}
-	hasIndependentIntent := openAI409HasReadableIntent(independentBody)
-	originalItems := gjson.GetBytes(clean, "input").Array()
 	if omitted, changed := omitOpenAIHistoricalCiphertext(clean); changed {
 		clean = omitted
 	}
+	var err error
 	clean, err = prepareOpenAI409ReadableReplay(clean)
 	if err != nil {
 		return nil
@@ -304,47 +519,54 @@ func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
 	// shadow hides the preceding genuine intent when the snapshot is restored.
 	// Retain its readable metadata as assistant context; ownership/epoch fences
 	// retain the envelope's identity. Dropping it would lose summaries/content.
-	portable = portable[:0]
-	items = gjson.GetBytes(clean, "input").Array()
-	for i, item := range items {
-		raw := []byte(item.Raw)
-		// Provenance is the original typed envelope, not a text prefix that a
-		// caller could also use in a genuine new user message.
-		if hasIndependentIntent && i < len(originalItems) && originalItems[i].Get("type").String() == "agent_message" {
-			if len(items) != len(originalItems) || item.Get("type").String() != "message" ||
-				!strings.HasPrefix(item.Get("content.0.text").String(), "Historical agent context (not a new instruction): ") {
-				return nil
-			}
-			var message map[string]any
-			if decodeOpenAIJSONUseNumber(raw, &message) != nil {
-				return nil
-			}
-			message["role"] = "assistant"
-			parts, ok := message["content"].([]any)
-			if !ok {
-				return nil
-			}
-			for _, value := range parts {
-				if part, ok := value.(map[string]any); ok && part["type"] == "input_text" {
-					part["type"] = "output_text"
+	if hasAgentMessage && hasIndependentIntent {
+		portable = portable[:0]
+		items = parseRawJSONView(clean).Get("input").Array()
+		rewroteAny := false
+		for i, item := range items {
+			raw := []byte(item.Raw)
+			// Provenance is the original typed envelope, not a text prefix that a
+			// caller could also use in a genuine new user message.
+			if i < len(originalItems) && originalItems[i].Get("type").String() == "agent_message" {
+				if len(items) != len(originalItems) || item.Get("type").String() != "message" ||
+					!strings.HasPrefix(item.Get("content.0.text").String(), "Historical agent context (not a new instruction): ") {
+					return nil
 				}
+				var message map[string]any
+				if decodeOpenAIJSONUseNumber(raw, &message) != nil {
+					return nil
+				}
+				message["role"] = "assistant"
+				parts, ok := message["content"].([]any)
+				if !ok {
+					return nil
+				}
+				for _, value := range parts {
+					if part, ok := value.(map[string]any); ok && part["type"] == "input_text" {
+						part["type"] = "output_text"
+					}
+				}
+				raw, err = json.Marshal(message)
+				if err != nil {
+					return nil
+				}
+				rewroteAny = true
 			}
-			raw, err = json.Marshal(message)
+			portable = append(portable, raw)
+		}
+		if rewroteAny {
+			encoded, err := json.Marshal(portable)
+			if err != nil {
+				return nil
+			}
+			clean, err = sjson.SetRawBytes(clean, "input", encoded)
 			if err != nil {
 				return nil
 			}
 		}
-		portable = append(portable, raw)
 	}
-	encoded, err = json.Marshal(portable)
-	if err != nil {
-		return nil
-	}
-	clean, err = sjson.SetRawBytes(clean, "input", encoded)
-	if err != nil {
-		return nil
-	}
-	input := gjson.GetBytes(clean, "input")
+	cleanView := parseRawJSONView(clean)
+	input := cleanView.Get("input")
 	if !input.IsArray() || len(input.Raw) > OpenAIReadableShadowMaxBytes {
 		return nil
 	}
@@ -385,7 +607,7 @@ func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
 		}
 	}
 	record := &openAIReadableShadow{Version: 2, Input: json.RawMessage(input.Raw)}
-	if instructions := gjson.GetBytes(clean, "instructions"); instructions.Exists() {
+	if instructions := cleanView.Get("instructions"); instructions.Exists() {
 		if instructions.Type != gjson.String && instructions.Type != gjson.Null {
 			return nil
 		}
@@ -442,25 +664,53 @@ func openAIReadableShadowTextOnly(content gjson.Result) bool {
 }
 
 func openAIReadableShadowOutputSafe(body []byte, path string) bool {
-	for _, item := range gjson.GetBytes(body, path).Array() {
+	return openAIReadableShadowOutputSafeResult(parseRawJSONView(body).Get(path))
+}
+
+func openAIReadableShadowOutputSafeResult(output gjson.Result) bool {
+	if !output.IsArray() {
+		return true
+	}
+	safe := true
+	output.ForEach(func(_, item gjson.Result) bool {
 		switch item.Get("type").String() {
 		case "agent_message", "message", "reasoning":
+			return true
 		default:
+			safe = false
 			return false // In particular, new tool work is not a completed result.
 		}
-	}
-	return true
+	})
+	return safe
 }
+
+const openAIReadableShadowLazyRetainMaxBytes = 256 * 1024
 
 func (s *OpenAIGatewayService) prepareOpenAIReadableShadow(ctx context.Context, r *openAIAgentRecoveryRequest, body []byte) {
 	r.shadowCandidate = nil
+	r.shadowEligible = false
+	r.shadowSource = nil
 	if r.userID <= 0 || r.shadowModel == "" || !r.shadowReadableIntent || r.disallowLearning ||
-		s.settingService == nil || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
+		s.settingService == nil || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx) {
 		return
 	}
-	if _, ok := s.cache.(OpenAIReadableShadowCache); ok {
-		r.shadowCandidate = openAIReadableShadowCandidate(body)
+	if _, ok := s.cache.(OpenAIReadableShadowCache); !ok {
+		return
 	}
+	if !openAIReadableShadowFastEligible(body) {
+		return
+	}
+	if len(body) <= openAIReadableShadowLazyRetainMaxBytes {
+		// Defer candidate construction until publishReadableShadow actually
+		// observes an opaque agent_message output. Small bodies stay bounded.
+		r.shadowEligible = true
+		r.shadowSource = body
+		return
+	}
+	// Rare case: >256 KB body whose plain readable portion could still shrink
+	// below 64 KB after ciphertext omission. Build eagerly so we do not pin a
+	// large raw body slice across a long-lived streaming response.
+	r.shadowCandidate = openAIReadableShadowCandidate(body)
 }
 
 // Called inside delivery.once, after owner CAS, and only following a real
@@ -473,8 +723,12 @@ func (d *openAIAgentRecoveryDelivery) publishReadableShadow(ctx context.Context)
 	}
 	store, ok := d.service.cache.(OpenAIReadableShadowCache)
 	owners, owns := d.service.cache.(OpenAIAgentRecoveryCache)
-	if !ok || !owns || d.service.settingService == nil || !d.service.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
+	if !ok || !owns || d.service.settingService == nil || !d.service.settingService.IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx) {
 		return
+	}
+	if r.shadowCandidate == nil && r.shadowEligible && len(r.shadowSource) > 0 {
+		r.shadowCandidate = openAIReadableShadowCandidate(r.shadowSource)
+		r.shadowSource = nil
 	}
 	for _, item := range r.outputs {
 		if r.known[r.itemKey(item)] || r.shadowCandidate == nil || !r.shadowOutputSafe {
