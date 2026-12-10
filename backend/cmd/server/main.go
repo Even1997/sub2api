@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/setup"
@@ -61,7 +62,25 @@ func main() {
 	// Parse command line flags
 	setupMode := flag.Bool("setup", false, "Run setup wizard in CLI mode")
 	showVersion := flag.Bool("version", false, "Show version information")
+	apply := flag.Bool("migrate-only", false, "Apply database migrations and exit")
+	check := flag.Bool("check-migrations", false, "Check database migration history without writing")
 	flag.Parse()
+	if *apply || *check {
+		if *apply && *check || *setupMode || *showVersion || flag.NArg() != 0 {
+			log.Fatal("use one migration command with no other flags or arguments")
+		}
+		cfg, err := config.LoadForMigrations()
+		if err != nil {
+			log.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		if err := repository.RunConfiguredMigrations(ctx, cfg, *check); err != nil {
+			log.Fatalf("Migration command failed: %v", err)
+		}
+		log.Print("Migration command succeeded")
+		return
+	}
 
 	if *showVersion {
 		log.Printf("Sub2API %s (commit: %s, built: %s)\n", Version, Commit, Date)

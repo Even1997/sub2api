@@ -124,6 +124,87 @@ func ApplyMigrations(ctx context.Context, db *sql.DB) error {
 	return applyMigrationsFS(ctx, db, migrations.FS)
 }
 
+func readMigrationSQL(fsys fs.FS, name string) (string, string, error) {
+	data, err := fs.ReadFile(fsys, name)
+	if err != nil {
+		return "", "", fmt.Errorf("read migration %s: %w", name, err)
+	}
+	content := strings.TrimSpace(string(data))
+	sum := sha256.Sum256([]byte(content))
+	return content, hex.EncodeToString(sum[:]), nil
+}
+
+func readMigrationHistory(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (map[string]string, error) {
+	rows, err := q.QueryContext(ctx, "SELECT filename, checksum FROM schema_migrations")
+	if err != nil {
+		return nil, fmt.Errorf("read migration history: %w", err)
+	}
+	defer rows.Close()
+	applied := make(map[string]string)
+	for rows.Next() {
+		var name, checksum string
+		if err := rows.Scan(&name, &checksum); err != nil {
+			return nil, err
+		}
+		applied[name] = checksum
+	}
+	return applied, rows.Err()
+}
+
+// CheckMigrations validates only the embedded journal in a read-only transaction.
+func CheckMigrations(ctx context.Context, db *sql.DB) error {
+	return checkMigrationsFS(ctx, db, migrations.FS)
+}
+
+func checkMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
+	if db == nil {
+		return errors.New("nil sql db")
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var locked bool
+	if err := tx.QueryRowContext(ctx, "SELECT pg_try_advisory_xact_lock_shared($1)", migrationsAdvisoryLockID).Scan(&locked); err != nil {
+		return err
+	}
+	if !locked {
+		return errors.New("migration in progress; retry after it finishes")
+	}
+	applied, err := readMigrationHistory(ctx, tx)
+	if err != nil {
+		return err
+	}
+	files, err := fs.Glob(fsys, "*.sql")
+	if err != nil {
+		return err
+	}
+	for _, name := range files {
+		content, checksum, err := readMigrationSQL(fsys, name)
+		if err != nil {
+			return err
+		}
+		if content == "" {
+			continue
+		}
+		existing, ok := applied[name]
+		if !ok {
+			return fmt.Errorf("pending migration: %s", name)
+		}
+		if existing != checksum && !isMigrationChecksumCompatible(name, existing, checksum) {
+			return fmt.Errorf("migration %s checksum mismatch", name)
+		}
+		delete(applied, name)
+	}
+	for unknown := range applied {
+		return fmt.Errorf("unknown applied migration: %s", unknown)
+	}
+	return nil
+}
+
 // applyMigrationsFS 是迁移执行的核心实现。
 // 它从指定的文件系统读取 SQL 迁移文件并按顺序应用。
 //
@@ -185,27 +266,20 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 	}
 	sort.Strings(files) // 确保按文件名顺序执行迁移
 
+	applied, err := readMigrationHistory(ctx, lockConn)
+	if err != nil {
+		return err
+	}
+
 	for _, name := range files {
-		// 读取迁移文件内容
-		contentBytes, err := fs.ReadFile(fsys, name)
+		content, checksum, err := readMigrationSQL(fsys, name)
 		if err != nil {
-			return fmt.Errorf("read migration %s: %w", name, err)
+			return err
 		}
-
-		content := strings.TrimSpace(string(contentBytes))
 		if content == "" {
-			continue // 跳过空文件
+			continue
 		}
-
-		// 计算文件内容的 SHA256 校验和，用于检测文件是否被修改。
-		// 这是一种防篡改机制：如果有人修改了已应用的迁移文件，系统会拒绝启动。
-		sum := sha256.Sum256([]byte(content))
-		checksum := hex.EncodeToString(sum[:])
-
-		// 检查该迁移是否已经应用
-		var existing string
-		rowErr := lockConn.QueryRowContext(ctx, "SELECT checksum FROM schema_migrations WHERE filename = $1", name).Scan(&existing)
-		if rowErr == nil {
+		if existing, found := applied[name]; found {
 			// 迁移已应用，验证校验和是否匹配
 			if existing != checksum {
 				// 兼容特定历史误改场景（仅白名单规则），其余仍保持严格不可变约束。
@@ -225,9 +299,6 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 				)
 			}
 			continue // 迁移已应用且校验和匹配，跳过
-		}
-		if !errors.Is(rowErr, sql.ErrNoRows) {
-			return fmt.Errorf("check migration %s: %w", name, rowErr)
 		}
 
 		nonTx, err := validateMigrationExecutionMode(name, content)
