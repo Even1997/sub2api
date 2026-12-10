@@ -35,6 +35,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 )
 
 // OAuthHandler handles OAuth-related operations for accounts
@@ -76,6 +77,9 @@ type AccountHandler struct {
 	openAIGatewayService    *service.OpenAIGatewayService
 	codexHarvest            *service.CodexHarvestService
 	cfg                     *config.Config
+	openAISummaryMu         sync.RWMutex
+	openAISummaryCache      map[string]cachedOpenAIAccountSummary
+	openAISummaryFlight     singleflight.Group
 }
 
 type openAIQuotaWindowAccountLister interface {

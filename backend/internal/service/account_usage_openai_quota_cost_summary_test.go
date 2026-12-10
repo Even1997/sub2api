@@ -253,3 +253,46 @@ func TestGetOpenAIQuotaCostSummaryWindowsAreIndependent(t *testing.T) {
 	require.Equal(t, 0.0, *summary.SevenDay.RemainingCost)
 	require.Equal(t, 2, repo.calls)
 }
+
+func TestGetOpenAIQuotaCostSummaryCachesImmutableSamples(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	acc1 := Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{
+		"codex_usage_updated_at": now.Add(-2 * time.Minute).Format(time.RFC3339),
+		"codex_5h_used_percent":  50.0,
+		"codex_5h_reset_at":      now.Add(2 * time.Hour).Format(time.RFC3339),
+	}}
+	acc2 := Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{
+		"codex_usage_updated_at": now.Add(-2 * time.Minute).Format(time.RFC3339),
+		"codex_5h_used_percent":  25.0,
+		"codex_5h_reset_at":      now.Add(2 * time.Hour).Format(time.RFC3339),
+	}}
+	repo := &openAIQuotaCostRepoStub{stats: map[int64]*usagestats.AccountStats{
+		1: {Cost: 10},
+		2: {Cost: 5},
+	}}
+	svc := &AccountUsageService{usageLogRepo: repo}
+
+	s1, err := svc.GetOpenAIQuotaCostSummary(context.Background(), []Account{acc1, acc2}, now)
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.calls)
+
+	// Repeat with identical samples: hits cache with zero DB queries.
+	s2, err := svc.GetOpenAIQuotaCostSummary(context.Background(), []Account{acc1, acc2}, now.Add(5*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.calls)
+	require.Equal(t, *s1.FiveHour.RemainingCost, *s2.FiveHour.RemainingCost)
+
+	// Updating acc2's sample timestamp queries ONLY acc2, keeping acc1 cached.
+	acc2Updated := acc2
+	acc2Updated.Extra = map[string]any{
+		"codex_usage_updated_at": now.Add(-10 * time.Second).Format(time.RFC3339),
+		"codex_5h_used_percent":  50.0,
+		"codex_5h_reset_at":      now.Add(2 * time.Hour).Format(time.RFC3339),
+	}
+	repo.stats[2] = &usagestats.AccountStats{Cost: 12}
+	_, err = svc.GetOpenAIQuotaCostSummary(context.Background(), []Account{acc1, acc2Updated}, now.Add(5*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, 2, repo.calls)
+	require.Len(t, repo.samples[1], 1)
+	require.Contains(t, repo.samples[1], int64(2))
+}

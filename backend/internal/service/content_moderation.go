@@ -1168,6 +1168,19 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"protocol", input.Protocol)
 		return allow, nil
 	}
+	if !cfg.hasUnpausedAPIKey() {
+		if cfg.Mode == ContentModerationModePreBlock {
+			s.recordPreBlockSyncMetric(0, ContentModerationActionAllow)
+		}
+		slog.Debug("content_moderation.skip_all_audit_api_keys_paused",
+			"user_id", input.UserID,
+			"api_key_id", input.APIKeyID,
+			"group_id", contentModerationLogGroupID(input.GroupID),
+			"endpoint", input.Endpoint,
+			"protocol", input.Protocol,
+			"audit_engine", cfg.Engine)
+		return allow, nil
+	}
 	if cfg.Mode == ContentModerationModeObserve {
 		slog.Info("content_moderation.enqueue_observe",
 			"user_id", input.UserID,
@@ -1458,7 +1471,7 @@ func (s *ContentModerationService) runWorker(workerCtx context.Context, id int) 
 				s.asyncProcessed.Add(1)
 				return
 			}
-			if !cfg.Enabled || cfg.Mode == ContentModerationModeOff || len(cfg.apiKeys()) == 0 {
+			if !cfg.Enabled || cfg.Mode == ContentModerationModeOff || len(cfg.apiKeys()) == 0 || !cfg.hasUnpausedAPIKey() {
 				return
 			}
 			if !cfg.includesGroup(task.input.GroupID) {
@@ -2921,6 +2934,18 @@ func (cfg *ContentModerationConfig) apiKeyPaused(key string) bool {
 	hash := scopedModerationKeyHash(key, cfg.Engine)
 	for _, item := range cfg.PausedKeyHashes {
 		if item == hash {
+			return true
+		}
+	}
+	return false
+}
+
+func (cfg *ContentModerationConfig) hasUnpausedAPIKey() bool {
+	if cfg == nil {
+		return false
+	}
+	for _, key := range cfg.apiKeys() {
+		if !cfg.apiKeyPaused(key) {
 			return true
 		}
 	}

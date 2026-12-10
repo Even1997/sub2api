@@ -419,6 +419,71 @@ func TestPausedAPIKeyIsSkipped(t *testing.T) {
 	require.Equal(t, int64(1), s.preBlockAPIKeyAvailableCount(cfg))
 }
 
+func TestAllPausedAPIKeysSkipRemoteModerationCleanly(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer up.Close()
+
+	cfg := defaultContentModerationConfig()
+	cfg.Enabled = true
+	cfg.Mode = ContentModerationModePreBlock
+	cfg.Engine = ContentModerationEngineTypeSafe
+	cfg.AllGroups = true
+	cfg.SampleRate = 100
+	cfg.BlockedKeywords = []string{"forbidden-secret"}
+	cfg.TypeSafe = &ContentModerationEngineConfig{
+		BaseURLs: []string{up.URL, up.URL},
+		BaseURL:  up.URL,
+		APIKeys:  []string{"ts-key-1", "ts-key-2"},
+		PausedKeyHashes: []string{
+			scopedModerationKeyHash("ts-key-1", ContentModerationEngineTypeSafe),
+			scopedModerationKeyHash("ts-key-2", ContentModerationEngineTypeSafe),
+		},
+	}
+	rawCfg, err := json.Marshal(cfg)
+	require.NoError(t, err)
+
+	settingRepo := &contentModerationTestSettingRepo{
+		values: map[string]string{
+			SettingKeyRiskControlEnabled:      "true",
+			SettingKeyContentModerationConfig: string(rawCfg),
+		},
+	}
+	repo := &contentModerationTestRepo{}
+	s := NewContentModerationService(settingRepo, repo, nil, nil, nil, nil, nil, nil)
+	s.httpClient = up.Client()
+
+	// Ordinary prompt: skips remote typesafe call cleanly (Allowed, ActionAllow, 0 HTTP calls, 0 preBlock errors).
+	decision, err := s.Check(context.Background(), ContentModerationCheckInput{
+		UserID:   1,
+		Protocol: "openai_responses",
+		Body:     []byte(`{"model":"gpt-5.4","input":"hello world"}`),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, decision)
+	require.True(t, decision.Allowed)
+	require.Equal(t, ContentModerationActionAllow, decision.Action)
+	require.Equal(t, int32(0), calls.Load())
+	require.Equal(t, int64(0), s.preBlockErrors.Load())
+	require.Equal(t, int64(1), s.preBlockAllowed.Load())
+
+	// Local blocked keyword still enforces before remote audit skip.
+	blocked, err := s.Check(context.Background(), ContentModerationCheckInput{
+		UserID:   1,
+		Protocol: "openai_responses",
+		Body:     []byte(`{"model":"gpt-5.4","input":"contains forbidden-secret here"}`),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, blocked)
+	require.False(t, blocked.Allowed)
+	require.Equal(t, ContentModerationActionKeywordBlock, blocked.Action)
+	require.Equal(t, int32(0), calls.Load())
+	require.Equal(t, int64(0), s.preBlockErrors.Load())
+}
+
 func TestApplyModerationAPIKeySlotsKeepsPairOrder(t *testing.T) {
 	existing := []string{"sk-old-a", "sk-old-b"}
 	got, err := applyModerationAPIKeySlots(existing, []ContentModerationAPIKeySlot{

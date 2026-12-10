@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -74,6 +75,16 @@ func buildOpenAIAccountSummary(accounts []service.Account, currentConcurrency ma
 	return summary
 }
 
+const (
+	openAIAccountSummaryCacheTTL    = 10 * time.Second
+	openAIAccountSummaryCacheMaxKey = 128
+)
+
+type cachedOpenAIAccountSummary struct {
+	summary   openAIAccountSummary
+	expiresAt time.Time
+}
+
 // GetOpenAIAccountSummary returns full-pool statistics for the account cards.
 // GET /api/v1/admin/accounts/openai-summary
 func (h *AccountHandler) GetOpenAIAccountSummary(c *gin.Context) {
@@ -97,36 +108,83 @@ func (h *AccountHandler) GetOpenAIAccountSummary(c *gin.Context) {
 		}
 	}
 
-	accounts, err := h.adminService.ListAccountsForSchedulerScoreFilter(
-		c.Request.Context(), service.PlatformOpenAI, "", "", search, groupID, privacyMode,
-	)
+	cacheKey := strconv.FormatInt(groupID, 10) + "\x00" + privacyMode + "\x00" + search
+	now := time.Now()
+	h.openAISummaryMu.RLock()
+	if entry, ok := h.openAISummaryCache[cacheKey]; ok && now.Before(entry.expiresAt) {
+		h.openAISummaryMu.RUnlock()
+		response.Success(c, entry.summary)
+		return
+	}
+	h.openAISummaryMu.RUnlock()
+
+	raw, err, _ := h.openAISummaryFlight.Do(cacheKey, func() (any, error) {
+		checkNow := time.Now()
+		h.openAISummaryMu.RLock()
+		if entry, ok := h.openAISummaryCache[cacheKey]; ok && checkNow.Before(entry.expiresAt) {
+			h.openAISummaryMu.RUnlock()
+			return entry.summary, nil
+		}
+		h.openAISummaryMu.RUnlock()
+
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 15*time.Second)
+		defer cancel()
+
+		accounts, err := h.adminService.ListAccountsForSchedulerScoreFilter(
+			flightCtx, service.PlatformOpenAI, "", "", search, groupID, privacyMode,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		currentConcurrency := make(map[int64]int)
+		if h.concurrencyService != nil && len(accounts) > 0 {
+			ids := make([]int64, 0, len(accounts))
+			for i := range accounts {
+				if accounts[i].Type == service.AccountTypeOAuth || accounts[i].Type == service.AccountTypeAPIKey {
+					ids = append(ids, accounts[i].ID)
+				}
+			}
+			if counts, concurrencyErr := h.concurrencyService.GetAccountConcurrencyBatch(flightCtx, ids); concurrencyErr == nil && counts != nil {
+				currentConcurrency = counts
+			}
+		}
+
+		nowUTC := time.Now().UTC()
+		quotaCosts := service.OpenAIQuotaCostSummary{}
+		if h.accountUsageService != nil {
+			quotaCosts, err = h.accountUsageService.GetOpenAIQuotaCostSummary(flightCtx, accounts, nowUTC)
+			if err != nil {
+				slog.Warn("openai_account_summary_quota_cost_failed", "error", err)
+				quotaCosts = service.OpenAIQuotaCostSummary{}
+			}
+		}
+
+		result := buildOpenAIAccountSummary(accounts, currentConcurrency, quotaCosts, nowUTC)
+		storeNow := time.Now()
+		h.openAISummaryMu.Lock()
+		if h.openAISummaryCache == nil {
+			h.openAISummaryCache = make(map[string]cachedOpenAIAccountSummary, 16)
+		} else if len(h.openAISummaryCache) >= openAIAccountSummaryCacheMaxKey {
+			for k, v := range h.openAISummaryCache {
+				if !storeNow.Before(v.expiresAt) {
+					delete(h.openAISummaryCache, k)
+				}
+			}
+			if len(h.openAISummaryCache) >= openAIAccountSummaryCacheMaxKey {
+				clear(h.openAISummaryCache)
+			}
+		}
+		h.openAISummaryCache[cacheKey] = cachedOpenAIAccountSummary{
+			summary:   result,
+			expiresAt: storeNow.Add(openAIAccountSummaryCacheTTL),
+		}
+		h.openAISummaryMu.Unlock()
+		return result, nil
+	})
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-
-	currentConcurrency := make(map[int64]int)
-	if h.concurrencyService != nil && len(accounts) > 0 {
-		ids := make([]int64, 0, len(accounts))
-		for i := range accounts {
-			if accounts[i].Type == service.AccountTypeOAuth || accounts[i].Type == service.AccountTypeAPIKey {
-				ids = append(ids, accounts[i].ID)
-			}
-		}
-		if counts, concurrencyErr := h.concurrencyService.GetAccountConcurrencyBatch(c.Request.Context(), ids); concurrencyErr == nil && counts != nil {
-			currentConcurrency = counts
-		}
-	}
-
-	now := time.Now().UTC()
-	quotaCosts := service.OpenAIQuotaCostSummary{}
-	if h.accountUsageService != nil {
-		quotaCosts, err = h.accountUsageService.GetOpenAIQuotaCostSummary(c.Request.Context(), accounts, now)
-		if err != nil {
-			slog.Warn("openai_account_summary_quota_cost_failed", "error", err)
-			quotaCosts = service.OpenAIQuotaCostSummary{}
-		}
-	}
-
-	response.Success(c, buildOpenAIAccountSummary(accounts, currentConcurrency, quotaCosts, now))
+	response.Success(c, raw.(openAIAccountSummary))
 }

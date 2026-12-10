@@ -1183,8 +1183,94 @@ func newSchedulerAccountMetaRevision() string {
 	return hex.EncodeToString(raw)
 }
 
+// cachedSchedulerGroup trims embedded Group structs inside sched:acc:<id> to the
+// identity/status fields consumed by scheduler/ops/harvest readers. Without this,
+// every Account serializes 80+ non-omitempty Group fields twice (AccountGroups[].Group
+// and Groups[]), inflating a ~7 KB account record to ~24 KB.
+type cachedSchedulerGroup struct {
+	ID               int64   `json:"ID"`
+	Name             string  `json:"Name,omitempty"`
+	Platform         string  `json:"Platform,omitempty"`
+	Status           string  `json:"Status,omitempty"`
+	SubscriptionType string  `json:"SubscriptionType,omitempty"`
+	RateMultiplier   float64 `json:"RateMultiplier,omitempty"`
+	IsExclusive      bool    `json:"IsExclusive,omitempty"`
+}
+
+type cachedSchedulerAccountGroup struct {
+	AccountID     int64                 `json:"AccountID"`
+	GroupID       int64                 `json:"GroupID"`
+	Priority      int                   `json:"Priority"`
+	AllowedModels []string              `json:"AllowedModels,omitempty"`
+	CreatedAt     time.Time             `json:"CreatedAt"`
+	Group         *cachedSchedulerGroup `json:"Group,omitempty"`
+}
+
+type cachedSchedulerAccount struct {
+	service.Account
+	AccountGroups []cachedSchedulerAccountGroup `json:"AccountGroups,omitempty"`
+	Groups        []*cachedSchedulerGroup       `json:"Groups,omitempty"`
+}
+
+func compactSchedulerGroup(g *service.Group) *cachedSchedulerGroup {
+	if g == nil {
+		return nil
+	}
+	return &cachedSchedulerGroup{
+		ID:               g.ID,
+		Name:             g.Name,
+		Platform:         g.Platform,
+		Status:           g.Status,
+		SubscriptionType: g.SubscriptionType,
+		RateMultiplier:   g.RateMultiplier,
+		IsExclusive:      g.IsExclusive,
+	}
+}
+
+func buildSchedulerFullAccount(account service.Account) cachedSchedulerAccount {
+	out := cachedSchedulerAccount{Account: account}
+	if len(account.AccountGroups) > 0 {
+		out.AccountGroups = make([]cachedSchedulerAccountGroup, len(account.AccountGroups))
+		for i, ag := range account.AccountGroups {
+			out.AccountGroups[i] = cachedSchedulerAccountGroup{
+				AccountID:     ag.AccountID,
+				GroupID:       ag.GroupID,
+				Priority:      ag.Priority,
+				AllowedModels: ag.AllowedModels,
+				CreatedAt:     ag.CreatedAt,
+				Group:         compactSchedulerGroup(ag.Group),
+			}
+		}
+	}
+	if len(account.Groups) > 0 {
+		out.Groups = make([]*cachedSchedulerGroup, len(account.Groups))
+		for i, g := range account.Groups {
+			out.Groups[i] = compactSchedulerGroup(g)
+		}
+	}
+	return out
+}
+
+func schedulerAccountHasEmbeddedGroup(account service.Account) bool {
+	for _, ag := range account.AccountGroups {
+		if ag.Group != nil {
+			return true
+		}
+	}
+	for _, g := range account.Groups {
+		if g != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func marshalSchedulerCacheAccount(account service.Account) ([]byte, []byte, error) {
-	fullPayload, err := json.Marshal(account)
+	var fullValue any = account
+	if schedulerAccountHasEmbeddedGroup(account) {
+		fullValue = buildSchedulerFullAccount(account)
+	}
+	fullPayload, err := json.Marshal(fullValue)
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal account: %w", err)
 	}

@@ -1303,3 +1303,54 @@ func TestBuildSchedulerMetadataAccount_KeepsExcelBPSModelSelection(t *testing.T)
 		})
 	}
 }
+
+func TestMarshalSchedulerCacheAccount_CompactsEmbeddedGroups(t *testing.T) {
+	fullGroup := &service.Group{
+		ID:               3,
+		Name:             "codex-pool",
+		Description:      strings.Repeat("long description ", 20),
+		Platform:         service.PlatformOpenAI,
+		Status:           service.StatusActive,
+		SubscriptionType: "standard",
+		RateMultiplier:   1.5,
+		IsExclusive:      true,
+		ModelRouting:     map[string][]int64{"gpt-5.4": {1, 2, 3}},
+	}
+	account := service.Account{
+		ID:          1109,
+		Name:        "acc-1109",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{"access_token": "tok"},
+		Extra:       map[string]any{"plan_type": "plus"},
+		GroupIDs:    []int64{3, 4, 5},
+		Groups:      []*service.Group{fullGroup, fullGroup, fullGroup},
+		AccountGroups: []service.AccountGroup{
+			{AccountID: 1109, GroupID: 3, Priority: 10, AllowedModels: []string{"gpt-5.4"}, Group: fullGroup},
+			{AccountID: 1109, GroupID: 4, Priority: 20, Group: fullGroup},
+			{AccountID: 1109, GroupID: 5, Priority: 30, Group: fullGroup},
+		},
+	}
+
+	rawFull, err := json.Marshal(account)
+	require.NoError(t, err)
+	compactFull, _, err := marshalSchedulerCacheAccount(account)
+	require.NoError(t, err)
+	require.Less(t, len(compactFull)*2, len(rawFull), "compact sched:acc payload should be <50%% of bloated payload (compact=%d raw=%d)", len(compactFull), len(rawFull))
+
+	restored, err := decodeCachedAccount(compactFull)
+	require.NoError(t, err)
+	require.Equal(t, int64(1109), restored.ID)
+	require.Equal(t, "tok", restored.GetCredential("access_token"))
+	require.Len(t, restored.AccountGroups, 3)
+	require.NotNil(t, restored.AccountGroups[0].Group)
+	require.Equal(t, int64(3), restored.AccountGroups[0].Group.ID)
+	require.Equal(t, "codex-pool", restored.AccountGroups[0].Group.Name)
+	require.True(t, restored.AccountGroups[0].Group.IsActive())
+	require.Equal(t, []string{"gpt-5.4"}, restored.AccountGroups[0].AllowedModels)
+	require.Len(t, restored.Groups, 3)
+	require.Equal(t, int64(3), restored.Groups[0].ID)
+	require.True(t, restored.Groups[0].IsActive())
+}

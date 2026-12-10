@@ -352,7 +352,28 @@ type AccountUsageService struct {
 	codexQuotaOverdraft     *CodexQuotaOverdraftCoordinator
 	agentIdentityTaskMu     sync.Mutex
 	agentIdentityWS         agentIdentityWSConnectionInvalidator
+	openAIQuotaCostMu       sync.RWMutex
+	openAIQuotaCostCache    map[openAIQuotaCostCacheKey]openAIQuotaCostCacheEntry
 }
+
+type openAIQuotaCostCacheKey struct {
+	accountID      int64
+	startAt        int64
+	sampledAt      int64
+	rateMultiplier float64
+}
+
+type openAIQuotaCostCacheEntry struct {
+	stats     *usagestats.AccountStats
+	expiresAt time.Time
+}
+
+const (
+	openAIQuotaCostImmutableSampleAge = 15 * time.Second
+	openAIQuotaCostImmutableTTL       = 5 * time.Minute
+	openAIQuotaCostRecentTTL          = 20 * time.Second
+	openAIQuotaCostMaxCacheEntries    = 8192
+)
 
 // NewAccountUsageService 创建AccountUsageService实例
 func NewAccountUsageService(
@@ -673,13 +694,83 @@ func (s *AccountUsageService) GetOpenAIQuotaCostSummary(ctx context.Context, acc
 		if !ok {
 			continue // Never fall back to costs without a snapshot end bound.
 		}
-		stats, err := reader.GetOpenAIQuotaWindowStatsBatch(ctx, samples)
+		stats, err := s.getOpenAIQuotaWindowStatsCached(ctx, reader, samples, now)
 		if err != nil {
 			return summary, fmt.Errorf("get OpenAI %s quota costs: %w", item.window, err)
 		}
 		estimateOpenAIQuotaCost(item.result, samples, usage, stats)
 	}
 	return summary, nil
+}
+
+func (s *AccountUsageService) getOpenAIQuotaWindowStatsCached(
+	ctx context.Context,
+	reader accountQuotaCostBatchReader,
+	samples map[int64]OpenAIQuotaCostSample,
+	now time.Time,
+) (map[int64]*usagestats.AccountStats, error) {
+	result := make(map[int64]*usagestats.AccountStats, len(samples))
+	missing := make(map[int64]OpenAIQuotaCostSample)
+	cacheNow := time.Now()
+
+	s.openAIQuotaCostMu.RLock()
+	for accountID, sample := range samples {
+		key := openAIQuotaCostCacheKey{
+			accountID:      accountID,
+			startAt:        sample.StartAt,
+			sampledAt:      sample.SampledAt,
+			rateMultiplier: sample.RateMultiplier,
+		}
+		if entry, ok := s.openAIQuotaCostCache[key]; ok && cacheNow.Before(entry.expiresAt) {
+			result[accountID] = entry.stats
+		} else {
+			missing[accountID] = sample
+		}
+	}
+	s.openAIQuotaCostMu.RUnlock()
+
+	if len(missing) == 0 {
+		return result, nil
+	}
+	fetched, err := reader.GetOpenAIQuotaWindowStatsBatch(ctx, missing)
+	if err != nil {
+		return nil, err
+	}
+
+	writeNow := time.Now()
+	s.openAIQuotaCostMu.Lock()
+	if s.openAIQuotaCostCache == nil {
+		s.openAIQuotaCostCache = make(map[openAIQuotaCostCacheKey]openAIQuotaCostCacheEntry, len(missing)*2)
+	} else if len(s.openAIQuotaCostCache)+len(missing) > openAIQuotaCostMaxCacheEntries {
+		for k, v := range s.openAIQuotaCostCache {
+			if !writeNow.Before(v.expiresAt) {
+				delete(s.openAIQuotaCostCache, k)
+			}
+		}
+		if len(s.openAIQuotaCostCache)+len(missing) > openAIQuotaCostMaxCacheEntries {
+			clear(s.openAIQuotaCostCache)
+		}
+	}
+	for accountID, sample := range missing {
+		st := fetched[accountID]
+		result[accountID] = st
+		ttl := openAIQuotaCostRecentTTL
+		if now.Unix()-sample.SampledAt >= int64(openAIQuotaCostImmutableSampleAge.Seconds()) {
+			ttl = openAIQuotaCostImmutableTTL
+		}
+		key := openAIQuotaCostCacheKey{
+			accountID:      accountID,
+			startAt:        sample.StartAt,
+			sampledAt:      sample.SampledAt,
+			rateMultiplier: sample.RateMultiplier,
+		}
+		s.openAIQuotaCostCache[key] = openAIQuotaCostCacheEntry{
+			stats:     st,
+			expiresAt: writeNow.Add(ttl),
+		}
+	}
+	s.openAIQuotaCostMu.Unlock()
+	return result, nil
 }
 
 // GetPassiveUsage 从 Account.Extra 中的被动采样数据构建 UsageInfo，不调用外部 API。
