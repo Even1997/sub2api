@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -223,7 +224,7 @@ func checkMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 //   - ctx: 上下文
 //   - db: 数据库连接
 //   - fsys: 包含迁移文件的文件系统（通常是 embed.FS）
-func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
+func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) (resultErr error) {
 	if db == nil {
 		return errors.New("nil sql db")
 	}
@@ -236,6 +237,8 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 	}
 	defer func() { _ = lockConn.Close() }()
 	if err := pgAdvisoryLock(ctx, lockConn); err != nil {
+		// A lost reply can leave the physical session holding the lock.
+		_ = lockConn.Raw(func(any) error { return driver.ErrBadConn })
 		return err
 	}
 	defer func() {
@@ -244,7 +247,10 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 		// 无限阻塞进程退出。
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = pgAdvisoryUnlock(unlockCtx, lockConn)
+		if err := pgAdvisoryUnlock(unlockCtx, lockConn); err != nil {
+			_ = lockConn.Raw(func(any) error { return driver.ErrBadConn })
+			resultErr = errors.Join(resultErr, fmt.Errorf("release migrations lock: %w", err))
+		}
 	}()
 
 	// 创建迁移记录表（如果不存在）。
@@ -493,11 +499,11 @@ func ensureAtlasBaselineAligned(ctx context.Context, db migrationConnection, fsy
 		}
 	}
 
-	var count int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM atlas_schema_revisions").Scan(&count); err != nil {
-		return fmt.Errorf("count atlas_schema_revisions: %w", err)
+	var hasRevisions bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM atlas_schema_revisions)").Scan(&hasRevisions); err != nil {
+		return fmt.Errorf("check atlas_schema_revisions rows: %w", err)
 	}
-	if count > 0 {
+	if hasRevisions {
 		return nil
 	}
 

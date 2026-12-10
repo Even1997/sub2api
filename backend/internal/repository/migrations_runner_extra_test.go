@@ -140,8 +140,8 @@ func TestEnsureAtlasBaselineAligned(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectExec("CREATE TABLE IF NOT EXISTS atlas_schema_revisions").
 			WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM atlas_schema_revisions").
-			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+		mock.ExpectQuery("SELECT EXISTS .*SELECT 1 FROM atlas_schema_revisions").
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectExec("INSERT INTO atlas_schema_revisions").
 			WithArgs("002_next", "002_next", 1, sqlmock.AnyArg()).
 			WillReturnResult(sqlmock.NewResult(1, 1))
@@ -181,12 +181,12 @@ func TestEnsureAtlasBaselineAligned(t *testing.T) {
 		mock.ExpectQuery("SELECT EXISTS \\(").
 			WithArgs("atlas_schema_revisions").
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-		mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM atlas_schema_revisions").
+		mock.ExpectQuery("SELECT EXISTS .*SELECT 1 FROM atlas_schema_revisions").
 			WillReturnError(errors.New("count failed"))
 
 		err = ensureAtlasBaselineAligned(context.Background(), db, fstest.MapFS{})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "count atlas_schema_revisions")
+		require.Contains(t, err.Error(), "check atlas_schema_revisions rows")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -221,8 +221,8 @@ func TestEnsureAtlasBaselineAligned(t *testing.T) {
 		mock.ExpectQuery("SELECT EXISTS \\(").
 			WithArgs("atlas_schema_revisions").
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-		mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM atlas_schema_revisions").
-			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+		mock.ExpectQuery("SELECT EXISTS .*SELECT 1 FROM atlas_schema_revisions").
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectExec("INSERT INTO atlas_schema_revisions").
 			WithArgs("001_init", "001_init", 1, sqlmock.AnyArg()).
 			WillReturnError(errors.New("insert failed"))
@@ -378,4 +378,18 @@ func TestPgAdvisoryLockAndUnlock_ErrorBranches(t *testing.T) {
 func migrationChecksum(content string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(content)))
 	return hex.EncodeToString(sum[:])
+}
+
+func TestFailedMigrationUnlockDiscardsSession(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	mock.ExpectQuery("SELECT pg_try_advisory_lock").WithArgs(migrationsAdvisoryLockID).WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(true))
+	mock.ExpectExec("CREATE TABLE IF NOT EXISTS schema_migrations").WillReturnError(errors.New("ddl failure"))
+	mock.ExpectExec("SELECT pg_advisory_unlock").WithArgs(migrationsAdvisoryLockID).WillReturnError(errors.New("unlock failure"))
+	err = applyMigrationsFS(context.Background(), db, fstest.MapFS{})
+	require.ErrorContains(t, err, "ddl failure")
+	require.ErrorContains(t, err, "unlock failure")
+	require.Zero(t, db.Stats().Idle)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
