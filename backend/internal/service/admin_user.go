@@ -30,7 +30,14 @@ func (s *adminServiceImpl) ListUsers(ctx context.Context, page, pageSize int, fi
 		for i := range users {
 			userIDs = append(userIDs, users[i].ID)
 		}
-		lastUsedByUserID, latestErr := s.userRepo.GetLatestUsedAtByUserIDs(ctx, userIDs)
+		// Display metadata must not consume the request's entire lifetime and
+		// cancel the remaining balance/group queries under heavy history load.
+		lastUsedCtx, cancelLastUsed := context.WithTimeout(ctx, 2*time.Second)
+		lastUsedByUserID, latestErr := s.userRepo.GetLatestUsedAtByUserIDs(lastUsedCtx, userIDs)
+		if latestErr == nil {
+			latestErr = lastUsedCtx.Err()
+		}
+		cancelLastUsed()
 		if latestErr != nil {
 			logger.LegacyPrintf("service.admin", "failed to load user last_used_at in batch: err=%v", latestErr)
 		} else {
@@ -38,27 +45,21 @@ func (s *adminServiceImpl) ListUsers(ctx context.Context, page, pageSize int, fi
 				users[i].LastUsedAt = lastUsedByUserID[users[i].ID]
 			}
 		}
-	}
-	// 批量加载用户专属分组倍率
-	if s.userGroupRateRepo != nil && len(users) > 0 {
-		if batchRepo, ok := s.userGroupRateRepo.(userGroupRateBatchReader); ok {
-			userIDs := make([]int64, 0, len(users))
-			for i := range users {
-				userIDs = append(userIDs, users[i].ID)
+		if s.userGroupRateRepo != nil {
+			batchRepo, ok := s.userGroupRateRepo.(userGroupRateBatchReader)
+			if !ok {
+				return nil, 0, errors.New("batch user group rate lookup unavailable")
 			}
 			ratesByUser, err := batchRepo.GetByUserIDs(ctx, userIDs)
 			if err != nil {
-				logger.LegacyPrintf("service.admin", "failed to load user group rates in batch: err=%v", err)
-				s.loadUserGroupRatesOneByOne(ctx, users)
-			} else {
-				for i := range users {
-					if rates, ok := ratesByUser[users[i].ID]; ok {
-						users[i].GroupRates = rates
-					}
+				// Do not amplify database failures into one query per user.
+				return nil, 0, fmt.Errorf("list user group rates: %w", err)
+			}
+			for i := range users {
+				if rates, ok := ratesByUser[users[i].ID]; ok {
+					users[i].GroupRates = rates
 				}
 			}
-		} else {
-			s.loadUserGroupRatesOneByOne(ctx, users)
 		}
 	}
 	s.populateUserRPM(ctx, users)
@@ -93,20 +94,6 @@ func (s *adminServiceImpl) populateUserRPM(ctx context.Context, users []User) {
 		if count, exists := counts[users[i].ID]; exists {
 			users[i].CurrentRPM = &count
 		}
-	}
-}
-
-func (s *adminServiceImpl) loadUserGroupRatesOneByOne(ctx context.Context, users []User) {
-	if s.userGroupRateRepo == nil {
-		return
-	}
-	for i := range users {
-		rates, err := s.userGroupRateRepo.GetByUserID(ctx, users[i].ID)
-		if err != nil {
-			logger.LegacyPrintf("service.admin", "failed to load user group rates: user_id=%d err=%v", users[i].ID, err)
-			continue
-		}
-		users[i].GroupRates = rates
 	}
 }
 

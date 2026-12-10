@@ -19,6 +19,7 @@ type userRepoStubForListUsers struct {
 	listWithFiltersParams pagination.PaginationParams
 	lastUsedByUserID      map[int64]*time.Time
 	lastUsedErr           error
+	lastUsedRead          func(context.Context, []int64) (map[int64]*time.Time, error)
 }
 
 func (s *userRepoStubForListUsers) ListWithFilters(_ context.Context, params pagination.PaginationParams, _ UserListFilters) ([]User, *pagination.PaginationResult, error) {
@@ -35,7 +36,10 @@ func (s *userRepoStubForListUsers) ListWithFilters(_ context.Context, params pag
 	}, nil
 }
 
-func (s *userRepoStubForListUsers) GetLatestUsedAtByUserIDs(_ context.Context, userIDs []int64) (map[int64]*time.Time, error) {
+func (s *userRepoStubForListUsers) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs []int64) (map[int64]*time.Time, error) {
+	if s.lastUsedRead != nil {
+		return s.lastUsedRead(ctx, userIDs)
+	}
 	if s.lastUsedErr != nil {
 		return nil, s.lastUsedErr
 	}
@@ -61,9 +65,6 @@ type userGroupRateRepoStubForListUsers struct {
 
 	batchErr  error
 	batchData map[int64]map[int64]float64
-
-	singleErr  map[int64]error
-	singleData map[int64]map[int64]float64
 }
 
 func (s *userGroupRateRepoStubForListUsers) GetByUserIDs(_ context.Context, _ []int64) (map[int64]map[int64]float64, error) {
@@ -76,13 +77,7 @@ func (s *userGroupRateRepoStubForListUsers) GetByUserIDs(_ context.Context, _ []
 
 func (s *userGroupRateRepoStubForListUsers) GetByUserID(_ context.Context, userID int64) (map[int64]float64, error) {
 	s.singleCall = append(s.singleCall, userID)
-	if err, ok := s.singleErr[userID]; ok {
-		return nil, err
-	}
-	if rates, ok := s.singleData[userID]; ok {
-		return rates, nil
-	}
-	return map[int64]float64{}, nil
+	return nil, errors.New("unexpected single-user rate lookup")
 }
 
 func (s *userGroupRateRepoStubForListUsers) GetByUserAndGroup(_ context.Context, userID, groupID int64) (*float64, error) {
@@ -137,33 +132,18 @@ func (s *userGroupRateRepoStubForListUsers) DeleteByUserID(_ context.Context, us
 	panic("unexpected DeleteByUserID call")
 }
 
-func TestAdminService_ListUsers_BatchRateFallbackToSingle(t *testing.T) {
-	userRepo := &userRepoStubForListUsers{
-		users: []User{
-			{ID: 101, Username: "u1"},
-			{ID: 202, Username: "u2"},
-		},
+func TestAdminService_ListUsers_BatchRateFailureDoesNotFanOut(t *testing.T) {
+	users := make([]User, 1000)
+	for i := range users {
+		users[i].ID = int64(i + 1)
 	}
-	rateRepo := &userGroupRateRepoStubForListUsers{
-		batchErr: errors.New("batch unavailable"),
-		singleData: map[int64]map[int64]float64{
-			101: {11: 1.1},
-			202: {22: 2.2},
-		},
-	}
-	svc := &adminServiceImpl{
-		userRepo:          userRepo,
-		userGroupRateRepo: rateRepo,
-	}
-
-	users, total, err := svc.ListUsers(context.Background(), 1, 20, UserListFilters{}, "", "")
-	require.NoError(t, err)
-	require.Equal(t, int64(2), total)
-	require.Len(t, users, 2)
+	rateRepo := &userGroupRateRepoStubForListUsers{batchErr: errors.New("batch unavailable")}
+	svc := &adminServiceImpl{userRepo: &userRepoStubForListUsers{users: users}, userGroupRateRepo: rateRepo}
+	result, _, err := svc.ListUsers(context.Background(), 1, len(users), UserListFilters{}, "", "")
+	require.ErrorIs(t, err, rateRepo.batchErr)
+	require.Nil(t, result)
 	require.Equal(t, 1, rateRepo.batchCalls)
-	require.ElementsMatch(t, []int64{101, 202}, rateRepo.singleCall)
-	require.Equal(t, 1.1, users[0].GroupRates[11])
-	require.Equal(t, 2.2, users[1].GroupRates[22])
+	require.Empty(t, rateRepo.singleCall)
 }
 
 func TestAdminService_ListUsers_PassesSortParams(t *testing.T) {
@@ -198,6 +178,55 @@ func TestAdminService_ListUsers_PopulatesLastUsedAt(t *testing.T) {
 	require.Len(t, users, 1)
 	require.NotNil(t, users[0].LastUsedAt)
 	require.WithinDuration(t, lastUsed, *users[0].LastUsedAt, time.Second)
+}
+
+func TestAdminService_ListUsers_LastUsedTimeoutKeepsBalanceAndRequestAlive(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var captured context.Context
+	userRepo := &userRepoStubForListUsers{
+		users: []User{{ID: 101, Balance: 25.5}},
+		lastUsedRead: func(ctx context.Context, ids []int64) (map[int64]*time.Time, error) {
+			captured = ctx
+			require.Equal(t, []int64{101}, ids)
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok, "display query must have a separate deadline")
+			require.LessOrEqual(t, time.Until(deadline), 2*time.Second)
+			<-ctx.Done()
+			// Even a late success must not turn an expired query into fresh metadata.
+			now := time.Now()
+			return map[int64]*time.Time{101: &now}, nil
+		},
+	}
+	rateRepo := &userGroupRateRepoStubForListUsers{batchData: map[int64]map[int64]float64{101: {11: 1.1}}}
+	svc := &adminServiceImpl{userRepo: userRepo, userGroupRateRepo: rateRepo}
+	users, total, err := svc.ListUsers(parent, 1, 20, UserListFilters{}, "balance", "desc")
+	require.NoError(t, err)
+	require.NoError(t, parent.Err(), "the handler still needs this context for balance/debt reads")
+	require.ErrorIs(t, captured.Err(), context.DeadlineExceeded)
+	require.Equal(t, int64(1), total)
+	require.Len(t, users, 1)
+	require.Equal(t, 25.5, users[0].Balance)
+	require.Nil(t, users[0].LastUsedAt)
+	require.Equal(t, 1.1, users[0].GroupRates[11])
+	require.Equal(t, 1, rateRepo.batchCalls)
+}
+
+func TestAdminService_ListUsers_LastUsedContextReleasedOnSuccess(t *testing.T) {
+	var captured context.Context
+	now := time.Now().UTC()
+	repo := &userRepoStubForListUsers{
+		users: []User{{ID: 101}},
+		lastUsedRead: func(ctx context.Context, _ []int64) (map[int64]*time.Time, error) {
+			captured = ctx
+			return map[int64]*time.Time{101: &now}, nil
+		},
+	}
+	svc := &adminServiceImpl{userRepo: repo}
+	users, _, err := svc.ListUsers(context.Background(), 1, 20, UserListFilters{}, "", "")
+	require.NoError(t, err)
+	require.Equal(t, &now, users[0].LastUsedAt)
+	require.ErrorIs(t, captured.Err(), context.Canceled)
 }
 
 type userRPMBatchListStub struct {
