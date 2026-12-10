@@ -86,11 +86,7 @@ func TestAIOpsApplyAccountAuditAndOutboxAreAtomic(t *testing.T) {
 			m.ExpectQuery("SELECT EXISTS.*serverless_routing_v1").WillReturnRows(sqlmock.NewRows([]string{"unsupported"}).AddRow(false))
 			m.ExpectQuery("SELECT a.id,a.ai_ops_revision").WithArgs("{11,12}").WillReturnRows(aiOpsAccountRows())
 			m.ExpectQuery("WITH success").WillReturnRows(sqlmock.NewRows([]string{"successes", "failures", "known", "cohorts", "unknown_failures", "model", "effort", "protocol", "input_bucket", "cache_bucket", "output_bucket"}).AddRow(30, 0, 30, 1, 0, "gpt-test", "high", "http", "small", "uncached", "small"))
-			for i := 0; i < 2; i++ {
-				m.ExpectQuery("SELECT platform,type").WillReturnRows(sqlmock.NewRows([]string{"platform", "type", "credentials", "extra"}).AddRow("openai", "oauth", `{"model_mapping":{"gpt-test":"gpt-test"}}`, `{}`))
-				m.ExpectQuery("SELECT COALESCE.*allowed_models").WillReturnRows(sqlmock.NewRows([]string{"models", "group_models"}).AddRow(`[]`, `{}`))
-				m.ExpectQuery("SELECT EXISTS.*usage_logs peer").WillReturnRows(sqlmock.NewRows([]string{"compatible"}).AddRow(true))
-			}
+			aiOpsExpectPeerBatch(m)
 			m.ExpectQuery("SELECT COUNT.*FILTER.*account_id=ANY\\(\\$2\\)").WithArgs(sqlmock.AnyArg(), "{11}").WillReturnRows(sqlmock.NewRows([]string{"active", "daily", "last"}).AddRow(0, 0, nil))
 			m.ExpectExec("INSERT INTO ai_ops_actions").WillReturnResult(sqlmock.NewResult(0, 1))
 			m.ExpectQuery("UPDATE accounts SET concurrency").WithArgs(int64(11), 18, int64(5)).WillReturnRows(sqlmock.NewRows([]string{"revision"}).AddRow(6))
@@ -189,11 +185,7 @@ func TestAIOpsInversePauseRollbackKeepsRecoverableOwner(t *testing.T) {
 	m.ExpectQuery("SELECT revision,config FROM ai_ops_policy").WillReturnRows(sqlmock.NewRows([]string{"revision", "config"}).AddRow(p.Revision, aiOpsJSON(p)))
 	m.ExpectQuery("SELECT a.id,a.ai_ops_revision").WillReturnRows(sqlmock.NewRows([]string{"id", "revision", "concurrency", "load_factor", "healthy", "managed", "paused", "control_revision", "owner", "groups", "fingerprint", "quota"}).AddRow(11, 5, 20, 10, true, false, false, 2, a.ID, "{7}", "a", true).AddRow(12, 6, 20, 10, true, false, false, 0, "", "{7}", "b", true))
 	m.ExpectQuery("WITH success").WillReturnRows(sqlmock.NewRows([]string{"successes", "failures", "known", "cohorts", "unknown_failures", "model", "effort", "protocol", "input_bucket", "cache_bucket", "output_bucket"}).AddRow(30, 0, 30, 1, 0, "gpt-test", "high", "http", "small", "uncached", "small"))
-	for i := 0; i < 2; i++ {
-		m.ExpectQuery("SELECT platform,type").WillReturnRows(sqlmock.NewRows([]string{"platform", "type", "credentials", "extra"}).AddRow("openai", "oauth", `{"model_mapping":{"gpt-test":"gpt-test"}}`, `{}`))
-		m.ExpectQuery("SELECT COALESCE.*allowed_models").WillReturnRows(sqlmock.NewRows([]string{"models", "group_models"}).AddRow(`[]`, `{}`))
-		m.ExpectQuery("SELECT EXISTS.*usage_logs peer").WillReturnRows(sqlmock.NewRows([]string{"compatible"}).AddRow(true))
-	}
+	aiOpsExpectPeerBatch(m)
 	m.ExpectQuery("UPDATE accounts SET ai_ops_revision").WithArgs(int64(11), int64(5)).WillReturnRows(sqlmock.NewRows([]string{"revision"}).AddRow(6))
 	m.ExpectExec("UPDATE ai_ops_controls SET ai_paused.*owner_action_id=CASE WHEN").WithArgs(int64(11), true, sqlmock.AnyArg(), int64(2), a.ID).WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectExec("UPDATE ai_ops_actions").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -321,4 +313,45 @@ func TestAIOpsCancelRejectsAnotherDigestAndExistingAction(t *testing.T) {
 		require.NoError(t, db.Close())
 		require.NoError(t, m.ExpectationsWereMet())
 	}
+}
+
+func aiOpsExpectPeerBatch(m sqlmock.Sqlmock) {
+	c := sqlmock.NewRows([]string{"id", "platform", "type", "credentials", "extra", "membership", "allowed_models", "gid", "group_models"})
+	o := sqlmock.NewRows([]string{"account_id", "model", "reasoning_effort"})
+	for _, id := range []int64{11, 12} {
+		c.AddRow(id, "openai", "oauth", `{"model_mapping":{"gpt-test":"gpt-test"}}`, `{}`, id, `[]`, 7, `{}`)
+		o.AddRow(id, "gpt-test", "high")
+	}
+	m.ExpectQuery("SELECT a.id,a.platform,a.type").WillReturnRows(c)
+	m.ExpectQuery("SELECT DISTINCT account_id,model,reasoning_effort").WillReturnRows(o)
+}
+
+func TestAIOpsTickSharesPeerQueriesWithoutMixingModelEffort(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	m.ExpectBegin()
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	defer tx.Rollback()
+	accounts := map[int64]aiOpsAccount{11: {id: 11, healthy: true, quotaKnown: true, concurrency: 2}, 12: {id: 12, healthy: true, quotaKnown: true, concurrency: 4}}
+	row := func() {
+		m.ExpectQuery("WITH success").WillReturnRows(sqlmock.NewRows([]string{"ok", "fail", "known", "cohorts", "unknown", "model", "effort", "protocol", "in", "cache", "out"}).AddRow(20, 0, 20, 1, 0, "gpt-test", "high", "http", "small", "cached", "small"))
+	}
+	row()
+	c := sqlmock.NewRows([]string{"id", "platform", "type", "credentials", "extra", "membership", "allowed", "group", "list"})
+	for _, id := range []int64{11, 12} {
+		c.AddRow(id, "openai", "oauth", `{"model_mapping":{"gpt-test":"gpt-test"}}`, `{}`, id, `[]`, 7, `{}`)
+	}
+	m.ExpectQuery("SELECT a.id,a.platform,a.type").WillReturnRows(c)
+	m.ExpectQuery("SELECT DISTINCT account_id,model,reasoning_effort").WillReturnRows(sqlmock.NewRows([]string{"id", "model", "effort"}).AddRow(11, "gpt-test", "high").AddRow(12, "gpt-test", "medium"))
+	row()
+	now := time.Now()
+	var peers aiOpsPeerEvidence
+	for _, id := range []int64{11, 12} {
+		ev, err := peers.capture(context.Background(), tx, id, aiOpsTestPolicy(), now, accounts)
+		require.NoError(t, err)
+		require.Equal(t, []int64{id}, ev.EligibleAccountIDs)
+	}
+	require.NoError(t, m.ExpectationsWereMet())
 }

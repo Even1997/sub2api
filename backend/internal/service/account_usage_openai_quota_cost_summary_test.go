@@ -296,3 +296,34 @@ func TestGetOpenAIQuotaCostSummaryCachesImmutableSamples(t *testing.T) {
 	require.Len(t, repo.samples[1], 1)
 	require.Contains(t, repo.samples[1], int64(2))
 }
+
+func TestQuotaWindowOverflowRetainsBothWorkingSets(t *testing.T) {
+	const capacity = openAIQuotaCostMaxCacheEntries / 2
+	now := time.Now()
+	for _, size := range []int{capacity, capacity + 1, 2*capacity + 1} {
+		s := new(AccountUsageService)
+		r := new(openAIQuotaCostRepoStub)
+		for round := 0; round < 3; round++ {
+			for window := range 2 {
+				samples := make(map[int64]OpenAIQuotaCostSample, size)
+				for i := 1; i <= size; i++ {
+					samples[int64(i)] = OpenAIQuotaCostSample{StartAt: now.Unix() - int64(window+1)*1000, SampledAt: now.Unix() - 120, RateMultiplier: 1}
+				}
+				calls := r.calls
+				got, err := s.getOpenAIQuotaWindowStatsCached(context.Background(), r, samples, now, window)
+				require.NoError(t, err)
+				require.Len(t, got, size)
+				missing := 0
+				if r.calls != calls {
+					missing = len(r.samples[len(r.samples)-1])
+				}
+				want := size
+				if round > 0 {
+					want = max(0, size-capacity)
+				}
+				require.Equal(t, want, missing)
+				require.LessOrEqual(t, len(s.openAIQuotaCostCache[window]), capacity)
+			}
+		}
+	}
+}

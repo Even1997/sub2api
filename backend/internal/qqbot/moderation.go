@@ -383,7 +383,9 @@ func (s *Service) startModeration(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				s.runModeration(ctx)
+				if s.moderationPolling.Load() {
+					s.runModeration(ctx)
+				}
 			}
 		}
 	}()

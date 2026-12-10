@@ -242,6 +242,96 @@ var aiOpsEvidenceSQL = `WITH success_candidates AS (
  (SELECT MIN(input_bucket) FROM successes),(SELECT MIN(cache_bucket) FROM successes),(SELECT MIN(output_bucket) FROM successes) `
 
 func captureAIOpsEvidence(ctx context.Context, tx *sql.Tx, id int64, p service.AIOpsPolicy, now time.Time, accounts map[int64]aiOpsAccount) (service.AIOpsEvidenceSnapshot, error) {
+	var peers aiOpsPeerEvidence
+	return peers.capture(ctx, tx, id, p, now, accounts)
+}
+
+// One transaction and one observation window per snapshot; never share across
+// preview/apply or after a write. Only aggregate model/effort pairs leave SQL.
+type aiOpsModelEffort struct{ model, effort string }
+type aiOpsPeerEvidence struct {
+	capabilities map[int64]*service.Account
+	allowlist    service.GroupModelAllowlist
+	observations map[int64]map[aiOpsModelEffort]bool
+}
+
+func (peers *aiOpsPeerEvidence) load(ctx context.Context, tx *sql.Tx, accounts map[int64]aiOpsAccount, groupID int64, start, end time.Time) error {
+	ids := make([]int64, 0, len(accounts))
+	eligible := make([]int64, 0, len(accounts))
+	for id, a := range accounts {
+		ids = append(ids, id)
+		if a.healthy && a.quotaKnown && !a.managed && !a.paused && a.concurrency > 0 {
+			eligible = append(eligible, id)
+		}
+	}
+	peers.capabilities = make(map[int64]*service.Account)
+	if len(eligible) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.platform,a.type,COALESCE(a.credentials,'{}'),COALESCE(a.extra,'{}'),
+ ag.account_id,COALESCE(ag.allowed_models,'[]'),g.id,COALESCE(g.model_allowlist,'{}')
+ FROM accounts a LEFT JOIN account_groups ag ON ag.account_id=a.id AND ag.group_id=$2
+ LEFT JOIN groups g ON g.id=ag.group_id AND g.deleted_at IS NULL AND g.status='active'
+ WHERE a.id=ANY($1) AND a.deleted_at IS NULL`, pq.Array(eligible), groupID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var a service.Account
+		var creds, extra, allowed, group []byte
+		var membership, gid sql.NullInt64
+		if err = rows.Scan(&a.ID, &a.Platform, &a.Type, &creds, &extra, &membership, &allowed, &gid, &group); err != nil {
+			return err
+		}
+		if json.Unmarshal(creds, &a.Credentials) != nil || json.Unmarshal(extra, &a.Extra) != nil {
+			return service.ErrAIOpsUnavailable
+		}
+		if !aiOpsNativeProbeAccount(&a) {
+			continue
+		}
+		if !membership.Valid || !gid.Valid {
+			return sql.ErrNoRows
+		}
+		var models []string
+		if json.Unmarshal(allowed, &models) != nil || json.Unmarshal(group, &peers.allowlist) != nil {
+			return service.ErrAIOpsUnavailable
+		}
+		a.AccountGroups = []service.AccountGroup{{AccountID: a.ID, GroupID: groupID, AllowedModels: models}}
+		peers.capabilities[a.ID] = &a
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if len(peers.capabilities) == 0 {
+		return nil
+	}
+	obs, err := tx.QueryContext(ctx, `SELECT DISTINCT account_id,model,reasoning_effort FROM usage_logs
+ WHERE account_id=ANY($1) AND created_at >= $2 AND created_at < $3 AND model IS NOT NULL AND reasoning_effort<>''`, pq.Array(ids), start, end)
+	if err != nil {
+		return err
+	}
+	defer obs.Close()
+	peers.observations = make(map[int64]map[aiOpsModelEffort]bool)
+	for obs.Next() {
+		var id int64
+		var k aiOpsModelEffort
+		if err = obs.Scan(&id, &k.model, &k.effort); err != nil {
+			return err
+		}
+		if peers.observations[id] == nil {
+			peers.observations[id] = make(map[aiOpsModelEffort]bool)
+		}
+		peers.observations[id][k] = true
+	}
+	return obs.Err()
+}
+
+func aiOpsNativeProbeAccount(a *service.Account) bool {
+	return a.IsOpenAIOAuth() && !a.IsShadow() && !a.IsExcelBPSEnabled() && !a.IsSIWCEnabled() && !a.IsExcelOAuth() && !a.HasManagedOpenAIConnections()
+}
+
+func (peers *aiOpsPeerEvidence) capture(ctx context.Context, tx *sql.Tx, id int64, p service.AIOpsPolicy, now time.Time, accounts map[int64]aiOpsAccount) (service.AIOpsEvidenceSnapshot, error) {
 	window := time.Duration(p.ObservationSeconds) * time.Second
 	e := service.AIOpsEvidenceSnapshot{ObservedAt: now, WindowStart: now.Add(-window), WindowEnd: now, Inflight: -1}
 	var successes, failures, known, cohorts, unknownFailures int
@@ -267,27 +357,36 @@ func captureAIOpsEvidence(ctx context.Context, tx *sql.Tx, id int64, p service.A
 	if !accounts[id].quotaKnown {
 		e.ModelCoverageComplete = false
 	}
+	if model.String == "" {
+		e.ModelCoverageComplete = false
+		return e, nil
+	}
+	if peers.capabilities == nil {
+		if err := peers.load(ctx, tx, accounts, p.GroupID, e.WindowStart, e.WindowEnd); err != nil {
+			return e, err
+		}
+	}
 	for peerID, a := range accounts {
-		if a.healthy && a.quotaKnown && !a.managed && !a.paused && a.concurrency > 0 {
-			supported, supportErr := aiOpsModelSupported(ctx, tx, peerID, p.GroupID, model.String)
-			if supportErr != nil {
-				return e, supportErr
+		if !a.healthy || !a.quotaKnown || a.managed || a.paused || a.concurrency <= 0 {
+			continue
+		}
+		peer := peers.capabilities[peerID]
+		if peer == nil || !peers.allowlist.Allows(model.String) || !peer.IsModelSupportedInGroup(&p.GroupID, model.String) {
+			if peerID == id {
+				e.ModelCoverageComplete = false
 			}
-			if !supported {
-				if peerID == id {
-					e.ModelCoverageComplete = false
-				}
-				continue
-			}
-			var compatible bool
-			err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_logs peer WHERE peer.account_id=$1 AND peer.created_at>=$3 AND peer.created_at<$4 AND (peer.model,COALESCE(peer.reasoning_effort,'')) IN (SELECT model,COALESCE(reasoning_effort,'') FROM usage_logs WHERE account_id=$2 AND created_at>=$3 AND created_at<$4) AND COALESCE(peer.reasoning_effort,'')<>'')`, peerID, id, e.WindowStart, e.WindowEnd).Scan(&compatible)
-			if err != nil {
-				return e, err
-			}
-			if compatible {
+			continue
+		}
+		target, other := peers.observations[id], peers.observations[peerID]
+		if len(target) > len(other) {
+			target, other = other, target
+		}
+		for k := range target {
+			if other[k] {
 				e.EligibleAccounts++
 				e.TotalConcurrency += a.concurrency
 				e.EligibleAccountIDs = append(e.EligibleAccountIDs, peerID)
+				break
 			}
 		}
 	}
@@ -308,7 +407,7 @@ func aiOpsModelSupported(ctx context.Context, tx *sql.Tx, id, groupID int64, mod
 	}
 	// The recovery runner supports native primary OAuth only. Never pause an
 	// otherwise healthy transport that our explicit recovery probe cannot use.
-	if !a.IsOpenAIOAuth() || a.IsShadow() || a.IsExcelBPSEnabled() || a.IsSIWCEnabled() || a.IsExcelOAuth() || a.HasManagedOpenAIConnections() {
+	if !aiOpsNativeProbeAccount(&a) {
 		return false, nil
 	}
 	var allowed []byte
@@ -1159,6 +1258,7 @@ func (r *accountRepository) AIOpsAutoTick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var peers aiOpsPeerEvidence
 	for _, scope := range p.Accounts {
 		a := accounts[scope.AccountID]
 		if a.id == 0 || a.managed || !a.healthy {
@@ -1188,7 +1288,7 @@ func (r *accountRepository) AIOpsAutoTick(ctx context.Context) error {
 			}
 			return tx.Commit()
 		}
-		e, err := captureAIOpsEvidence(ctx, tx, a.id, p, now, accounts)
+		e, err := peers.capture(ctx, tx, a.id, p, now, accounts)
 		if err != nil {
 			return err
 		}

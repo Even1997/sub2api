@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -41,6 +42,9 @@ type Service struct {
 	groupInfo             groupInfoCache
 	spamSourceDiagnostics spamSourceReceptionDiagnostics
 	imageDownload         func(context.Context, string) ([]byte, error)
+	queuePolling          atomic.Bool
+	moderationPolling     atomic.Bool
+	pollWake              chan struct{}
 	cancel                context.CancelFunc
 	wg                    sync.WaitGroup
 }
@@ -49,13 +53,14 @@ func New(db *sql.DB, encryptor Encryptor, ready bool, invalidate func(context.Co
 	if invalidate == nil {
 		invalidate = func(context.Context, int64) {}
 	}
-	s := &Service{db: db, encryptor: encryptor, encryptionReady: ready, invalidate: invalidate, priceWake: make(chan struct{}, 1), tokenGate: make(chan struct{}, 1), imageDownload: downloadImage, tokenURL: "https://bots.qq.com/app/getAppAccessToken", qqURL: "https://api.sgroup.qq.com"}
+	s := &Service{db: db, encryptor: encryptor, encryptionReady: ready, invalidate: invalidate, priceWake: make(chan struct{}, 1), pollWake: make(chan struct{}, 1), tokenGate: make(chan struct{}, 1), imageDownload: downloadImage, tokenURL: "https://bots.qq.com/app/getAppAccessToken", qqURL: "https://api.sgroup.qq.com"}
 	s.http = newBotHTTPClient(s)
 	return s
 }
 func (s *Service) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
+	s.wg.Go(func() { s.watchQueues(ctx) })
 	s.startModeration(ctx)
 	s.startPriceMonitor(ctx)
 	s.startHealthMonitor(ctx)
@@ -72,7 +77,9 @@ func (s *Service) Start() {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					s.runOne(ctx)
+					if s.queuePolling.Load() {
+						s.runOne(ctx)
+					}
 				}
 			}
 		}()
@@ -91,6 +98,30 @@ func (s *Service) Start() {
 			}
 		}
 	}()
+}
+
+// When disabled, still drain jobs already queued using their existing expiry,
+// authorization and deduplication rules. Empty queues need no transactional poll.
+func (s *Service) watchQueues(ctx context.Context) {
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for {
+		read, cancel := context.WithTimeout(ctx, 2*time.Second)
+		var jobs, moderation bool
+		err := s.db.QueryRowContext(read, `WITH cfg AS (
+ SELECT COALESCE((SELECT (value::jsonb->>'enabled')::boolean FROM settings WHERE key=$1),false) AS enabled
+) SELECT enabled OR EXISTS(SELECT 1 FROM qq_bot_jobs WHERE status='queued'),
+         enabled OR EXISTS(SELECT 1 FROM qq_bot_moderation_operations WHERE status='queued') FROM cfg`, configKey).Scan(&jobs, &moderation)
+		cancel()
+		s.queuePolling.Store(err == nil && jobs)
+		s.moderationPolling.Store(err == nil && moderation)
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		case <-s.pollWake:
+		}
+	}
 }
 func (s *Service) Stop() {
 	if s.cancel != nil {

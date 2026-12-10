@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"sync"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -60,6 +65,9 @@ type UsageService struct {
 	userRepo             UserRepository
 	entClient            *dbent.Client
 	authCacheInvalidator APIKeyAuthCacheInvalidator
+	dashboardMu          sync.Mutex
+	dashboardCache       [1024]*keyDashboardEntry
+	dashboardFlight      singleflight.Group
 }
 
 // NewUsageService 创建使用统计服务实例
@@ -298,13 +306,71 @@ func (s *UsageService) GetUserDashboardStats(ctx context.Context, userID int64) 
 	return stats, nil
 }
 
-// GetAPIKeyDashboardStats returns dashboard summary stats filtered by API Key.
-func (s *UsageService) GetAPIKeyDashboardStats(ctx context.Context, apiKeyID int64) (*usagestats.UserDashboardStats, error) {
-	stats, err := s.usageRepo.GetAPIKeyDashboardStats(ctx, apiKeyID)
-	if err != nil {
-		return nil, fmt.Errorf("get api key dashboard stats: %w", err)
+type keyDashboardEntry struct {
+	id    int64
+	day   time.Time
+	until time.Time
+	stats *usagestats.UserDashboardStats
+}
+
+func (e *keyDashboardEntry) result() (*usagestats.UserDashboardStats, error) {
+	if e.stats == nil {
+		return nil, context.DeadlineExceeded
 	}
-	return stats, nil
+	v := *e.stats
+	v.ByPlatform = slices.Clone(v.ByPlatform)
+	return &v, nil
+}
+
+// Only historical display data is cached. Balances and limits use their own live reads.
+func (s *UsageService) GetAPIKeyDashboardStats(ctx context.Context, apiKeyID int64) (*usagestats.UserDashboardStats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	slot := uint64(apiKeyID) % uint64(len(s.dashboardCache))
+	day := timezone.Today()
+	cached := func() *keyDashboardEntry {
+		s.dashboardMu.Lock()
+		defer s.dashboardMu.Unlock()
+		if e := s.dashboardCache[slot]; e != nil && e.id == apiKeyID && e.day.Equal(day) && time.Now().Before(e.until) {
+			return e
+		}
+		return nil
+	}
+	if e := cached(); e != nil {
+		return e.result()
+	}
+	ch := s.dashboardFlight.DoChan(strconv.FormatInt(apiKeyID, 10)+":"+strconv.FormatInt(day.Unix(), 10), func() (any, error) {
+		if v := cached(); v != nil {
+			return v, nil
+		}
+		stats, err := s.usageRepo.GetAPIKeyDashboardStats(ctx, apiKeyID)
+		ttl := 30 * time.Second
+		if err != nil && (errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded) {
+			// Do not run the same expensive scan continuously if it cannot finish within budget.
+			ttl, stats = 5*time.Second, nil
+		} else if err != nil || stats == nil {
+			return (*keyDashboardEntry)(nil), err
+		}
+		e := &keyDashboardEntry{id: apiKeyID, day: day, until: time.Now().Add(ttl), stats: stats}
+		s.dashboardMu.Lock()
+		s.dashboardCache[slot] = e
+		s.dashboardMu.Unlock()
+		return e, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case v := <-ch:
+		if v.Err != nil {
+			return nil, fmt.Errorf("get api key dashboard stats: %w", v.Err)
+		}
+		e := v.Val.(*keyDashboardEntry)
+		if e == nil {
+			return nil, nil
+		}
+		return e.result()
+	}
 }
 
 // GetUserUsageTrendByUserID returns per-user usage trend.

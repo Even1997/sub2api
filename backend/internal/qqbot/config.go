@@ -436,6 +436,10 @@ func (s *Service) saveConfigTransaction(ctx context.Context, update func(*sql.Tx
 	if err = tx.Commit(); err != nil {
 		return c, err
 	}
+	select {
+	case s.pollWake <- struct{}{}:
+	default:
+	}
 	s.wakePriceMonitor()
 	return c.Public(), nil
 }

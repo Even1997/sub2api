@@ -353,7 +353,8 @@ type AccountUsageService struct {
 	agentIdentityTaskMu     sync.Mutex
 	agentIdentityWS         agentIdentityWSConnectionInvalidator
 	openAIQuotaCostMu       sync.RWMutex
-	openAIQuotaCostCache    map[openAIQuotaCostCacheKey]openAIQuotaCostCacheEntry
+	openAIQuotaCostSweep    [2]time.Time
+	openAIQuotaCostCache    [2]map[openAIQuotaCostCacheKey]openAIQuotaCostCacheEntry
 }
 
 type openAIQuotaCostCacheKey struct {
@@ -670,7 +671,7 @@ type OpenAIQuotaCostSummary struct {
 // GetOpenAIQuotaCostSummary is read-only and uses costs bounded by quota samples.
 func (s *AccountUsageService) GetOpenAIQuotaCostSummary(ctx context.Context, accounts []Account, now time.Time) (OpenAIQuotaCostSummary, error) {
 	var summary OpenAIQuotaCostSummary
-	for _, item := range []struct {
+	for windowIndex, item := range []struct {
 		window string
 		result *OpenAIQuotaCostEstimate
 	}{{OpenAIQuotaWindow5h, &summary.FiveHour}, {OpenAIQuotaWindow7d, &summary.SevenDay}} {
@@ -694,7 +695,7 @@ func (s *AccountUsageService) GetOpenAIQuotaCostSummary(ctx context.Context, acc
 		if !ok {
 			continue // Never fall back to costs without a snapshot end bound.
 		}
-		stats, err := s.getOpenAIQuotaWindowStatsCached(ctx, reader, samples, now)
+		stats, err := s.getOpenAIQuotaWindowStatsCached(ctx, reader, samples, now, windowIndex)
 		if err != nil {
 			return summary, fmt.Errorf("get OpenAI %s quota costs: %w", item.window, err)
 		}
@@ -708,7 +709,9 @@ func (s *AccountUsageService) getOpenAIQuotaWindowStatsCached(
 	reader accountQuotaCostBatchReader,
 	samples map[int64]OpenAIQuotaCostSample,
 	now time.Time,
+	windowIndex int,
 ) (map[int64]*usagestats.AccountStats, error) {
+	const windowCapacity = openAIQuotaCostMaxCacheEntries / 2
 	result := make(map[int64]*usagestats.AccountStats, len(samples))
 	missing := make(map[int64]OpenAIQuotaCostSample)
 	cacheNow := time.Now()
@@ -721,7 +724,7 @@ func (s *AccountUsageService) getOpenAIQuotaWindowStatsCached(
 			sampledAt:      sample.SampledAt,
 			rateMultiplier: sample.RateMultiplier,
 		}
-		if entry, ok := s.openAIQuotaCostCache[key]; ok && cacheNow.Before(entry.expiresAt) {
+		if entry, ok := s.openAIQuotaCostCache[windowIndex][key]; ok && cacheNow.Before(entry.expiresAt) {
 			result[accountID] = entry.stats
 		} else {
 			missing[accountID] = sample
@@ -739,17 +742,15 @@ func (s *AccountUsageService) getOpenAIQuotaWindowStatsCached(
 
 	writeNow := time.Now()
 	s.openAIQuotaCostMu.Lock()
-	if s.openAIQuotaCostCache == nil {
-		s.openAIQuotaCostCache = make(map[openAIQuotaCostCacheKey]openAIQuotaCostCacheEntry, len(missing)*2)
-	} else if len(s.openAIQuotaCostCache)+len(missing) > openAIQuotaCostMaxCacheEntries {
-		for k, v := range s.openAIQuotaCostCache {
+	if s.openAIQuotaCostCache[windowIndex] == nil {
+		s.openAIQuotaCostCache[windowIndex] = make(map[openAIQuotaCostCacheKey]openAIQuotaCostCacheEntry, min(len(missing), windowCapacity))
+	} else if len(s.openAIQuotaCostCache[windowIndex])+len(missing) > windowCapacity && !writeNow.Before(s.openAIQuotaCostSweep[windowIndex]) {
+		for k, v := range s.openAIQuotaCostCache[windowIndex] {
 			if !writeNow.Before(v.expiresAt) {
-				delete(s.openAIQuotaCostCache, k)
+				delete(s.openAIQuotaCostCache[windowIndex], k)
 			}
 		}
-		if len(s.openAIQuotaCostCache)+len(missing) > openAIQuotaCostMaxCacheEntries {
-			clear(s.openAIQuotaCostCache)
-		}
+		s.openAIQuotaCostSweep[windowIndex] = writeNow.Add(openAIQuotaCostRecentTTL)
 	}
 	for accountID, sample := range missing {
 		st := fetched[accountID]
@@ -764,7 +765,10 @@ func (s *AccountUsageService) getOpenAIQuotaWindowStatsCached(
 			sampledAt:      sample.SampledAt,
 			rateMultiplier: sample.RateMultiplier,
 		}
-		s.openAIQuotaCostCache[key] = openAIQuotaCostCacheEntry{
+		if _, exists := s.openAIQuotaCostCache[windowIndex][key]; !exists && len(s.openAIQuotaCostCache[windowIndex]) >= windowCapacity {
+			continue // Return overflow results without evicting either window’s live samples.
+		}
+		s.openAIQuotaCostCache[windowIndex][key] = openAIQuotaCostCacheEntry{
 			stats:     st,
 			expiresAt: writeNow.Add(ttl),
 		}
