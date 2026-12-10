@@ -142,30 +142,21 @@ func TestApplyOAuthCredentialsRejectsMalformedOpenAILongContextBillingBeforeMuta
 	require.Zero(t, stub.updateAccountExtraCalls)
 }
 
-func TestApplyOAuthCredentialsPreservesExistingNonAuthCredentials(t *testing.T) {
+func TestApplyOAuthCredentialsPassesOnlyNewFieldsAsPatch(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	stub := newStubAdminService()
 	stub.getAccountResult = &service.Account{
-		ID:       1,
-		Platform: service.PlatformOpenAI,
-		Type:     service.AccountTypeOAuth,
-		Credentials: map[string]any{
-			"access_token":                        "old-token",
-			"refresh_token":                       "old-refresh-token",
-			"model_mapping":                       map[string]any{"gpt-5": "gpt-5"},
-			"account_id":                          "existing-account-id",
-			service.OAuthInitialModelSelectionKey: []string{},
-			"password":                            "must-not-survive",
-			"sso_token":                           "must-not-survive",
-			"cookie":                              "must-not-survive",
-		},
+		ID:          1,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-5": "gpt-5"}},
 	}
 	handler := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	router := gin.New()
 	router.POST("/accounts/:id/apply-oauth-credentials", handler.ApplyOAuthCredentials)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPost, "/accounts/1/apply-oauth-credentials", bytes.NewBufferString(
-		`{"type":"oauth","credentials":{"access_token":"new-token","refresh_token":"new-refresh-token"}}`,
+		`{"type":"oauth","credentials":{"access_token":"new-token","refresh_token":"new-refresh-token","password":"discard"}}`,
 	))
 	request.Header.Set("Content-Type", "application/json")
 
@@ -173,13 +164,14 @@ func TestApplyOAuthCredentialsPreservesExistingNonAuthCredentials(t *testing.T) 
 
 	require.Equal(t, http.StatusOK, recorder.Code)
 	require.Equal(t, 1, stub.updateAccountCalls)
-	require.Equal(t, map[string]any{
-		"access_token":                        "new-token",
-		"refresh_token":                       "new-refresh-token",
-		"model_mapping":                       map[string]any{"gpt-5": "gpt-5"},
-		"account_id":                          "existing-account-id",
-		service.OAuthInitialModelSelectionKey: []string{},
-	}, stub.lastUpdateAccountInput.Credentials)
+	require.True(t, stub.lastUpdateAccountInput.MergeOAuthCredentials)
+	require.Equal(t, map[string]any{"access_token": "new-token", "refresh_token": "new-refresh-token"}, stub.lastUpdateAccountInput.Credentials)
+	empty := httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodPost, "/accounts/1/apply-oauth-credentials", bytes.NewBufferString(`{"type":"oauth","credentials":{"cookie":"discard"}}`))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(empty, request)
+	require.Equal(t, http.StatusBadRequest, empty.Code)
+	require.Equal(t, 1, stub.updateAccountCalls)
 }
 
 func TestOpenAIOAuthCodexPATBoundaryRejectsMalformedOpenAILongContextBillingValueBeforeTokenValidation(t *testing.T) {

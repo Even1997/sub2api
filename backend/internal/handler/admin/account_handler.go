@@ -1909,12 +1909,17 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		return
 	}
 
-	// Drop SSO/password residue; re-auth must leave only OAuth tokens on disk.
+	// Drop temporary sign-in material before passing the token patch to the service.
 	req.Credentials = service.SanitizeStoredCredentials(existing.Platform, req.Credentials)
+	if len(req.Credentials) == 0 {
+		response.BadRequest(c, "Empty OAuth credential update")
+		return
+	}
 
 	updatedAccount, err := h.adminService.UpdateAccount(ctx, accountID, &service.UpdateAccountInput{
-		Type:        req.Type,
-		Credentials: req.Credentials,
+		Type:                  req.Type,
+		Credentials:           req.Credentials,
+		MergeOAuthCredentials: true,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)

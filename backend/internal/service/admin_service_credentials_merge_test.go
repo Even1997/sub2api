@@ -115,3 +115,20 @@ func TestUpdateAccount_EmptyCredentialsSkipsUpdate(t *testing.T) {
 	require.Equal(t, "rt-existing", repo.account.Credentials["refresh_token"], "空 credentials 不应触碰已有 token")
 	require.Equal(t, "renamed", repo.account.Name)
 }
+
+func TestUpdateAccount_OAuthPatchPreservesConfigurationAndDropsSignInSecrets(t *testing.T) {
+	repo := &updateAccountCredsRepoStub{account: &Account{ID: 205, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Credentials: map[string]any{
+		"access_token": "old", "refresh_token": "keep", "account_id": "existing",
+		"model_mapping": map[string]any{"gpt-5": "gpt-5"}, OAuthInitialModelSelectionKey: []string{},
+		"password": "discard", "cookie": "discard", "sso_token": "discard",
+	}}}
+	patch := map[string]any{"access_token": "new"}
+	svc := &adminServiceImpl{accountRepo: repo}
+	_, err := svc.UpdateAccount(t.Context(), 205, &UpdateAccountInput{Credentials: patch, MergeOAuthCredentials: true})
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"access_token": "new"}, patch)
+	require.Equal(t, map[string]any{
+		"access_token": "new", "refresh_token": "keep", "account_id": "existing",
+		"model_mapping": map[string]any{"gpt-5": "gpt-5"}, OAuthInitialModelSelectionKey: []string{},
+	}, repo.account.Credentials)
+}
