@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -848,7 +849,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err != nil {
 			var sseErr *sseStreamErrorEventError
 			if errors.As(err, &sseErr) {
-				return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, reqModel, c.Writer.Size() != writerSizeBeforeStream)
+				started := c.Writer.Size() != writerSizeBeforeStream
+				policyErr := s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, reqModel, started)
+				if started {
+					return nil, sseErr
+				}
+				return nil, policyErr
 			}
 			// 流中断（缺失 terminal 事件、读错误、数据间隔超时等）时保留已观测到的
 			// usage 与错误一起返回，handler 在错误处理完成后照常提交 usage 记录。
@@ -1066,6 +1072,25 @@ func anthropicStreamErrorStatus(body []byte) int {
 	}
 }
 
+var streamWalletMessage = regexp.MustCompile(`(?i)^(?:insufficient account balance|(?:insufficient user quota, remaining quota:|用户额度不足[,，] ?剩余额度[:：]) *\$-?[0-9]+(?:\.[0-9]+)?)$`)
+
+// Only recognized relay envelopes may activate an administrator's scheduling rule.
+func isStreamWalletError(body []byte, errorType string) bool {
+	if len(body) > 32<<10 {
+		return false
+	}
+	switch errorType {
+	case "api_error", "new_api_error", "invalid_request_error":
+	default:
+		return false
+	}
+	if !gjson.ValidBytes(body) || gjson.GetBytes(body, "error.code").Exists() {
+		return false
+	}
+	msg := gjson.GetBytes(body, "error.message")
+	return msg.Type == gjson.String && streamWalletMessage.MatchString(strings.TrimSpace(msg.String()))
+}
+
 // sseStreamErrorEventFailover 把上游 HTTP 200 + SSE 流体内的 event:error 帧转为
 // UpstreamFailoverError：尚未向客户端写出内容且错误类型为 overloaded_error 时按 529
 // 处理并触发账号侧副作用。stream_incomplete 按 502 记录到 Ops，其余沿用 403。
@@ -1078,7 +1103,16 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 	if errorType == "stream_incomplete" {
 		semanticStatus = http.StatusBadGateway
 	}
-	if !outputStarted && errorType == "overloaded_error" {
+	if s != nil && s.rateLimitService != nil && s.rateLimitService.accountRepo != nil &&
+		account != nil && account.IsTempUnschedulableEnabled() && account.ShouldHandleErrorCode(semanticStatus) &&
+		isStreamWalletError(body, errorType) {
+		policyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if outputStarted {
+			policyCtx = withTempUnschedStreamPhase(policyCtx, tempUnschedPhaseMidStreamOptIn)
+		}
+		_ = s.rateLimitService.attemptTempUnschedulable(policyCtx, account, semanticStatus, body, model)
+	} else if !outputStarted && errorType == "overloaded_error" {
 		semanticStatus = 529
 		syntheticResp := &http.Response{
 			StatusCode: semanticStatus,
