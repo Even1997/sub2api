@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -768,6 +769,13 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 
+		// Some relays wrap exhausted image credit in a 502. Only cool the
+		// image scope when the structured upstream error confirms it.
+		if isOpenAIImagesInsufficientBalance(respBody) {
+			s.coolOpenAIImagesInsufficientBalance(upstreamCtx, account)
+			setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
+			return nil, newOpenAIImagesInsufficientBalanceFailoverError(resp.StatusCode, resp.Header, respBody)
+		}
 		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
@@ -801,6 +809,15 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	if parsed.Stream && isEventStreamResponse(resp.Header) {
 		streamUsage, streamCount, streamSizes, ttft, err := s.handleOpenAIImagesStreamingResponse(resp, c, startTime, nil)
 		if err != nil {
+			var terminal *OpenAIImagesUpstreamError
+			if errors.As(err, &terminal) {
+				setOpsUpstreamError(c, resp.StatusCode, terminal.clientMessage(), "")
+				MarkOpsStreamErrorValue(c, OpsStreamError{
+					ErrType: terminal.clientErrorType(), Code: terminal.Code, Message: terminal.clientMessage(),
+					IntendedStatus: terminal.clientStatusCode(), CountTowardsSLA: true,
+					RequestScoped: terminal.clientStatusCode() == http.StatusBadRequest,
+				})
+			}
 			if resetErr, handled := handleOpenAIHTTP2PeerReset(c, account, resp.Header.Get("x-request-id"), err); handled {
 				err = resetErr
 			}
@@ -1085,13 +1102,10 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	var sseData openAISSEDataAccumulator
 	var streamErr error
 	finish := func() error {
-		if direct == nil {
-			return nil
-		}
 		if streamErr != nil {
 			return streamErr
 		}
-		if !seenSSEData || imageCounter.Count() == 0 {
+		if imageCounter.Count() == 0 {
 			return newOpenAIUpstreamStreamReadError(ErrOpenAIUpstreamStreamTruncated)
 		}
 		return nil
@@ -1112,7 +1126,13 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		}
 		mergeOpenAIUsage(&usage, dataBytes)
 		imageCounter.AddSSEData(dataBytes)
-		if direct == nil || string(dataBytes) == "[DONE]" {
+		if string(dataBytes) == "[DONE]" {
+			return
+		}
+		if direct == nil {
+			if upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(dataBytes); upstreamErr != nil {
+				streamErr = upstreamErr
+			}
 			return
 		}
 		if directUsage, ok := codexDirectImagesUsage(dataBytes); ok {
@@ -1208,6 +1228,10 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		}
 		body := bytes.TrimSpace(fallbackBody.Bytes())
 		if len(body) == 0 {
+			return
+		}
+		if upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(body); upstreamErr != nil {
+			streamErr = upstreamErr
 			return
 		}
 		mergeOpenAIUsage(&usage, body)

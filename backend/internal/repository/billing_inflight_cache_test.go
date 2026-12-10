@@ -17,12 +17,18 @@ import (
 
 func newInflightTestEnv(t *testing.T, enabled bool, ttlSeconds int) (*miniredis.Miniredis, *billingCache, *service.BillingCacheService) {
 	t.Helper()
+	return newInflightTestEnvWithEpoch(t, enabled, ttlSeconds, "")
+}
+
+func newInflightTestEnvWithEpoch(t *testing.T, enabled bool, ttlSeconds int, epoch string) (*miniredis.Miniredis, *billingCache, *service.BillingCacheService) {
+	t.Helper()
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
 	cache := &billingCache{rdb: rdb}
 	cfg := &config.Config{}
 	cfg.Billing.InflightReservation = config.InflightReservationConfig{
+		AggregationEpoch: epoch,
 		Enabled:          enabled,
 		TTLSeconds:       ttlSeconds,
 		DefaultMaxTokens: 8192,
@@ -41,7 +47,13 @@ func inflightCount(t *testing.T, cache *billingCache, userID int64) int64 {
 }
 
 func TestInflightReservation_ConcurrentAdmitsOnlyWhatBalanceCovers(t *testing.T) {
-	_, cache, svc := newInflightTestEnv(t, true, 60)
+	for _, epoch := range []string{"", "aggregate"} {
+		t.Run("epoch="+epoch, func(t *testing.T) { testConcurrentInflightAdmission(t, epoch) })
+	}
+}
+
+func testConcurrentInflightAdmission(t *testing.T, epoch string) {
+	_, cache, svc := newInflightTestEnvWithEpoch(t, true, 60, epoch)
 	ctx := context.Background()
 	user := &service.User{ID: 42}
 	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 1.0))
