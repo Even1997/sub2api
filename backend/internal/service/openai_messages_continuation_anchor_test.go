@@ -123,3 +123,44 @@ func BenchmarkClassifyContinuationError(b *testing.B) {
 		})
 	}
 }
+
+func TestCompatDigestLongestPrefixAndNamespace(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	account := &Account{ID: 7}
+	svc.bindOpenAICompatAnthropicDigestPromptCacheKey(account, 8, "u:a", "root", "")
+	svc.bindOpenAICompatAnthropicDigestPromptCacheKey(account, 8, "u:a-a:b", "branch", "")
+	for _, tail := range []string{"", "-u:c", "-u:c-a:d-u:e-a:f"} {
+		key, prefix := svc.findOpenAICompatAnthropicDigestPromptCacheKey(account, 8, "u:a-a:b"+tail)
+		require.Equal(t, "branch", key)
+		require.Equal(t, "u:a-a:b", prefix)
+	}
+	key, _ := svc.findOpenAICompatAnthropicDigestPromptCacheKey(account, 9, "u:a-a:b")
+	require.Empty(t, key)
+}
+
+func BenchmarkCompatDigestLongMiss(b *testing.B) {
+	svc := &OpenAIGatewayService{}
+	account := &Account{ID: 1}
+	svc.bindOpenAICompatAnthropicDigestPromptCacheKey(account, 2, "u:other", "other", "")
+	for _, turns := range []int{128, 2048} {
+		chain := strings.Repeat("u:abcdefgh123456-", turns) + "u:last"
+		b.Run(strconv.Itoa(turns), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				svc.findOpenAICompatAnthropicDigestPromptCacheKey(account, 2, chain)
+			}
+		})
+	}
+}
+
+func TestCompatBindingCapacity(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	a := &Account{ID: 12}
+	for i := 0; i < compatBindingLimit+100; i++ {
+		key := strconv.Itoa(i)
+		svc.bindOpenAICompatSessionResponseID(t.Context(), nil, a, key, "r")
+		svc.bindOpenAICompatAnthropicDigestPromptCacheKey(a, 3, key, "p", "")
+	}
+	require.Len(t, svc.openaiCompatSessionResponses, compatBindingLimit)
+	require.Len(t, svc.openaiCompatAnthropicDigestSessions, compatBindingLimit)
+}

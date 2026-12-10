@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -20,12 +22,12 @@ func buildOpenAICompatAnthropicDigestChain(req *apicompat.AnthropicRequest) stri
 	}
 
 	parts := make([]string, 0, len(req.Messages)+1)
-	if len(req.System) > 0 && strings.TrimSpace(string(req.System)) != "" && strings.TrimSpace(string(req.System)) != "null" {
+	if system := bytes.TrimSpace(req.System); len(system) > 0 && !bytes.Equal(system, []byte("null")) {
 		parts = append(parts, "s:"+shortHash(req.System))
 	}
 	for _, msg := range req.Messages {
 		content := msg.Content
-		if len(content) == 0 || strings.TrimSpace(string(content)) == "" {
+		if len(bytes.TrimSpace(content)) == 0 {
 			continue
 		}
 		prefix := "u"
@@ -52,24 +54,52 @@ func (s *OpenAIGatewayService) findOpenAICompatAnthropicDigestPromptCacheKey(acc
 	if ns == "" {
 		return "", ""
 	}
-	chain := digestChain
-	for {
-		if raw, ok := s.openaiCompatAnthropicDigestSessions.Load(ns + chain); ok {
-			if binding, ok := raw.(openAICompatAnthropicDigestBinding); ok {
-				if binding.ExpiresAt.IsZero() || time.Now().Before(binding.ExpiresAt) {
-					if key := strings.TrimSpace(binding.PromptCacheKey); key != "" {
-						return key, chain
-					}
-				}
-			}
-			s.openaiCompatAnthropicDigestSessions.Delete(ns + chain)
+	// Probe the full key first. On a miss, hash every prefix incrementally;
+	// rebuilding and hashing ns+chain for every shorter prefix was quadratic.
+	data := []byte(digestChain)
+	now := time.Now()
+	lookup := func(sum []byte) string {
+		s.compatDigestMu.RLock()
+		b := s.openaiCompatAnthropicDigestSessions[string(sum)]
+		s.compatDigestMu.RUnlock()
+		if b.ExpiresAt.After(now) {
+			return b.PromptCacheKey
 		}
-		i := strings.LastIndex(chain, "-")
-		if i < 0 {
+		return ""
+	}
+	h := sha256.New()
+	var sum [sha256.Size]byte
+	// New turns usually append only a user message and an assistant reply.
+	end := len(data)
+	for probe := 0; probe < 3; probe++ {
+		h.Reset()
+		h.Write([]byte(ns))
+		h.Write(data[:end])
+		if key := lookup(h.Sum(sum[:0])); key != "" {
+			return key, digestChain[:end]
+		}
+		end = bytes.LastIndexByte(data[:end], '-')
+		if end < 0 {
 			return "", ""
 		}
-		chain = chain[:i]
 	}
+	h.Reset()
+	h.Write([]byte(ns))
+	remaining := data[:end+1]
+	for offset := 0; offset < len(remaining); {
+		i := bytes.IndexByte(remaining[offset:], '-')
+		if i < 0 {
+			break
+		}
+		end := offset + i
+		h.Write(data[offset:end])
+		if key := lookup(h.Sum(sum[:0])); key != "" {
+			promptCacheKey, matchedChain = key, digestChain[:end]
+		}
+		h.Write(data[end : end+1])
+		offset = end + 1
+	}
+	return promptCacheKey, matchedChain
 }
 
 func (s *OpenAIGatewayService) bindOpenAICompatAnthropicDigestPromptCacheKey(account *Account, cAPIKeyID int64, digestChain, promptCacheKey, oldDigestChain string) {
@@ -84,10 +114,23 @@ func (s *OpenAIGatewayService) bindOpenAICompatAnthropicDigestPromptCacheKey(acc
 		PromptCacheKey: strings.TrimSpace(promptCacheKey),
 		ExpiresAt:      time.Now().Add(s.openAIWSResponseStickyTTL()),
 	}
-	s.openaiCompatAnthropicDigestSessions.Store(ns+digestChain, binding)
-	if oldDigestChain != "" && oldDigestChain != digestChain {
-		s.openaiCompatAnthropicDigestSessions.Delete(ns + oldDigestChain)
+	sum := sha256.Sum256([]byte(ns + digestChain))
+	var old [sha256.Size]byte
+	removeOld := oldDigestChain != "" && oldDigestChain != digestChain
+	if removeOld {
+		old = sha256.Sum256([]byte(ns + oldDigestChain))
 	}
+	s.compatDigestMu.Lock()
+	defer s.compatDigestMu.Unlock()
+	if s.openaiCompatAnthropicDigestSessions == nil {
+		s.openaiCompatAnthropicDigestSessions = make(map[string]openAICompatAnthropicDigestBinding)
+	}
+	if removeOld && s.openaiCompatAnthropicDigestSessions[string(old[:])].PromptCacheKey == binding.PromptCacheKey {
+		delete(s.openaiCompatAnthropicDigestSessions, string(old[:]))
+	}
+	key := string(sum[:])
+	ensureBindingCapacity(s.openaiCompatAnthropicDigestSessions, key, compatBindingLimit)
+	s.openaiCompatAnthropicDigestSessions[key] = binding
 }
 
 func promptCacheKeyFromAnthropicDigest(digestChain string) string {
@@ -118,18 +161,4 @@ func promptCacheKeyFromAnthropicMetadataSession(req *apicompat.AnthropicRequest)
 		strings.TrimSpace(parsed.SessionID),
 	}, "|")
 	return "anthropic-metadata-" + hashSensitiveValueForLog(seed)
-}
-
-func cloneAnthropicRequestForDigest(req *apicompat.AnthropicRequest) *apicompat.AnthropicRequest {
-	if req == nil {
-		return nil
-	}
-	cp := *req
-	if len(req.System) > 0 {
-		cp.System = append(json.RawMessage(nil), req.System...)
-	}
-	if len(req.Messages) > 0 {
-		cp.Messages = append([]apicompat.AnthropicMessage(nil), req.Messages...)
-	}
-	return &cp
 }

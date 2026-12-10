@@ -233,6 +233,8 @@ func TestForwardAsAnthropicHTTP_UnrelatedErrorsKeepBinding(t *testing.T) {
 		name string
 		body string
 	}{
+		// The server writes a valid JSON prefix then disconnects before Content-Length.
+		{"ShortRead", "{\"error\":{\"code\":\"previous_response_not_found\"}}"},
 		{"ToolDefinitionMissing", `{"error":{"message":"The previous response contains a tool call whose definition is missing"}}`},
 		{"AnchorMissingToolDefinition", `{"error":{"message":"The previous response is missing a tool definition."}}`},
 		{"SplitJSONFields", `{"error":{"message":"The requested model is unavailable"},"context":"previous response"}`},
@@ -264,6 +266,9 @@ func TestForwardAsAnthropicHTTP_UnrelatedErrorsKeepBinding(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if tc.name == "ShortRead" {
+					w.Header().Set("Content-Length", "2048")
+				}
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = io.WriteString(w, tc.body)
 			})

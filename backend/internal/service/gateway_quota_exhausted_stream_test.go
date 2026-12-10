@@ -259,6 +259,11 @@ func TestSSEStreamError_WalletPolicyControls(t *testing.T) {
 			a.Credentials["custom_error_codes_enabled"] = true
 			a.Credentials["custom_error_codes"] = []any{float64(403)}
 		}, 1, false},
+		{"excluded_wallet_must_not_match_500", true, func(a *Account) {
+			a.Credentials["custom_error_codes_enabled"] = true
+			a.Credentials["custom_error_codes"] = []any{float64(500)}
+			quotaStreamRule(a)["error_code"] = float64(500)
+		}, 0, false},
 		{"wrong_status", true, func(a *Account) { quotaStreamRule(a)["error_code"] = float64(500) }, 0, false},
 		{"wrong_keyword", true, func(a *Account) { quotaStreamRule(a)["keywords"] = []any{"unrelated"} }, 0, false},
 		{"model_scope", true, func(a *Account) { quotaStreamRule(a)["scope"] = TempUnschedScopeModel }, 1, true},
@@ -268,7 +273,7 @@ func TestSSEStreamError_WalletPolicyControls(t *testing.T) {
 			a := quotaStreamAccount("chat/completions")
 			tc.configure(a)
 			svc, repo, upstream := quotaStreamService(t, a)
-			forwardQuotaStream(t, svc, upstream, a, "chat/completions", quotaWalletError, tc.started, false)
+			forwardQuotaStream(t, svc, upstream, a, "chat/completions", strings.Replace(quotaWalletError, "new_api_error", "api_error", 1), tc.started, false)
 			require.Len(t, repo.writes, tc.wantWrites)
 			if tc.wantModel {
 				require.Equal(t, "claude-sonnet-4-6", repo.writes[0].model)

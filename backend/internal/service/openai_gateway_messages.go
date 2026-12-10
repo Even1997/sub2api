@@ -124,7 +124,6 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if err := json.Unmarshal(body, &anthropicReq); err != nil {
 		return nil, fmt.Errorf("parse anthropic request: %w", err)
 	}
-	anthropicDigestReq := cloneAnthropicRequestForDigest(&anthropicReq)
 	originalModel := anthropicReq.Model
 	applyOpenAICompatModelNormalization(&anthropicReq)
 	normalizedModel := anthropicReq.Model
@@ -160,7 +159,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			promptCacheKey = deriveAnthropicCacheControlPromptCacheKey(&anthropicReq)
 		}
 		if promptCacheKey == "" {
-			anthropicDigestChain = buildOpenAICompatAnthropicDigestChain(anthropicDigestReq)
+			// Digest the original history before any replay trimming.
+			anthropicDigestChain = buildOpenAICompatAnthropicDigestChain(&anthropicReq)
 			if reusedKey, matchedChain := s.findOpenAICompatAnthropicDigestPromptCacheKey(account, apiKeyID, anthropicDigestChain); reusedKey != "" {
 				promptCacheKey = reusedKey
 				anthropicMatchedDigestChain = matchedChain
@@ -177,11 +177,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	previousResponseID := ""
 	// Recovery is request scoped: another request may already have rebound the
 	// shared session while this request was clearing its failed anchor.
+	compatContinuationDisabled := false
 	if compatContinuationEnabled && !compatContinuationRecoveryTried {
-		previousResponseID = s.getOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey)
+		binding := s.compatSessionBinding(c, account, promptCacheKey)
+		previousResponseID, compatContinuationDisabled = binding.ResponseID, binding.ContinuationDisabled
 	}
-	compatContinuationDisabled := compatContinuationEnabled &&
-		s.isOpenAICompatSessionContinuationDisabled(ctx, c, account, promptCacheKey)
 	compatTurnState := ""
 	// ChatGPT/Codex credentials rely on session_id + x-codex-turn-state; trimming to a
 	// sliding 12-message window makes the cached prefix stall at system/tools.
@@ -513,7 +513,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
-		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		respBody, upstreamMsg, complete := s.readOpenAIUpstreamErrorWithCompleteness(resp)
 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 			expectedTaskID := account.GetCredential("task_id")
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
@@ -521,7 +521,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			}
 			return s.ForwardAsAnthropic(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel)
 		}
-		if !compatContinuationRecoveryTried && previousResponseID != "" {
+		if complete && !compatContinuationRecoveryTried && previousResponseID != "" {
 			if recover, disable := classifyContinuationError(resp.StatusCode, upstreamMsg, respBody); recover {
 				s.invalidateOpenAICompatSessionResponse(c, account, promptCacheKey, previousResponseID, disable)
 				logger.L().Info("openai messages: previous_response_id unavailable, retrying without continuation",

@@ -1053,8 +1053,8 @@ func (s *GatewayService) isStickyAccountUpstreamRestricted(ctx context.Context, 
 
 // anthropicStreamErrorStatus 把 Claude SSE error.type 映射到临时不可调度规则使用的状态码。
 // 无法识别的类型返回 0，避免用臆造状态码误匹配规则。
-func anthropicStreamErrorStatus(body []byte) int {
-	switch strings.TrimSpace(gjson.GetBytes(body, "error.type").String()) {
+func anthropicStreamErrorStatus(errorType string) int {
+	switch strings.TrimSpace(errorType) {
 	case "overloaded_error":
 		return 529
 	case "rate_limit_error":
@@ -1104,14 +1104,16 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 		semanticStatus = http.StatusBadGateway
 	}
 	if s != nil && s.rateLimitService != nil && s.rateLimitService.accountRepo != nil &&
-		account != nil && account.IsTempUnschedulableEnabled() && account.ShouldHandleErrorCode(semanticStatus) &&
+		account != nil && account.IsTempUnschedulableEnabled() &&
 		isStreamWalletError(body, errorType) {
-		policyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if outputStarted {
-			policyCtx = withTempUnschedStreamPhase(policyCtx, tempUnschedPhaseMidStreamOptIn)
+		if account.ShouldHandleErrorCode(semanticStatus) {
+			policyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if outputStarted {
+				policyCtx = withTempUnschedStreamPhase(policyCtx, tempUnschedPhaseMidStreamOptIn)
+			}
+			_ = s.rateLimitService.attemptTempUnschedulable(policyCtx, account, semanticStatus, body, model)
 		}
-		_ = s.rateLimitService.attemptTempUnschedulable(policyCtx, account, semanticStatus, body, model)
 	} else if !outputStarted && errorType == "overloaded_error" {
 		semanticStatus = 529
 		syntheticResp := &http.Response{
@@ -1121,7 +1123,7 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 		}
 		s.handleFailoverSideEffects(ctx, syntheticResp, account, model)
 	} else if outputStarted && s != nil && s.rateLimitService != nil && account != nil {
-		if status := anthropicStreamErrorStatus(body); status > 0 {
+		if status := anthropicStreamErrorStatus(errorType); status > 0 {
 			phaseCtx := withTempUnschedStreamPhase(ctx, tempUnschedPhaseMidStreamOptIn)
 			_ = s.rateLimitService.attemptTempUnschedulable(phaseCtx, account, status, body, model)
 		}
