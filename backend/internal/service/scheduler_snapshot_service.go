@@ -399,6 +399,11 @@ func (s *SchedulerSnapshotService) GetGroupByID(ctx context.Context, groupID int
 // 利润门只需要平台、倍率、利润与高峰字段，GetByID 附带的那条账号计数聚合
 // 查询纯属浪费——composite / 模型路由 / fallback 每次装门都要付一次，WS 更是
 // 每个 turn 一次，且发生在「是否启用利润控制」判定之前。
+//
+// 结果经进程内短 TTL 缓存（5s，outbox 分组事件触发即时失效）返回浅拷贝 *Group：
+// 调用方必须将返回对象中的引用字段（如 ModelRouting、ModelPricing、
+// SupportedModelScopes、FocusAccountIDs 等 map/slice）视为只读，严禁就地修改。
+// 非 outbox 场景下的分组变更最多存在 5s 的最终一致性窗口。
 func (s *SchedulerSnapshotService) GetGroupByIDLite(ctx context.Context, groupID int64) (*Group, error) {
 	if s.localSnapshotReader != nil {
 		reader, ok := s.localSnapshotReader.(LocalSchedulerDetailReader)

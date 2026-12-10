@@ -104,7 +104,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			s.attributeRegionalConnectionResult(ctx, c, account, result)
 		}
 	}()
-	initialModel := parseRawJSONView(body).Get("model").String()
+	initialModel := strings.Clone(parseRawJSONView(body).Get("model").String())
 	admittedCtx, admissionErr := s.beginPriorityLatencyTurn(ctx, c, account, initialModel)
 	if admissionErr != nil {
 		return nil, admissionErr
@@ -413,21 +413,26 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			originalModel = reqModel
 		}
 		if !openAIAgentRecoveryPreservesHistory(ctx) {
+			apiKeyNormalized := false
 			if normalized, changed, normalizeErr := normalizeOpenAIParallelToolCallsWithoutTools(body, responsesLite); normalizeErr != nil {
 				return nil, normalizeErr
 			} else if changed {
 				body = normalized
 				originalBody = normalized
+				apiKeyNormalized = true
 			}
 			if normalized, changed, normalizeErr := normalizeOpenAIAPIKeyStoreFalseReasoningReplayProtected(body, isOpenAIResponsesCompactPath(c), s.preserveOpenAIAgentHistory(body)); normalizeErr != nil {
 				return nil, normalizeErr
 			} else if changed {
 				body = normalized
 				originalBody = normalized
+				apiKeyNormalized = true
 			}
-			requestView = newOpenAIRequestView(body)
-			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-			originalModel = reqModel
+			if apiKeyNormalized {
+				requestView = newOpenAIRequestView(body)
+				reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
+				originalModel = reqModel
+			}
 		}
 	}
 

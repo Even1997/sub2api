@@ -25,9 +25,9 @@ func isOpenAIResponsesLiteWebSocketPayload(body []byte) bool {
 	if len(body) == 0 {
 		return false
 	}
-	flag := gjson.GetBytes(body, "client_metadata."+responsesLiteWSMetadataKey).String()
+	flag := parseRawJSONView(body).Get("client_metadata." + responsesLiteWSMetadataKey).String()
 	// A lookup can succeed on incomplete JSON. Validate the entire frame before enabling Lite.
-	return isOpenAIResponsesLiteHeader(flag) && gjson.ValidBytes(body)
+	return isOpenAIResponsesLiteHeader(flag) && jsonfast.Valid(body)
 }
 
 // ImageGenerationPermissionMessage returns the stable end-user error text for disabled groups.
@@ -124,7 +124,7 @@ func openAIImageGenerationIntent(endpoint string, requestedModel string, body []
 	if (explicit && !mayContainExplicitImageGenerationIntent(body)) || (!explicit && !openAIBodyMayDeclareImageGeneration(body)) {
 		return false
 	}
-	if validate && !gjson.ValidBytes(body) {
+	if validate && !jsonfast.Valid(body) {
 		return false
 	}
 	root := parseRawJSONView(body)
@@ -305,7 +305,7 @@ func openAIJSONInputContainsImageGenTool(input gjson.Result) bool {
 }
 
 func openAIRequestBodyHasImageGenerationDeclaration(body []byte) bool {
-	if len(body) == 0 || !openAIBodyMayDeclareImageGeneration(body) || !gjson.ValidBytes(body) {
+	if len(body) == 0 || !openAIBodyMayDeclareImageGeneration(body) || !jsonfast.Valid(body) {
 		return false
 	}
 	root := parseRawJSONView(body)
@@ -511,26 +511,27 @@ func resolveOpenAIResponsesImageBillingConfigDetailedFromBody(body []byte, fallb
 	imageModel := ""
 	imageSize := ""
 	hasImageTool := false
-	if len(body) > 0 && gjson.ValidBytes(body) {
-		tools := gjson.GetBytes(body, "tools")
+	if len(body) > 0 && jsonfast.Valid(body) {
+		root := parseRawJSONView(body)
+		tools := root.Get("tools")
 		if tools.IsArray() {
 			tools.ForEach(func(_, item gjson.Result) bool {
 				if openAIJSONString(item.Get("type")) != "image_generation" {
 					return true
 				}
 				hasImageTool = true
-				imageModel = openAIJSONString(item.Get("model"))
-				imageSize = openAIJSONString(item.Get("size"))
+				imageModel = strings.Clone(openAIJSONString(item.Get("model")))
+				imageSize = strings.Clone(openAIJSONString(item.Get("size")))
 				return false
 			})
 		}
 		if imageSize == "" {
-			imageSize = openAIJSONString(gjson.GetBytes(body, "size"))
+			imageSize = strings.Clone(openAIJSONString(root.Get("size")))
 		}
 		if imageModel == "" {
-			bodyModel := openAIJSONString(gjson.GetBytes(body, "model"))
+			bodyModel := openAIJSONString(root.Get("model"))
 			if isOpenAIImageBillingModelAlias(bodyModel) || !hasImageTool {
-				imageModel = bodyModel
+				imageModel = strings.Clone(bodyModel)
 			}
 		}
 	}

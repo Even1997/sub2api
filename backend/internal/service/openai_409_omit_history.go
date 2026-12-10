@@ -41,6 +41,31 @@ func (s *SettingService) IsOpenAI409OmitEncryptedHistoryEnabled(ctx context.Cont
 	return err == nil && strings.TrimSpace(value) == "true"
 }
 
+func (s *SettingService) storeOpenAI409OmitHistoryCache(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.openAI409OmitHistoryMu.Lock()
+	s.openAI409OmitHistoryGen++
+	s.openAI409OmitHistoryCache.Store(&cachedBoolSetting{
+		value:     enabled,
+		expiresAt: time.Now().Add(openAI409OmitHistoryCacheTTL).UnixNano(),
+	})
+	s.openAI409OmitHistorySF.Forget(SettingKeyOpenAI409OmitEncryptedHistoryEnabled)
+	s.openAI409OmitHistoryMu.Unlock()
+}
+
+func (s *SettingService) invalidateOpenAI409OmitHistoryCache() {
+	if s == nil {
+		return
+	}
+	s.openAI409OmitHistoryMu.Lock()
+	s.openAI409OmitHistoryGen++
+	s.openAI409OmitHistoryCache.Store(&cachedBoolSetting{expiresAt: 0})
+	s.openAI409OmitHistorySF.Forget(SettingKeyOpenAI409OmitEncryptedHistoryEnabled)
+	s.openAI409OmitHistoryMu.Unlock()
+}
+
 // IsOpenAI409OmitEncryptedHistoryEnabledCached serves the per-request hot-path
 // bookkeeping toggle (recovery shadow / owner-binding eligibility) with a short
 // process-local cache invalidated on UpdateSettings. Actual lossy rebuild and
@@ -53,36 +78,50 @@ func (s *SettingService) IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx contex
 	if cached, ok := s.openAI409OmitHistoryCache.Load().(*cachedBoolSetting); ok && cached != nil && now < cached.expiresAt {
 		return cached.value
 	}
-	v, err, _ := s.openAI409OmitHistorySF.Do(SettingKeyOpenAI409OmitEncryptedHistoryEnabled, func() (any, error) {
+	ch := s.openAI409OmitHistorySF.DoChan(SettingKeyOpenAI409OmitEncryptedHistoryEnabled, func() (any, error) {
+		s.openAI409OmitHistoryMu.Lock()
+		generation := s.openAI409OmitHistoryGen
 		if cached, ok := s.openAI409OmitHistoryCache.Load().(*cachedBoolSetting); ok && cached != nil && time.Now().UnixNano() < cached.expiresAt {
-			return cached.value, nil
+			val := cached.value
+			s.openAI409OmitHistoryMu.Unlock()
+			return val, nil
 		}
+		s.openAI409OmitHistoryMu.Unlock()
+
 		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		raw, getErr := s.settingRepo.GetValue(dbCtx, SettingKeyOpenAI409OmitEncryptedHistoryEnabled)
-		if getErr != nil {
-			if errors.Is(getErr, ErrSettingNotFound) {
-				s.openAI409OmitHistoryCache.Store(&cachedBoolSetting{
-					value:     false,
-					expiresAt: time.Now().Add(openAI409OmitHistoryCacheTTL).UnixNano(),
-				})
-				return false, nil
-			}
+		if getErr != nil && !errors.Is(getErr, ErrSettingNotFound) {
 			// Fail closed without caching transient DB errors.
 			return false, getErr
 		}
-		enabled := strings.TrimSpace(raw) == "true"
+		enabled := getErr == nil && strings.TrimSpace(raw) == "true"
+
+		s.openAI409OmitHistoryMu.Lock()
+		defer s.openAI409OmitHistoryMu.Unlock()
+		if generation != s.openAI409OmitHistoryGen {
+			// A concurrent UpdateSettings / invalidation superseded this read.
+			if current, ok := s.openAI409OmitHistoryCache.Load().(*cachedBoolSetting); ok && current != nil && time.Now().UnixNano() < current.expiresAt {
+				return current.value, nil
+			}
+			return enabled, nil
+		}
 		s.openAI409OmitHistoryCache.Store(&cachedBoolSetting{
 			value:     enabled,
 			expiresAt: time.Now().Add(openAI409OmitHistoryCacheTTL).UnixNano(),
 		})
 		return enabled, nil
 	})
-	if err != nil {
+	select {
+	case <-ctx.Done():
 		return false
+	case res := <-ch:
+		if res.Err != nil {
+			return false
+		}
+		enabled, _ := res.Val.(bool)
+		return enabled
 	}
-	enabled, _ := v.(bool)
-	return enabled
 }
 
 // TryOmitOpenAI409History retains the original pre-send compatibility API.

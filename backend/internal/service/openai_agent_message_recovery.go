@@ -113,12 +113,12 @@ type openAIAgentRecoveryRequest struct {
 func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Context, c *gin.Context, body []byte, sessionHash, model string) context.Context {
 	request := &openAIAgentRecoveryRequest{groupID: getOpenAIGroupIDFromContext(c), model: model, session: sessionHash}
 	root := parseRawJSONView(body)
-	request.previousResponseID = strings.TrimSpace(root.Get("previous_response_id").String())
+	request.previousResponseID = strings.Clone(strings.TrimSpace(root.Get("previous_response_id").String()))
 	keyID := getAPIKeyIDFromContext(c)
 	request.keyID = keyID
 	request.userID = openAIReadableRecoveryUser(c, keyID)
 	request.httpResponsePointer = openAIAgentRecoveryHTTPUser(c, keyID) > 0
-	request.shadowModel = root.Get("model").String()
+	request.shadowModel = strings.Clone(root.Get("model").String())
 	if strings.TrimSpace(request.shadowModel) == "" {
 		// A follow-up WS frame may legally inherit its client model. Use the
 		// authenticated current-frame preflight value, never the mapped model

@@ -99,6 +99,11 @@ func inspectOpenAIWSCompletedTools(body []byte) (openAIRecoveryToolCounts, strin
 			idIsString := hasCallID && len(callIDRaw) >= 2 && callIDRaw[0] == '"'
 			if idIsString {
 				id, _ = jsonfast.StringValueView(callIDRaw)
+			} else if hasCallID && !bytes.Equal(callIDRaw, []byte("null")) {
+				// Non-string call_id (e.g. number): fall back to gjson path so
+				// diagnostic pair/duplicate counters match identically.
+				arrOK = false
+				return 0, false
 			}
 			if id == "" || !idIsString {
 				d.invalid++
@@ -130,7 +135,7 @@ func inspectOpenAIWSCompletedTools(body []byte) (openAIRecoveryToolCounts, strin
 			}
 			return itemEnd, true
 		})
-		arrOK = ok
+		arrOK = arrOK && ok
 		return 0, false
 	})
 	if !topOK || !arrOK {

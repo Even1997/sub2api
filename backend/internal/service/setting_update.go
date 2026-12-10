@@ -101,6 +101,7 @@ func (s *SettingService) refreshCachedSettingsAfterWrite(ctx context.Context, se
 	}
 	stored, err := s.GetAllSettings(ctx)
 	if err != nil {
+		s.invalidateOpenAI409OmitHistoryCache()
 		slog.Warn("refresh cached settings after partial update failed", "error", err)
 		return
 	}
@@ -1007,11 +1008,7 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 	// 使用最长 60 秒的旧开关快照。
 	s.cyberSessionBlockRuntimeSF.Forget("cyber_session_block_runtime")
 	s.cyberSessionBlockRuntimeCache.Store(&cachedCyberSessionBlockRuntime{expiresAt: 0})
-	s.openAI409OmitHistorySF.Forget(SettingKeyOpenAI409OmitEncryptedHistoryEnabled)
-	s.openAI409OmitHistoryCache.Store(&cachedBoolSetting{
-		value:     settings.OpenAI409OmitEncryptedHistoryEnabled,
-		expiresAt: time.Now().Add(openAI409OmitHistoryCacheTTL).UnixNano(),
-	})
+	s.storeOpenAI409OmitHistoryCache(settings.OpenAI409OmitEncryptedHistoryEnabled)
 	if s.requestCapture != nil {
 		s.requestCapture.ApplyConfig(settings.requestCaptureConfig())
 	}

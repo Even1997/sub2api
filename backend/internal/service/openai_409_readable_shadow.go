@@ -245,6 +245,61 @@ func (s *OpenAIGatewayService) checkOpenAIReadableShadowFences(ctx context.Conte
 	return nil
 }
 
+var (
+	openAIJSONUnicodeEscapeBytes = []byte(`\u`)
+	openAIJSONSlashEscapeBytes   = []byte(`\/`)
+)
+
+// openAIJSONStringMinCompactBytes returns a strict mathematical lower bound on
+// the byte length of raw (a JSON string literal including quotes) after
+// json.Unmarshal + json.Marshal. Only \uXXXX (at most 6:1) and \/ (2:1) can
+// shrink under Go's json.Marshal; ordinary escapes (\n, \t, \", \\) cannot.
+func openAIJSONStringMinCompactBytes(raw []byte) int {
+	if len(raw) <= 2 {
+		return len(raw)
+	}
+	if bytes.Contains(raw, openAIJSONUnicodeEscapeBytes) {
+		return 2 + (len(raw)-2)/6
+	}
+	if bytes.Contains(raw, openAIJSONSlashEscapeBytes) {
+		return 2 + (len(raw)-2)/2
+	}
+	return len(raw)
+}
+
+// openAIJSONValueMinCompactBytes returns a strict mathematical lower bound on
+// the compact marshaled size of a JSON value (e.g. an array or object), capped
+// early once the lower bound exceeds limit.
+func openAIJSONValueMinCompactBytes(raw []byte, limit int) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	divisor := 1
+	if bytes.Contains(raw, openAIJSONUnicodeEscapeBytes) {
+		divisor = 6
+	} else if bytes.Contains(raw, openAIJSONSlashEscapeBytes) {
+		divisor = 2
+	}
+	hasWS := bytes.IndexByte(raw, ' ') >= 0 ||
+		bytes.IndexByte(raw, '\n') >= 0 ||
+		bytes.IndexByte(raw, '\t') >= 0 ||
+		bytes.IndexByte(raw, '\r') >= 0
+	if !hasWS {
+		return len(raw) / divisor
+	}
+	stopAt := (limit + 1) * divisor
+	nonWS := 0
+	for _, b := range raw {
+		if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+			nonWS++
+			if nonWS >= stopAt {
+				break
+			}
+		}
+	}
+	return nonWS / divisor
+}
+
 // openAIReadableShadowFastEligible performs a single zero-allocation precheck
 // to reject requests that can never fit within OpenAIReadableShadowMaxBytes or
 // contain unsupported item types/roles/parts, avoiding multi-MB decode/marshal
@@ -270,11 +325,11 @@ func openAIReadableShadowFastEligible(body []byte) bool {
 			}
 			instructionsRaw := body[valStart:valEnd]
 			if len(instructionsRaw) > 0 && !bytes.Equal(instructionsRaw, []byte("null")) {
-				if instructionsRaw[0] != '"' || len(instructionsRaw) > OpenAIReadableShadowMaxBytes {
+				if instructionsRaw[0] != '"' {
 					eligible = false
 					return 0, false
 				}
-				minBytes += len(instructionsRaw)
+				minBytes += openAIJSONStringMinCompactBytes(instructionsRaw)
 				if minBytes > OpenAIReadableShadowMaxBytes {
 					eligible = false
 					return 0, false
@@ -294,11 +349,11 @@ func openAIReadableShadowFastEligible(body []byte) bool {
 				if !vOK {
 					return 0, false
 				}
-				if minBytes+(valEnd-valStart) > OpenAIReadableShadowMaxBytes {
+				minBytes += openAIJSONStringMinCompactBytes(body[valStart:valEnd])
+				if minBytes > OpenAIReadableShadowMaxBytes {
 					eligible = false
 					return 0, false
 				}
-				minBytes += valEnd - valStart
 				return valEnd, !(seenInput && seenInstructions)
 			case '[':
 				// Stream each array element and bail out the instant minBytes > 64 KB
@@ -337,6 +392,7 @@ func openAIReadableShadowFastEligible(body []byte) bool {
 
 					kindIsEmptyOrMsg := !hasType || bytes.Equal(typeRaw, []byte("null")) ||
 						jsonfast.StringValueEquals(typeRaw, "") || jsonfast.StringValueEquals(typeRaw, "message")
+					remaining := OpenAIReadableShadowMaxBytes - minBytes
 					switch {
 					case kindIsEmptyOrMsg:
 						if !hasRole || !(jsonfast.StringValueEquals(roleRaw, "user") ||
@@ -348,10 +404,10 @@ func openAIReadableShadowFastEligible(body []byte) bool {
 						}
 						if hasContent && len(contentRaw) > 0 && !bytes.Equal(contentRaw, []byte("null")) {
 							if contentRaw[0] == '"' {
-								minBytes += len(contentRaw)
+								minBytes += openAIJSONStringMinCompactBytes(contentRaw)
 							} else if contentRaw[0] == '[' {
 								if !bytes.Contains(contentRaw, []byte("encrypted_content")) && !jsonfast.HasASCIIIdentUnicodeEscape(contentRaw) {
-									minBytes += len(contentRaw)
+									minBytes += openAIJSONValueMinCompactBytes(contentRaw, remaining)
 								}
 							} else {
 								eligible = false
@@ -367,8 +423,12 @@ func openAIReadableShadowFastEligible(body []byte) bool {
 							eligible = false
 							return false
 						}
-						if hasArgs {
-							minBytes += len(argsRaw)
+						if hasArgs && len(argsRaw) > 0 {
+							if argsRaw[0] == '"' {
+								minBytes += openAIJSONStringMinCompactBytes(argsRaw)
+							} else {
+								minBytes += openAIJSONValueMinCompactBytes(argsRaw, remaining)
+							}
 						}
 					case jsonfast.StringValueEquals(typeRaw, "function_call_output") || jsonfast.StringValueEquals(typeRaw, "custom_tool_call_output"):
 						if !hasCallID || len(callIDRaw) <= 2 || callIDRaw[0] != '"' {
@@ -384,10 +444,10 @@ func openAIReadableShadowFastEligible(body []byte) bool {
 							return false
 						}
 						if outputRaw[0] == '"' {
-							minBytes += len(outputRaw)
+							minBytes += openAIJSONStringMinCompactBytes(outputRaw)
 						} else if outputRaw[0] == '[' {
 							if !bytes.Contains(outputRaw, []byte("encrypted_content")) && !jsonfast.HasASCIIIdentUnicodeEscape(outputRaw) {
-								minBytes += len(outputRaw)
+								minBytes += openAIJSONValueMinCompactBytes(outputRaw, remaining)
 							}
 						} else {
 							eligible = false

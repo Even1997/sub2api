@@ -207,6 +207,8 @@ type SettingService struct {
 	// pointer waiver gates still read the persisted setting directly.
 	openAI409OmitHistoryCache atomic.Value // *cachedBoolSetting
 	openAI409OmitHistorySF    singleflight.Group
+	openAI409OmitHistoryMu    sync.Mutex
+	openAI409OmitHistoryGen   uint64 // guarded by Mu; successful saves supersede in-flight reads
 
 	channelMonitorRuntimeListenersMu sync.Mutex
 	channelMonitorRuntimeListeners   []func()

@@ -837,9 +837,9 @@ func KeyEquals(key, quotedKey []byte, keyNeedsDecode bool, want string) bool {
 	return decoded == want
 }
 
-// DecodeStringValue decodes a raw JSON string slice (including surrounding
-// quotes). When there are no escapes it returns the string without invoking
-// encoding/json.
+// DecodeStringValue decodes a pre-validated raw JSON string slice (including
+// surrounding quotes, such as a span returned by Scan*/Stream*). When there
+// are no escapes it returns the string without invoking encoding/json.
 func DecodeStringValue(raw []byte) (string, bool) {
 	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		return "", false
@@ -855,10 +855,11 @@ func DecodeStringValue(raw []byte) (string, bool) {
 	return decoded, true
 }
 
-// StringValueView returns the decoded content of a raw JSON string slice
-// (including quotes). When unescaped it aliases raw via unsafe.String with zero
-// allocations; callers must not retain the string past raw's lifetime or mutate
-// raw while the string is in use.
+// StringValueView returns the decoded content of a pre-validated raw JSON
+// string slice (including quotes, such as a span returned by Scan*/Stream*).
+// When unescaped it aliases raw via unsafe.String with zero allocations;
+// callers must not retain the string past raw's lifetime or mutate raw while
+// the string is in use.
 func StringValueView(raw []byte) (string, bool) {
 	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		return "", false
@@ -877,8 +878,9 @@ func StringValueView(raw []byte) (string, bool) {
 	return decoded, true
 }
 
-// StringValueEquals compares a raw JSON string slice (including quotes) against
-// want without allocating when unescaped.
+// StringValueEquals compares a pre-validated raw JSON string slice (including
+// quotes, such as a span returned by Scan*/Stream*) against want without
+// allocating when unescaped.
 func StringValueEquals(raw []byte, want string) bool {
 	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		return false
