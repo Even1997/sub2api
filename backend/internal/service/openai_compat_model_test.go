@@ -1035,7 +1035,7 @@ func TestForwardAsAnthropic_APIKeyMetadataSessionSurvivesChangingCacheControlAnc
 	require.NotEmpty(t, firstKey)
 	require.True(t, strings.HasPrefix(firstKey, "anthropic-metadata-"))
 
-	svc.disableOpenAICompatSessionContinuation(context.Background(), nil, account, firstKey)
+	svc.invalidateOpenAICompatSessionResponse(nil, account, firstKey, svc.getOpenAICompatSessionResponseID(context.Background(), nil, account, firstKey), true)
 
 	secondRec := httptest.NewRecorder()
 	secondCtx, _ := gin.CreateTestContext(secondRec)
