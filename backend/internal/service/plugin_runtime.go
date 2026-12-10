@@ -387,15 +387,28 @@ func normalizePluginRPCError(ctx context.Context, operation string, err error, r
 	}
 }
 
+const pluginBodyChunkSize = 256 * 1024
+
+var pluginBodyChunkPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, pluginBodyChunkSize)
+		return &buf
+	},
+}
+
 func sendPluginRequestBody(stream pluginv1.TransportPlugin_ForwardClient, body io.ReadCloser) error {
 	if body != nil {
 		defer func() { _ = body.Close() }()
-		buffer := make([]byte, 32*1024)
+		bufPtr := pluginBodyChunkPool.Get().(*[]byte)
+		defer pluginBodyChunkPool.Put(bufPtr)
+		buffer := *bufPtr
+		var bodyChunk pluginv1.ForwardRequest_BodyChunk
+		frame := pluginv1.ForwardRequest{Frame: &bodyChunk}
 		for {
 			read, err := body.Read(buffer)
 			if read > 0 {
-				chunk := append([]byte(nil), buffer[:read]...)
-				if sendErr := stream.Send(&pluginv1.ForwardRequest{Frame: &pluginv1.ForwardRequest_BodyChunk{BodyChunk: chunk}}); sendErr != nil {
+				bodyChunk.BodyChunk = buffer[:read]
+				if sendErr := stream.Send(&frame); sendErr != nil {
 					return sendErr
 				}
 			}

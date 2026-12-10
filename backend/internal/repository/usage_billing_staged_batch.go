@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 )
@@ -102,6 +103,8 @@ func (r *usageBillingRepository) applyStagedUsageBillingBatch(ctx context.Contex
 			}
 		}
 		updates := make([]stagedBillingUpdate, 0, len(pending))
+		quoteCmds := make([]*service.UsageBillingCommand, 0, len(pending))
+		preparedLogs := make([]usageLogInsertPrepared, 0, len(pending))
 		for i, row := range pending {
 			if !applied[i] {
 				row.state = "legacy"
@@ -109,12 +112,10 @@ func (r *usageBillingRepository) applyStagedUsageBillingBatch(ctx context.Contex
 				continue
 			}
 			cmd := cmds[i]
-			if err := insertUsageBillingQuote(ctx, tx, cmd); err != nil {
-				return nil, err
+			if cmd.QuotedActualCost != nil {
+				quoteCmds = append(quoteCmds, cmd)
 			}
-			if err := execUsageLogInsertNoResult(ctx, tx, prepareUsageLogInsert(&row.recovered.Event.Usage)); err != nil {
-				return nil, err
-			}
+			preparedLogs = append(preparedLogs, prepareUsageLogInsert(&row.recovered.Event.Usage))
 			row.recovered.Result = *outcomes[i].Result
 			row.recovered.Settled, row.recovered.NeedsCache = true, true
 			row.state = "applied"
@@ -123,6 +124,19 @@ func (r *usageBillingRepository) applyStagedUsageBillingBatch(ctx context.Contex
 				return nil, err
 			}
 			updates = append(updates, stagedBillingUpdate{RequestID: row.key.RequestID, APIKeyID: row.key.APIKeyID, State: "applied", Result: result})
+		}
+		if err := insertUsageBillingQuotesBatch(ctx, tx, quoteCmds); err != nil {
+			return nil, err
+		}
+		if len(preparedLogs) == 1 {
+			if err := execUsageLogInsertNoResult(ctx, tx, preparedLogs[0]); err != nil {
+				return nil, err
+			}
+		} else if len(preparedLogs) > 1 {
+			insertQuery, insertArgs := buildUsageLogBestEffortInsertQuery(preparedLogs)
+			if _, err := tx.ExecContext(ctx, insertQuery, insertArgs...); err != nil {
+				return nil, err
+			}
 		}
 		raw, err := json.Marshal(updates)
 		if err != nil {
@@ -276,20 +290,52 @@ func (r *usageBillingRepository) applyStagedBatchEffects(ctx context.Context, tx
 	if err := applyUsageBillingBatchAccountQuotas(ctx, tx, cmds, applied, outcomes); err != nil {
 		return err
 	}
+	hasPlatformQuota := false
 	for i, c := range cmds {
 		if applied[i] && c.PlatformQuotaCost > 0 && c.PlatformQuotaPlatform != "" {
-			if _, err := tx.ExecContext(ctx, lockActivePlatformQuotasSQL, user); err != nil {
-				return err
+			if !domain.IsConcretePlatform(c.PlatformQuotaPlatform) || c.PlatformUsageAt.IsZero() {
+				return service.ErrUsageBillingRequestConflict
 			}
-			break
+			hasPlatformQuota = true
 		}
 	}
-	for i, c := range cmds {
-		if applied[i] && c.PlatformQuotaCost > 0 && c.PlatformQuotaPlatform != "" {
-			if err := incrementUsageBillingPlatformQuota(ctx, tx, c); err != nil {
+	if hasPlatformQuota {
+		rows, err := tx.QueryContext(ctx, `SELECT platform, (daily_limit_usd IS NOT NULL OR weekly_limit_usd IS NOT NULL OR monthly_limit_usd IS NOT NULL)
+			FROM user_platform_quotas WHERE user_id=$1 AND deleted_at IS NULL ORDER BY id FOR UPDATE`, user)
+		if err != nil {
+			return err
+		}
+		var limitedPlatforms map[string]bool
+		for rows.Next() {
+			var platform string
+			var limited bool
+			if err := rows.Scan(&platform, &limited); err != nil {
+				_ = rows.Close()
 				return err
 			}
-			outcomes[i].Result.PlatformQuotaApplied = true
+			if limited {
+				if limitedPlatforms == nil {
+					limitedPlatforms = make(map[string]bool, 4)
+				}
+				limitedPlatforms[platform] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for i, c := range cmds {
+			if applied[i] && c.PlatformQuotaCost > 0 && c.PlatformQuotaPlatform != "" {
+				if limitedPlatforms[c.PlatformQuotaPlatform] {
+					if err := incrementUsageBillingPlatformQuota(ctx, tx, c); err != nil {
+						return err
+					}
+				}
+				outcomes[i].Result.PlatformQuotaApplied = true
+			}
 		}
 	}
 	// Auto credit is an automatic recharge, evaluated once against the batch's

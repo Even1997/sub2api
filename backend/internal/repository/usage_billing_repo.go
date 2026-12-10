@@ -11,6 +11,7 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 type usageBillingRepository struct {
@@ -86,6 +87,44 @@ func insertUsageBillingQuote(ctx context.Context, tx *sql.Tx, cmd *service.Usage
 	_, err := tx.ExecContext(ctx, `INSERT INTO usage_billing_quotes
 		(request_id,api_key_id,request_fingerprint,quoted_actual_cost,canonical_actual_cost,quote_encoding_version)
 		VALUES($1,$2,$3,$4::numeric,$5,1)`, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, quoted, canonical)
+	return err
+}
+
+func insertUsageBillingQuotesBatch(ctx context.Context, tx *sql.Tx, cmds []*service.UsageBillingCommand) error {
+	if len(cmds) == 0 {
+		return nil
+	}
+	if len(cmds) == 1 {
+		return insertUsageBillingQuote(ctx, tx, cmds[0])
+	}
+	requestIDs := make([]string, 0, len(cmds))
+	apiKeyIDs := make([]int64, 0, len(cmds))
+	fingerprints := make([]string, 0, len(cmds))
+	quotedCosts := make([]string, 0, len(cmds))
+	canonicalCosts := make([]string, 0, len(cmds))
+	for _, cmd := range cmds {
+		if cmd == nil || cmd.QuotedActualCost == nil {
+			continue
+		}
+		if math.IsNaN(*cmd.QuotedActualCost) || math.IsInf(*cmd.QuotedActualCost, 0) {
+			return errors.New("non-finite usage quotation")
+		}
+		requestIDs = append(requestIDs, cmd.RequestID)
+		apiKeyIDs = append(apiKeyIDs, cmd.APIKeyID)
+		fingerprints = append(fingerprints, cmd.RequestFingerprint)
+		quotedCosts = append(quotedCosts, strconv.FormatFloat(*cmd.QuotedActualCost, 'f', -1, 64))
+		canonical := max(cmd.BalanceCost, cmd.SubscriptionCost, cmd.APIKeyQuotaCost, cmd.APIKeyRateLimitCost)
+		canonicalCosts = append(canonicalCosts, strconv.FormatFloat(canonical, 'f', -1, 64))
+	}
+	if len(requestIDs) == 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO usage_billing_quotes
+		(request_id,api_key_id,request_fingerprint,quoted_actual_cost,canonical_actual_cost,quote_encoding_version)
+		SELECT v.request_id,v.api_key_id,v.request_fingerprint,v.quoted_actual_cost::numeric,v.canonical_actual_cost::numeric,1
+		FROM unnest($1::text[],$2::bigint[],$3::text[],$4::text[],$5::text[])
+			AS v(request_id,api_key_id,request_fingerprint,quoted_actual_cost,canonical_actual_cost)`,
+		pq.Array(requestIDs), pq.Array(apiKeyIDs), pq.Array(fingerprints), pq.Array(quotedCosts), pq.Array(canonicalCosts))
 	return err
 }
 

@@ -282,3 +282,118 @@ func TestScanValidObjectFieldsAndStreamArrayItemsFrom(t *testing.T) {
 	_, vok = StringValueView([]byte(`123`))
 	require.False(t, vok)
 }
+
+func TestSkipStringSWARExhaustive(t *testing.T) {
+	// Test every single byte value 0..255 at every offset 0..15 inside a JSON string
+	// surrounded by boundary bytes to prove zero false positives and zero false negatives.
+	fills := []byte{'a', ' ', 0x7f, 0x80, 0xfe, 0xff}
+	for _, fill := range fills {
+		for offset := 0; offset < 16; offset++ {
+			for b := 0; b < 256; b++ {
+				var buf bytes.Buffer
+				buf.WriteByte('"')
+				for i := 0; i < offset; i++ {
+					buf.WriteByte(fill)
+				}
+				buf.WriteByte(byte(b))
+				for i := 0; i < 16; i++ {
+					buf.WriteByte(fill)
+				}
+				buf.WriteByte('"')
+				raw := buf.Bytes()
+
+				s := scanner{data: raw, maxDepth: 16}
+				gotOK := s.skipString()
+				switch {
+				case b < 0x20:
+					require.False(t, gotOK, "control byte 0x%02x at offset %d fill 0x%02x must fail", b, offset, fill)
+				case b == '"':
+					require.True(t, gotOK, "quote at offset %d fill 0x%02x must terminate string", offset, fill)
+					require.Equal(t, offset+2, s.pos)
+				case b == '\\':
+					// Next byte is fill; only valid if fill is a valid escape char (none of fills is).
+					require.False(t, gotOK, "backslash followed by 0x%02x at offset %d must fail", fill, offset)
+				default:
+					require.True(t, gotOK, "normal byte 0x%02x at offset %d fill 0x%02x must succeed", b, offset, fill)
+					require.Equal(t, len(raw), s.pos)
+				}
+			}
+		}
+	}
+	// Valid escapes at all alignments 0..15.
+	escapes := []string{`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u003c`, `\u4e2d`}
+	for offset := 0; offset < 16; offset++ {
+		for _, esc := range escapes {
+			raw := []byte(`"` + strings.Repeat("x", offset) + esc + strings.Repeat("y", 17) + `"`)
+			s := scanner{data: raw, maxDepth: 16}
+			require.True(t, s.skipString(), "offset=%d esc=%s", offset, esc)
+			require.Equal(t, len(raw), s.pos)
+		}
+	}
+}
+
+func TestCanonicalSHA256(t *testing.T) {
+	eqPairs := [][2]string{
+		{`{"a":1,"b":2}`, ` { "b" : 2 , "a" : 1 } `},
+		{`{"a":"<hello>&"}`, `{"a":"\u003chello\u003e\u0026"}`},
+		{`{"\u0061":"\/"}`, `{"a":"/"}`},
+		{`{"a":1,"a":2}`, `{"a":2}`},
+		{`{"nested":[{"x":1,"y":[true,false,null,"ok"]}]}`, `{"nested":[ { "y": [true, false, null, "\u006fk"], "x": 1 } ]}`},
+		{`{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10}`, `{"k10":10,"k9":9,"k8":8,"k7":7,"k6":6,"k5":5,"k4":4,"k3":3,"k2":2,"k1":1}`},
+		{`{"emoji":"😀"}`, `{"emoji":"\uD83D\uDE00"}`},
+		{`{}`, `{   }`},
+		{`[]`, `[   ]`},
+	}
+	for _, pair := range eqPairs {
+		h1, ok1 := CanonicalSHA256([]byte(pair[0]))
+		h2, ok2 := CanonicalSHA256([]byte(pair[1]))
+		require.True(t, ok1, "first=%s", pair[0])
+		require.True(t, ok2, "second=%s", pair[1])
+		require.Equal(t, h1, h2, "must match: %s vs %s", pair[0], pair[1])
+	}
+
+	neqPairs := [][2]string{
+		{`[1,2]`, `[2,1]`},
+		{`{"a":1}`, `{"a":1.0}`},
+		{`{"a":"1"}`, `{"a":1}`},
+		{`{"a":true}`, `{"a":"true"}`},
+		{`{"a":null}`, `{"a":false}`},
+		{`{"a":1}`, `{"b":1}`},
+		{`{"a":[]}`, `{"a":{}}`},
+	}
+	for _, pair := range neqPairs {
+		h1, ok1 := CanonicalSHA256([]byte(pair[0]))
+		h2, ok2 := CanonicalSHA256([]byte(pair[1]))
+		require.True(t, ok1)
+		require.True(t, ok2)
+		require.NotEqual(t, h1, h2, "must differ: %s vs %s", pair[0], pair[1])
+	}
+
+	invalid := []string{``, `   `, `{"a":}`, `[1,]`, `{} {}`, `{"a":1} trailing`}
+	for _, raw := range invalid {
+		_, ok := CanonicalSHA256([]byte(raw))
+		require.False(t, ok, "must fail: %q", raw)
+	}
+}
+
+func BenchmarkSkipLargeString(b *testing.B) {
+	payload := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":"` + strings.Repeat("abcdefghij0123456789", 50000) + `"}]}`)
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !Valid(payload) {
+			b.Fatal("expected valid")
+		}
+	}
+}
+
+func BenchmarkCanonicalSHA256_1MB(b *testing.B) {
+	payload := []byte(`[{"type":"message","role":"user","content":"` + strings.Repeat("abcdefghij0123456789", 50000) + `"}]`)
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := CanonicalSHA256(payload); !ok {
+			b.Fatal("expected valid")
+		}
+	}
+}

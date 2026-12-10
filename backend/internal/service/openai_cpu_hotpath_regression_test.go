@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 type stub409SettingRepo struct {
@@ -273,4 +274,69 @@ func TestOpenAIResponsesToolSchemasForPlatform_CombinedSinglePass(t *testing.T) 
 	require.Equal(t, "object", secondParams["type"])
 	xProp := secondParams["properties"].(map[string]any)["x"].(map[string]any)
 	require.NotContains(t, xProp, "pattern")
+}
+
+func TestWave2CPUHotpathEquivalence(t *testing.T) {
+	// 1. Empty base64 detection: real PNG data URI skips full walk; empty & escaped still caught.
+	realImg := []byte(`{"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}]}]}`)
+	require.False(t, openAIRequestBodyMayContainEmptyBase64InputImage(realImg))
+
+	emptyImg := []byte(`{"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,   "}]}]}`)
+	require.True(t, openAIRequestBodyMayContainEmptyBase64InputImage(emptyImg))
+
+	escapedCommaEmptyImg := []byte(`{"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64\u002c"}]}]}`)
+	require.True(t, openAIRequestBodyMayContainEmptyBase64InputImage(escapedCommaEmptyImg))
+
+	// 2. Compaction trigger detection & ordering fast path with decoy text.
+	decoyCompaction := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":"mentions compaction_trigger and \u0061"}]}`)
+	require.False(t, HasCompactionTriggerInInput(decoyCompaction))
+	out, changed, err := NormalizeCompactionTriggerInputOrder(decoyCompaction)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, decoyCompaction, out)
+
+	misplacedTrigger := []byte(`{"model":"gpt-5.4","input":[{"type":"compaction_trigger"},{"type":"message","role":"user","content":"hi"}]}`)
+	require.True(t, HasCompactionTriggerInInput(misplacedTrigger))
+	out, changed, err = NormalizeCompactionTriggerInputOrder(misplacedTrigger)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "compaction_trigger", gjson.GetBytes(out, "input.1.type").String())
+
+	// 3. Responses Lite fast path without namespace tools patches reasoning + parallel_tool_calls.
+	liteBody := []byte(`{"model":"gpt-5.4","tools":[{"type":"function","name":"echo"}],"input":[{"type":"message","role":"user","content":"hi"}]}`)
+	liteOut, liteChanged, liteErr := normalizeOpenAIResponsesLiteToolsPayload(liteBody)
+	require.NoError(t, liteErr)
+	require.True(t, liteChanged)
+	require.Equal(t, "all_turns", gjson.GetBytes(liteOut, "reasoning.context").String())
+	require.Equal(t, gjson.False, gjson.GetBytes(liteOut, "parallel_tool_calls").Type)
+	// Second pass is a zero-change no-op.
+	liteOut2, liteChanged2, liteErr2 := normalizeOpenAIResponsesLiteToolsPayload(liteOut)
+	require.NoError(t, liteErr2)
+	require.False(t, liteChanged2)
+	require.Equal(t, liteOut, liteOut2)
+
+	// 4. Replay metadata fast path skips unmarshal when no reasoning item needs change.
+	cleanReplay := []byte(`{"model":"gpt-5.4","store":false,"input":[{"type":"reasoning","encrypted_content":"abc","summary":[]},{"type":"message","role":"user","content":"hi"}]}`)
+	replayOut, replayErr := normalizeOpenAIReplayMetadata(cleanReplay)
+	require.NoError(t, replayErr)
+	require.Equal(t, cleanReplay, replayOut)
+
+	dirtyReplay := []byte(`{"model":"gpt-5.4","store":false,"input":[{"type":"reasoning","id":"rs_1","status":"completed","encrypted_content":"abc"}]}`)
+	dirtyOut, dirtyErr := normalizeOpenAIReplayMetadata(dirtyReplay)
+	require.NoError(t, dirtyErr)
+	require.False(t, gjson.GetBytes(dirtyOut, "input.0.status").Exists())
+	require.False(t, gjson.GetBytes(dirtyOut, "input.0.id").Exists())
+	require.True(t, gjson.GetBytes(dirtyOut, "input.0.summary").IsArray())
+
+	// 5. inputContainsText zero-alloc walk matches raw marker including angle brackets.
+	require.True(t, inputContainsText([]any{map[string]any{"content": []any{map[string]any{"text": openAICompatClaudeCodeTodoGuardMarker}}}}, openAICompatClaudeCodeTodoGuardMarker))
+	require.False(t, inputContainsText([]any{map[string]any{"content": "ordinary prompt"}}, openAICompatClaudeCodeTodoGuardMarker))
+
+	// 6. Client metadata single-pass extraction matches envelope semantics.
+	envelope := []byte(`{"type":"response.create","client_metadata":{"thread_id":"t-1"},"response":{"client_metadata":{"session_id":"s-1"}}}`)
+	threadID, sessionID := extractOpenAIClientMetadataIdentitiesFast(envelope)
+	require.Equal(t, OpenAIClientSessionIdentityResolved, threadID.status)
+	require.Equal(t, "t-1", threadID.value)
+	require.Equal(t, OpenAIClientSessionIdentityResolved, sessionID.status)
+	require.Equal(t, "s-1", sessionID.value)
 }

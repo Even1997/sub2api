@@ -1,9 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
+	"github.com/tidwall/sjson"
 )
 
 type openAIResponsesLiteValidationError struct {
@@ -237,6 +241,9 @@ func openAIResponsesLiteToolIdentityForError(rawTool any) string {
 }
 
 func normalizeOpenAIResponsesLiteToolsPayload(body []byte) ([]byte, bool, error) {
+	if out, changed, err, handled := normalizeOpenAIResponsesLiteToolsPayloadFast(body); handled {
+		return out, changed, err
+	}
 	var requestBody map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &requestBody); err != nil {
 		return body, false, fmt.Errorf("decode responses Lite request body: %w", err)
@@ -252,7 +259,131 @@ func normalizeOpenAIResponsesLiteToolsPayload(body []byte) ([]byte, bool, error)
 	return rebuilt, true, nil
 }
 
+func normalizeOpenAIResponsesLiteToolsPayloadFast(body []byte) ([]byte, bool, error, bool) {
+	var parallelRaw, reasoningRaw, toolsRaw []byte
+	var parallelCount, reasoningCount, toolsCount int
+	var escapedTarget bool
+	stopped, valid := jsonfast.ScanValidObjectFields(body, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+		switch {
+		case jsonfast.KeyEquals(key, quoted, needsDecode, "parallel_tool_calls"):
+			parallelRaw = body[s:e]
+			parallelCount++
+			if needsDecode {
+				escapedTarget = true
+			}
+		case jsonfast.KeyEquals(key, quoted, needsDecode, "reasoning"):
+			reasoningRaw = body[s:e]
+			reasoningCount++
+			if needsDecode {
+				escapedTarget = true
+			}
+		case jsonfast.KeyEquals(key, quoted, needsDecode, "tools"):
+			toolsRaw = body[s:e]
+			toolsCount++
+			if needsDecode {
+				escapedTarget = true
+			}
+		}
+		return true
+	})
+	if stopped || !valid || escapedTarget || parallelCount > 1 || reasoningCount > 1 || toolsCount > 1 {
+		return nil, false, nil, false
+	}
+
+	parallelIsFalse := false
+	if parallelCount == 1 {
+		if bytes.Equal(parallelRaw, []byte("false")) {
+			parallelIsFalse = true
+		} else if !bytes.Equal(parallelRaw, []byte("true")) {
+			return body, false, newOpenAIResponsesLiteValidationError("parallel_tool_calls", "responses Lite requires parallel_tool_calls to be a boolean"), true
+		}
+	}
+
+	reasoningIsNullOrMissing := reasoningCount == 0 || bytes.Equal(reasoningRaw, []byte("null"))
+	if !reasoningIsNullOrMissing && (len(reasoningRaw) == 0 || reasoningRaw[0] != '{') {
+		return body, false, newOpenAIResponsesLiteValidationError("reasoning", "responses Lite requires reasoning to be an object"), true
+	}
+
+	if toolsCount == 1 && !bytes.Equal(toolsRaw, []byte("null")) {
+		if len(toolsRaw) == 0 || toolsRaw[0] != '[' {
+			return body, false, newOpenAIResponsesLiteValidationError("tools", "responses Lite requires tools to be an array"), true
+		}
+		var tools []any
+		if err := decodeOpenAIJSONUseNumber(toolsRaw, &tools); err != nil {
+			return nil, false, nil, false
+		}
+		for index, rawTool := range tools {
+			if customTool, ok := rawTool.(string); ok {
+				if strings.TrimSpace(customTool) == "" {
+					return body, false, fmt.Errorf("responses Lite custom tool at index %d must not be empty", index), true
+				}
+				continue
+			}
+			tool, ok := rawTool.(map[string]any)
+			if !ok {
+				return body, false, fmt.Errorf("responses Lite tool at index %d must be an object", index), true
+			}
+			toolType := strings.TrimSpace(firstNonEmptyString(tool["type"]))
+			switch toolType {
+			case "function", "custom", "tool_search":
+			case "namespace":
+				// Migrating namespace tools mutates input.additional_tools; use full decoder.
+				return nil, false, nil, false
+			case "":
+				return body, false, fmt.Errorf("responses Lite tool at index %d is missing type", index), true
+			default:
+				return body, false, fmt.Errorf("responses Lite does not support top-level tool type %q at index %d", toolType, index), true
+			}
+		}
+	}
+
+	var patchedReasoning []byte
+	needReasoningPatch := false
+	if reasoningIsNullOrMissing {
+		patchedReasoning = []byte(`{"context":"all_turns"}`)
+		needReasoningPatch = true
+	} else {
+		var reasoningMap map[string]any
+		if err := decodeOpenAIJSONUseNumber(reasoningRaw, &reasoningMap); err != nil {
+			return nil, false, nil, false
+		}
+		if ctxVal, ok := reasoningMap["context"].(string); !ok || ctxVal != "all_turns" {
+			reasoningMap["context"] = "all_turns"
+			encoded, err := marshalOpenAIUpstreamJSON(reasoningMap)
+			if err != nil {
+				return body, false, fmt.Errorf("encode responses Lite request body: %w", err), true
+			}
+			patchedReasoning = encoded
+			needReasoningPatch = true
+		}
+	}
+
+	needParallelPatch := !parallelIsFalse
+	if !needReasoningPatch && !needParallelPatch {
+		return body, false, nil, true
+	}
+
+	out := body
+	var err error
+	if needReasoningPatch {
+		out, err = sjson.SetRawBytes(out, "reasoning", patchedReasoning)
+		if err != nil {
+			return nil, false, nil, false
+		}
+	}
+	if needParallelPatch {
+		out, err = sjson.SetBytes(out, "parallel_tool_calls", false)
+		if err != nil {
+			return nil, false, nil, false
+		}
+	}
+	return out, true, nil, true
+}
+
 func normalizeOpenAIResponsesLiteParallelToolCallsPayload(body []byte) ([]byte, bool, error) {
+	if out, changed, err, handled := normalizeOpenAIResponsesLiteParallelToolCallsPayloadFast(body); handled {
+		return out, changed, err
+	}
 	var requestBody map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &requestBody); err != nil {
 		return body, false, fmt.Errorf("decode responses Lite request body: %w", err)
@@ -266,6 +397,38 @@ func normalizeOpenAIResponsesLiteParallelToolCallsPayload(body []byte) ([]byte, 
 		return body, false, fmt.Errorf("encode responses Lite request body: %w", err)
 	}
 	return rebuilt, true, nil
+}
+
+func normalizeOpenAIResponsesLiteParallelToolCallsPayloadFast(body []byte) ([]byte, bool, error, bool) {
+	var parallelRaw []byte
+	parallelCount := 0
+	escapedTarget := false
+	stopped, valid := jsonfast.ScanValidObjectFields(body, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+		if jsonfast.KeyEquals(key, quoted, needsDecode, "parallel_tool_calls") {
+			parallelRaw = body[s:e]
+			parallelCount++
+			if needsDecode {
+				escapedTarget = true
+			}
+		}
+		return true
+	})
+	if stopped || !valid || escapedTarget || parallelCount > 1 {
+		return nil, false, nil, false
+	}
+	if parallelCount == 1 {
+		if bytes.Equal(parallelRaw, []byte("false")) {
+			return body, false, nil, true
+		}
+		if !bytes.Equal(parallelRaw, []byte("true")) {
+			return body, false, newOpenAIResponsesLiteValidationError("parallel_tool_calls", "responses Lite requires parallel_tool_calls to be a boolean"), true
+		}
+	}
+	out, err := sjson.SetBytes(body, "parallel_tool_calls", false)
+	if err != nil {
+		return nil, false, nil, false
+	}
+	return out, true, nil, true
 }
 
 func normalizeOpenAIResponsesLitePayloadForAccount(body []byte, account *Account) ([]byte, bool, error) {

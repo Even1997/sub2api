@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 	"golang.org/x/net/http/httpguts"
 )
@@ -72,8 +71,8 @@ func deleteOpenAIHeaderEqualFold(headers http.Header, name string) {
 }
 
 func setOpenAICodexRoutingHintFromBody(headers http.Header, account *Account, body []byte) {
-	fields := gjson.GetManyBytes(body, "model", "service_tier")
-	setOpenAICodexRoutingHint(headers, account, fields[0].String(), fields[1].String())
+	model, serviceTier := extractOpenAIModelAndServiceTierFast(body)
+	setOpenAICodexRoutingHint(headers, account, model, serviceTier)
 }
 
 // logOpenAIRoutingDiagnostics records only gateway-derived routing state. In
@@ -91,12 +90,16 @@ func logOpenAIRoutingDiagnostics(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	log := logger.FromContext(ctx)
+	if !log.Core().Enabled(zap.DebugLevel) {
+		return
+	}
 	accountID := int64(0)
 	if account != nil {
 		accountID = account.ID
 	}
 
-	logger.FromContext(ctx).Debug("openai routing decision",
+	log.Debug("openai routing decision",
 		zap.String("component", "service.openai_routing"),
 		zap.String("transport", strings.TrimSpace(transport)),
 		zap.Int64("account_id", accountID),
@@ -115,13 +118,16 @@ func logOpenAIRoutingDiagnosticsFromBody(
 	body []byte,
 	wsAffinityDecision string,
 ) {
-	fields := gjson.GetManyBytes(body, "model", "service_tier")
+	if !logger.FromContext(ctx).Core().Enabled(zap.DebugLevel) {
+		return
+	}
+	model, serviceTier := extractOpenAIModelAndServiceTierFast(body)
 	logOpenAIRoutingDiagnostics(
 		ctx,
 		account,
 		transport,
-		fields[0].String(),
-		fields[1].String(),
+		model,
+		serviceTier,
 		strings.TrimSpace(headers.Get(openAICodexRoutingHintHeader)) != "",
 		wsAffinityDecision,
 	)

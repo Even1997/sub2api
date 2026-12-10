@@ -1,11 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -133,6 +135,9 @@ func normalizeOpenAIReplayMetadata(body []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if unchanged, ok := openAIReplayMetadataUnchangedFast(clean); ok && unchanged {
+		return clean, nil
+	}
 	var source map[string]any
 	if err := decodeOpenAIJSONUseNumber(clean, &source); err != nil {
 		return nil, err
@@ -170,4 +175,98 @@ func normalizeOpenAIReplayMetadata(body []byte) ([]byte, error) {
 		return nil, err
 	}
 	return sjson.SetRawBytes(clean, "input", encoded)
+}
+
+func openAIReplayMetadataUnchangedFast(clean []byte) (unchanged bool, ok bool) {
+	// Quick pass when "reasoning" cannot appear anywhere in the valid object.
+	if !bytes.Contains(clean, []byte("reasoning")) && !jsonfast.HasASCIIIdentUnicodeEscape(clean) {
+		trimmed := bytes.TrimSpace(clean)
+		if len(trimmed) > 0 && trimmed[0] == '{' && jsonfast.Valid(clean) {
+			return true, true
+		}
+		return false, false
+	}
+	var inputPos int = -1
+	inputCount := 0
+	storeCount := 0
+	storeFalse := false
+	stopped, valid := jsonfast.ScanValidObjectFields(clean, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+		switch {
+		case jsonfast.KeyEquals(key, quoted, needsDecode, "store"):
+			if storeCount == 0 {
+				storeFalse = bytes.Equal(clean[s:e], []byte("false"))
+			}
+			storeCount++
+		case jsonfast.KeyEquals(key, quoted, needsDecode, "input"):
+			inputPos = s
+			inputCount++
+		}
+		return true
+	})
+	if stopped || !valid || inputCount > 1 || storeCount > 1 {
+		return false, false
+	}
+	if inputCount == 0 || inputPos < 0 || inputPos >= len(clean) || clean[inputPos] != '[' {
+		return true, true
+	}
+	needsChange := false
+	_, arrOK := jsonfast.StreamArrayItemsFrom(clean, inputPos, func(itemStart int) (int, bool) {
+		if itemStart >= len(clean) || clean[itemStart] != '{' {
+			return 0, true
+		}
+		var typeRaw, encRaw, idRaw, summaryRaw []byte
+		var hasType, hasStatus, hasEnc, hasID, hasSummary bool
+		itemEnd, objOK := jsonfast.ScanObjectFieldsFrom(clean, itemStart, func(k, q []byte, nd bool, s, e int) bool {
+			switch {
+			case jsonfast.KeyEquals(k, q, nd, "type"):
+				typeRaw, hasType = clean[s:e], true
+			case jsonfast.KeyEquals(k, q, nd, "status"):
+				hasStatus = true
+			case jsonfast.KeyEquals(k, q, nd, "encrypted_content"):
+				encRaw, hasEnc = clean[s:e], true
+			case jsonfast.KeyEquals(k, q, nd, "id"):
+				idRaw, hasID = clean[s:e], true
+			case jsonfast.KeyEquals(k, q, nd, "summary"):
+				summaryRaw, hasSummary = clean[s:e], true
+			}
+			return true
+		})
+		if !objOK {
+			needsChange = true
+			return 0, false
+		}
+		if !hasType {
+			return itemEnd, true
+		}
+		typeStr, typeOK := jsonfast.StringValueView(typeRaw)
+		if !typeOK || strings.TrimSpace(typeStr) != "reasoning" {
+			return itemEnd, true
+		}
+		if hasStatus {
+			needsChange = true
+			return 0, false
+		}
+		if !storeFalse || !hasEnc {
+			return itemEnd, true
+		}
+		encStr, encOK := jsonfast.StringValueView(encRaw)
+		if !encOK || strings.TrimSpace(encStr) == "" {
+			return itemEnd, true
+		}
+		if hasID {
+			if idStr, idOK := jsonfast.StringValueView(idRaw); idOK && strings.HasPrefix(strings.TrimSpace(idStr), "rs_") {
+				needsChange = true
+				return 0, false
+			}
+		}
+		if !hasSummary || bytes.Equal(summaryRaw, []byte("null")) {
+			needsChange = true
+			return 0, false
+		}
+		return itemEnd, true
+	})
+	if !arrOK {
+		return false, false
+	}
+	return !needsChange, true
 }

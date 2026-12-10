@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 const openAICompatMessagesBridgeContextKey = "openai_compat_messages_bridge"
@@ -17,7 +16,7 @@ func isOpenAICompatMessagesBridgeBody(body []byte) bool {
 	if bytes.Contains(body, []byte(openAICompatClaudeCodeTodoGuardMarker)) {
 		return true
 	}
-	return isOpenAICompatMessagesBridgePromptCacheKey(gjson.GetBytes(body, "prompt_cache_key").String())
+	return isOpenAICompatMessagesBridgePromptCacheKey(extractOpenAITopLevelStringFieldFast(body, "prompt_cache_key"))
 }
 
 func isOpenAICompatMessagesBridgeRequestBody(reqBody map[string]any) bool {

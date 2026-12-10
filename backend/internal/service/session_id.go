@@ -154,11 +154,11 @@ func resolveOpenAIClientSessionIdentity(c *gin.Context, body []byte) openAIClien
 
 	bodyThreadIdentity := openAIIdentityValue{status: OpenAIClientSessionIdentityMissing}
 	bodySessionIdentity := openAIIdentityValue{status: OpenAIClientSessionIdentityMissing}
-	// Escaped keys must use the original parser to preserve identity conflicts.
+	// Escaped keys must preserve identity conflict semantics; scan top-level
+	// fields once with jsonfast to avoid multiple full-body gjson scans on
+	// multi-megabyte request payloads.
 	if bytes.Contains(body, []byte("client_metadata")) || jsonfast.HasASCIIIdentUnicodeEscape(body) {
-		root := parseRawJSONView(body)
-		bodyThreadIdentity = openAIClientMetadataIdentityAcrossEnvelope(root, "thread_id")
-		bodySessionIdentity = openAIClientMetadataIdentityAcrossEnvelope(root, "session_id")
+		bodyThreadIdentity, bodySessionIdentity = extractOpenAIClientMetadataIdentitiesFast(body)
 	}
 	bodyThread, invalidBodyThread := bodyThreadIdentity.value, bodyThreadIdentity.status == OpenAIClientSessionIdentityInvalid
 	bodySession, invalidBodySession := bodySessionIdentity.value, bodySessionIdentity.status == OpenAIClientSessionIdentityInvalid
@@ -273,6 +273,128 @@ func openAIIdentityHeader(c *gin.Context, headers []string) openAIIdentityValue 
 		return openAIIdentityValue{status: OpenAIClientSessionIdentityMissing}
 	}
 	return openAIIdentityValue{value: resolved, status: OpenAIClientSessionIdentityResolved}
+}
+
+func extractOpenAIClientMetadataIdentitiesFast(body []byte) (threadID, sessionID openAIIdentityValue) {
+	var topTypeRaw, topMetaRaw, respRaw []byte
+	var hasTopType, hasTopMeta, hasResp bool
+	ok := jsonfast.ScanObjectFields(body, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+		switch {
+		case !hasTopType && jsonfast.KeyEquals(key, quoted, needsDecode, "type"):
+			topTypeRaw, hasTopType = body[s:e], true
+		case !hasTopMeta && jsonfast.KeyEquals(key, quoted, needsDecode, "client_metadata"):
+			topMetaRaw, hasTopMeta = body[s:e], true
+		case !hasResp && jsonfast.KeyEquals(key, quoted, needsDecode, "response"):
+			respRaw, hasResp = body[s:e], true
+		}
+		return !(hasTopType && hasTopMeta && hasResp)
+	})
+	if !ok {
+		root := parseRawJSONView(body)
+		return openAIClientMetadataIdentityAcrossEnvelope(root, "thread_id"),
+			openAIClientMetadataIdentityAcrossEnvelope(root, "session_id")
+	}
+
+	var metaRaws [2][]byte
+	metaCount := 0
+	if hasTopMeta {
+		metaRaws[metaCount] = topMetaRaw
+		metaCount++
+	}
+	if hasTopType && hasResp && len(respRaw) > 0 && respRaw[0] == '{' {
+		typeStr, typeOK := jsonfast.StringValueView(topTypeRaw)
+		if !typeOK {
+			typeStr = gjson.ParseBytes(topTypeRaw).String()
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(typeStr)), "response.") {
+			var respMetaRaw []byte
+			var hasRespMeta bool
+			respOK := jsonfast.ScanObjectFields(respRaw, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+				if !hasRespMeta && jsonfast.KeyEquals(key, quoted, needsDecode, "client_metadata") {
+					respMetaRaw, hasRespMeta = respRaw[s:e], true
+					return false
+				}
+				return true
+			})
+			if !respOK {
+				root := parseRawJSONView(body)
+				return openAIClientMetadataIdentityAcrossEnvelope(root, "thread_id"),
+					openAIClientMetadataIdentityAcrossEnvelope(root, "session_id")
+			}
+			if hasRespMeta {
+				metaRaws[metaCount] = respMetaRaw
+				metaCount++
+			}
+		}
+	}
+
+	threadID = openAIIdentityValue{status: OpenAIClientSessionIdentityMissing}
+	sessionID = openAIIdentityValue{status: OpenAIClientSessionIdentityMissing}
+	for i := 0; i < metaCount; i++ {
+		metaRaw := metaRaws[i]
+		if len(metaRaw) == 0 || metaRaw[0] != '{' {
+			invalid := openAIIdentityValue{status: OpenAIClientSessionIdentityInvalid}
+			if threadID.status != OpenAIClientSessionIdentityInvalid {
+				threadID = invalid
+			}
+			if sessionID.status != OpenAIClientSessionIdentityInvalid {
+				sessionID = invalid
+			}
+			continue
+		}
+		var tRaw, sRaw []byte
+		var hasT, hasS bool
+		metaOK := jsonfast.ScanObjectFields(metaRaw, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+			switch {
+			case !hasT && jsonfast.KeyEquals(key, quoted, needsDecode, "thread_id"):
+				tRaw, hasT = metaRaw[s:e], true
+			case !hasS && jsonfast.KeyEquals(key, quoted, needsDecode, "session_id"):
+				sRaw, hasS = metaRaw[s:e], true
+			}
+			return !(hasT && hasS)
+		})
+		if !metaOK {
+			root := parseRawJSONView(body)
+			return openAIClientMetadataIdentityAcrossEnvelope(root, "thread_id"),
+				openAIClientMetadataIdentityAcrossEnvelope(root, "session_id")
+		}
+		if threadID.status != OpenAIClientSessionIdentityInvalid && hasT {
+			mergeOpenAIClientMetadataFieldValue(&threadID, tRaw)
+		}
+		if sessionID.status != OpenAIClientSessionIdentityInvalid && hasS {
+			mergeOpenAIClientMetadataFieldValue(&sessionID, sRaw)
+		}
+	}
+	return threadID, sessionID
+}
+
+func mergeOpenAIClientMetadataFieldValue(resolved *openAIIdentityValue, raw []byte) {
+	if len(raw) < 2 || raw[0] != '"' {
+		resolved.value = ""
+		resolved.status = OpenAIClientSessionIdentityInvalid
+		return
+	}
+	decoded, ok := jsonfast.DecodeStringValue(raw)
+	if !ok {
+		resolved.value = ""
+		resolved.status = OpenAIClientSessionIdentityInvalid
+		return
+	}
+	if strings.TrimSpace(decoded) == "" {
+		return
+	}
+	value := sanitizeSessionID(decoded)
+	if value == "" {
+		resolved.value = ""
+		resolved.status = OpenAIClientSessionIdentityInvalid
+		return
+	}
+	if resolved.value != "" && resolved.value != value {
+		resolved.status = OpenAIClientSessionIdentityConflict
+	} else {
+		resolved.value = value
+		resolved.status = OpenAIClientSessionIdentityResolved
+	}
 }
 
 // Identity validation must inspect both accepted locations. The generic payload

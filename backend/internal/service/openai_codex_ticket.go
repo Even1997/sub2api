@@ -24,7 +24,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/google/uuid"
-	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -304,7 +303,7 @@ func NormalizeOpenAICodexTicketModels(models []string) []string {
 }
 
 func extractOpenAICodexTicketModel(body []byte) string {
-	return normalizeOpenAICodexTicketModel(gjson.GetBytes(body, "model").String())
+	return normalizeOpenAICodexTicketModel(extractOpenAITopLevelStringFieldFast(body, "model"))
 }
 
 func (s *OpenAIGatewayService) openAICodexTicketConfig() config.OpenAICodexTicketConfig {

@@ -1880,6 +1880,94 @@ func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string
 	return &value
 }
 
+func extractOpenAITopLevelStringFieldFast(body []byte, target string) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var raw []byte
+	found := false
+	ok := jsonfast.ScanObjectFields(body, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+		if !found && jsonfast.KeyEquals(key, quoted, needsDecode, target) {
+			raw = body[s:e]
+			found = true
+			return false
+		}
+		return true
+	})
+	if ok {
+		if !found {
+			return ""
+		}
+		if v, vok := jsonfast.DecodeStringValue(raw); vok {
+			return v
+		}
+		return gjson.ParseBytes(raw).String()
+	}
+	return gjson.GetBytes(body, target).String()
+}
+
+func extractOpenAIModelAndServiceTierFast(body []byte) (model string, serviceTier string) {
+	if len(body) == 0 {
+		return "", ""
+	}
+	var modelRaw, tierRaw []byte
+	hasModel, hasTier := false, false
+	ok := jsonfast.ScanObjectFields(body, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+		switch {
+		case !hasModel && jsonfast.KeyEquals(key, quoted, needsDecode, "model"):
+			modelRaw, hasModel = body[s:e], true
+		case !hasTier && jsonfast.KeyEquals(key, quoted, needsDecode, "service_tier"):
+			tierRaw, hasTier = body[s:e], true
+		}
+		return !(hasModel && hasTier)
+	})
+	if ok {
+		if hasModel {
+			if v, vok := jsonfast.DecodeStringValue(modelRaw); vok {
+				model = v
+			} else {
+				model = gjson.ParseBytes(modelRaw).String()
+			}
+		}
+		if hasTier {
+			if v, vok := jsonfast.DecodeStringValue(tierRaw); vok {
+				serviceTier = v
+			} else {
+				serviceTier = gjson.ParseBytes(tierRaw).String()
+			}
+		}
+		return model, serviceTier
+	}
+	fields := gjson.GetManyBytes(body, "model", "service_tier")
+	return fields[0].String(), fields[1].String()
+}
+
+func extractNestedStringFieldFast(objRaw []byte, target string) (string, bool) {
+	if len(objRaw) == 0 || objRaw[0] != '{' {
+		return "", true
+	}
+	var raw []byte
+	found := false
+	ok := jsonfast.ScanObjectFields(objRaw, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+		if !found && jsonfast.KeyEquals(key, quoted, needsDecode, target) {
+			raw = objRaw[s:e]
+			found = true
+			return false
+		}
+		return true
+	})
+	if !ok {
+		return "", false
+	}
+	if !found {
+		return "", true
+	}
+	if v, vok := jsonfast.DecodeStringValue(raw); vok {
+		return v, true
+	}
+	return gjson.ParseBytes(raw).String(), true
+}
+
 func explicitRequestedReasoningEffortFromBody(body []byte) string {
 	if len(body) == 0 {
 		return ""
@@ -1887,6 +1975,52 @@ func explicitRequestedReasoningEffortFromBody(body []byte) string {
 	if !bytes.Contains(body, []byte("effort")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
 		return ""
 	}
+	var reasoningRaw, reasoningEffortRaw, outputConfigRaw []byte
+	var hasReasoning, hasReasoningEffort, hasOutputConfig bool
+	ok := jsonfast.ScanObjectFields(body, func(key, quoted []byte, needsDecode bool, s, e int) bool {
+		switch {
+		case !hasReasoning && jsonfast.KeyEquals(key, quoted, needsDecode, "reasoning"):
+			reasoningRaw, hasReasoning = body[s:e], true
+		case !hasReasoningEffort && jsonfast.KeyEquals(key, quoted, needsDecode, "reasoning_effort"):
+			reasoningEffortRaw, hasReasoningEffort = body[s:e], true
+		case !hasOutputConfig && jsonfast.KeyEquals(key, quoted, needsDecode, "output_config"):
+			outputConfigRaw, hasOutputConfig = body[s:e], true
+		}
+		return !(hasReasoning && hasReasoningEffort && hasOutputConfig)
+	})
+	if ok {
+		if hasReasoning {
+			if val, nestedOK := extractNestedStringFieldFast(reasoningRaw, "effort"); nestedOK {
+				if trimmed := strings.TrimSpace(val); trimmed != "" {
+					return trimmed
+				}
+			} else {
+				goto fallback
+			}
+		}
+		if hasReasoningEffort {
+			var val string
+			if v, vok := jsonfast.StringValueView(reasoningEffortRaw); vok {
+				val = strings.Clone(strings.TrimSpace(v))
+			} else {
+				val = strings.TrimSpace(gjson.ParseBytes(reasoningEffortRaw).String())
+			}
+			if val != "" {
+				return val
+			}
+		}
+		if hasOutputConfig {
+			if val, nestedOK := extractNestedStringFieldFast(outputConfigRaw, "effort"); nestedOK {
+				if trimmed := strings.TrimSpace(val); trimmed != "" {
+					return trimmed
+				}
+			} else {
+				goto fallback
+			}
+		}
+		return ""
+	}
+fallback:
 	root := parseRawJSONView(body)
 	raw := strings.TrimSpace(root.Get("reasoning.effort").String())
 	if raw == "" {
@@ -1915,7 +2049,7 @@ func CanonicalRequestedReasoningEffort(body []byte, modelCandidates ...string) *
 			return &value
 		}
 	}
-	if model := strings.TrimSpace(parseRawJSONView(body).Get("model").String()); model != "" {
+	if model := strings.TrimSpace(extractOpenAITopLevelStringFieldFast(body, "model")); model != "" {
 		if value := canonicalReasoningEffortFromModelSuffix(model); value != "" {
 			return &value
 		}
@@ -2497,13 +2631,52 @@ func openAIJSONValueMayContainImageInput(value gjson.Result) bool {
 	return false
 }
 
+var base64TokenBytes = []byte("base64")
+
+// hasPotentiallyEmptyBase64Marker reports whether body contains a "base64,"
+// marker (or an escaped delimiter immediately after "base64") whose payload
+// begins with whitespace, quote, escape, or non-ASCII bytes. Real base64 image
+// data starts immediately with an ASCII base64 character (e.g. "iVBOR", "/9j/"),
+// allowing us to skip walking multi-megabyte input arrays on normal screenshots.
+func hasPotentiallyEmptyBase64Marker(body []byte) bool {
+	for off := 0; off < len(body); {
+		idx := bytes.Index(body[off:], base64TokenBytes)
+		if idx < 0 {
+			return false
+		}
+		p := off + idx + len(base64TokenBytes)
+		if p >= len(body) {
+			return true
+		}
+		if body[p] == '\\' {
+			// Comma itself could be escaped (e.g. \u002c); fail safe to full check.
+			return true
+		}
+		if body[p] != ',' {
+			off = p
+			continue
+		}
+		p++
+		for p < len(body) && (body[p] == ' ' || body[p] == '\t' || body[p] == '\n' || body[p] == '\r') {
+			p++
+		}
+		if p >= len(body) || body[p] == '"' || body[p] == '\\' || body[p] >= 0x80 {
+			return true
+		}
+		off = p + 1
+	}
+	return false
+}
+
 func openAIRequestBodyMayContainEmptyBase64InputImage(body []byte) bool {
 	if len(body) == 0 || !openAIRequestBodyMayContainInputImageToken(body) {
 		return false
 	}
-	// isEmptyBase64DataURI requires a literal ";base64," marker; absent "base64"
-	// (and no ASCII-ident \u escape) no empty base64 input image can exist.
-	if !bytes.Contains(body, []byte("base64")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
+	// isEmptyBase64DataURI requires a literal ";base64," marker followed only by
+	// optional whitespace before closing quote. When there is no ASCII-ident \u
+	// escape and every "base64," occurrence starts with non-empty ASCII data,
+	// no empty base64 input image can exist.
+	if !jsonfast.HasASCIIIdentUnicodeEscape(body) && !hasPotentiallyEmptyBase64Marker(body) {
 		return false
 	}
 	input := parseRawJSONView(body).Get("input")

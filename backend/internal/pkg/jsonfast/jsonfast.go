@@ -2,7 +2,14 @@ package jsonfast
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"hash"
+	"math/bits"
+	"sort"
+	"sync"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -141,6 +148,14 @@ func (s *scanner) skipWS() {
 	s.pos = p
 }
 
+const (
+	swarLo8   = 0x0101010101010101
+	swarHi8   = 0x8080808080808080
+	swarCtrl8 = 0x2020202020202020
+	swarQuot8 = 0x2222222222222222
+	swarBsl8  = 0x5c5c5c5c5c5c5c5c
+)
+
 func (s *scanner) skipString() bool {
 	d := s.data
 	n := len(d)
@@ -149,13 +164,28 @@ func (s *scanner) skipString() bool {
 		return false
 	}
 	p++
-	for p < n {
-		c := d[p]
-		st := stringStopTable[c]
-		if st == 0 {
-			p++
-			continue
+	for {
+		for p+8 <= n {
+			w := binary.LittleEndian.Uint64(d[p : p+8])
+			q := w ^ swarQuot8
+			e := w ^ swarBsl8
+			mask := (((w - swarCtrl8) &^ w) | ((q - swarLo8) &^ q) | ((e - swarLo8) &^ e)) & swarHi8
+			if mask == 0 {
+				p += 8
+				continue
+			}
+			p += bits.TrailingZeros64(mask) >> 3
+			goto handleStop
 		}
+		for p < n {
+			if stringStopTable[d[p]] != 0 {
+				goto handleStop
+			}
+			p++
+		}
+		return false
+	handleStop:
+		st := stringStopTable[d[p]]
 		if st == 2 { // '"'
 			s.pos = p + 1
 			return true
@@ -183,7 +213,6 @@ func (s *scanner) skipString() bool {
 			return false
 		}
 	}
-	return false
 }
 
 // scanKey scans a JSON object key starting at '"'. It returns the inner raw
@@ -876,6 +905,334 @@ func StringValueView(raw []byte) (string, bool) {
 		return "", false
 	}
 	return decoded, true
+}
+
+// StreamValidObjectFields validates that data is a single RFC 8259 JSON object
+// (with no trailing non-whitespace bytes) while streaming each direct member.
+//   - If visit returns cont=false early, iteration stops and returns (stopped=true, valid=false).
+//   - If visit returns nextPos > valStart, the scanner resumes at nextPos.
+//   - If visit returns nextPos <= 0, the scanner skips the value automatically.
+func StreamValidObjectFields(data []byte, visit func(key, quotedKey []byte, keyNeedsDecode bool, valStart int) (nextPos int, cont bool)) (stopped bool, valid bool) {
+	s := scanner{data: data, maxDepth: 10000}
+	s.skipWS()
+	if s.pos >= len(data) || data[s.pos] != '{' {
+		return false, false
+	}
+	s.pos++
+	s.skipWS()
+	if s.pos >= len(data) {
+		return false, false
+	}
+	if data[s.pos] == '}' {
+		s.pos++
+		s.skipWS()
+		return false, s.pos == len(data)
+	}
+	for {
+		s.skipWS()
+		inner, quoted, needsDecode, ok := s.scanKey()
+		if !ok {
+			return false, false
+		}
+		s.skipWS()
+		if s.pos >= len(data) || data[s.pos] != ':' {
+			return false, false
+		}
+		s.pos++
+		s.skipWS()
+		valStart := s.pos
+		nextPos, cont := visit(inner, quoted, needsDecode, valStart)
+		if !cont {
+			return true, false
+		}
+		if nextPos > valStart {
+			if nextPos > len(data) {
+				return false, false
+			}
+			s.pos = nextPos
+		} else {
+			if !s.skipValue(1) {
+				return false, false
+			}
+		}
+		s.skipWS()
+		if s.pos >= len(data) {
+			return false, false
+		}
+		switch data[s.pos] {
+		case ',':
+			s.pos++
+		case '}':
+			s.pos++
+			s.skipWS()
+			return false, s.pos == len(data)
+		default:
+			return false, false
+		}
+	}
+}
+
+var canonicalHashPool = sync.Pool{
+	New: func() any {
+		return sha256.New()
+	},
+}
+
+type canonicalObjectField struct {
+	key    string
+	order  int
+	digest [sha256.Size]byte
+}
+
+// CanonicalSHA256 computes a canonical SHA-256 digest of a single RFC 8259 JSON
+// value in one linear pass without decoding the payload into Go maps/slices.
+// Object key ordering and insignificant whitespace are ignored, duplicate object
+// keys keep the last occurrence (matching encoding/json into map[string]any),
+// JSON string escapes are normalized to UTF-8, and array order and exact numeric
+// tokens (UseNumber semantics) are preserved.
+func CanonicalSHA256(data []byte) ([sha256.Size]byte, bool) {
+	var zero [sha256.Size]byte
+	s := scanner{data: data, maxDepth: 10000}
+	h := canonicalHashPool.Get().(hash.Hash)
+	defer canonicalHashPool.Put(h)
+	h.Reset()
+	if !s.hashCanonicalValue(h, 0) {
+		return zero, false
+	}
+	s.skipWS()
+	if s.pos != len(data) {
+		return zero, false
+	}
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+	return out, true
+}
+
+func writeCanonicalTaggedBytes(h hash.Hash, tag byte, payload []byte) {
+	var hdr [9]byte
+	hdr[0] = tag
+	binary.LittleEndian.PutUint64(hdr[1:], uint64(len(payload)))
+	_, _ = h.Write(hdr[:])
+	if len(payload) > 0 {
+		_, _ = h.Write(payload)
+	}
+}
+
+func (s *scanner) hashCanonicalValue(h hash.Hash, depth int) bool {
+	if depth > s.maxDepth {
+		return false
+	}
+	s.skipWS()
+	if s.pos >= len(s.data) {
+		return false
+	}
+	switch s.data[s.pos] {
+	case '{':
+		digest, ok := s.hashCanonicalObject(depth)
+		if !ok {
+			return false
+		}
+		var tagged [1 + sha256.Size]byte
+		tagged[0] = 'O'
+		copy(tagged[1:], digest[:])
+		_, _ = h.Write(tagged[:])
+		return true
+	case '[':
+		return s.hashCanonicalArray(h, depth)
+	case '"':
+		start := s.pos
+		if !s.skipString() {
+			return false
+		}
+		raw := s.data[start:s.pos]
+		inner := raw[1 : len(raw)-1]
+		if bytes.IndexByte(inner, '\\') < 0 && utf8.Valid(inner) {
+			writeCanonicalTaggedBytes(h, 'S', inner)
+			return true
+		}
+		var decoded string
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			return false
+		}
+		var payload []byte
+		if len(decoded) > 0 {
+			payload = unsafe.Slice(unsafe.StringData(decoded), len(decoded))
+		}
+		writeCanonicalTaggedBytes(h, 'S', payload)
+		return true
+	case 't':
+		if !s.skipLiteral("true") {
+			return false
+		}
+		_, _ = h.Write([]byte{'T'})
+		return true
+	case 'f':
+		if !s.skipLiteral("false") {
+			return false
+		}
+		_, _ = h.Write([]byte{'F'})
+		return true
+	case 'n':
+		if !s.skipLiteral("null") {
+			return false
+		}
+		_, _ = h.Write([]byte{'N'})
+		return true
+	default:
+		start := s.pos
+		if !s.skipNumber() {
+			return false
+		}
+		writeCanonicalTaggedBytes(h, '#', s.data[start:s.pos])
+		return true
+	}
+}
+
+func (s *scanner) hashCanonicalArray(h hash.Hash, depth int) bool {
+	if s.pos >= len(s.data) || s.data[s.pos] != '[' {
+		return false
+	}
+	s.pos++
+	_, _ = h.Write([]byte{'['})
+	s.skipWS()
+	if s.pos >= len(s.data) {
+		return false
+	}
+	if s.data[s.pos] == ']' {
+		s.pos++
+		_, _ = h.Write([]byte{']'})
+		return true
+	}
+	for {
+		if !s.hashCanonicalValue(h, depth+1) {
+			return false
+		}
+		s.skipWS()
+		if s.pos >= len(s.data) {
+			return false
+		}
+		switch s.data[s.pos] {
+		case ',':
+			s.pos++
+		case ']':
+			s.pos++
+			_, _ = h.Write([]byte{']'})
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+func (s *scanner) hashCanonicalObject(depth int) ([sha256.Size]byte, bool) {
+	var zero [sha256.Size]byte
+	if s.pos >= len(s.data) || s.data[s.pos] != '{' {
+		return zero, false
+	}
+	s.pos++
+	h := canonicalHashPool.Get().(hash.Hash)
+	defer canonicalHashPool.Put(h)
+
+	s.skipWS()
+	if s.pos >= len(s.data) {
+		return zero, false
+	}
+	if s.data[s.pos] == '}' {
+		s.pos++
+		h.Reset()
+		_, _ = h.Write([]byte{'{', '}'})
+		var out [sha256.Size]byte
+		h.Sum(out[:0])
+		return out, true
+	}
+
+	var stackFields [8]canonicalObjectField
+	fields := stackFields[:0]
+	for order := 0; ; order++ {
+		s.skipWS()
+		inner, quoted, needsDecode, ok := s.scanKey()
+		if !ok {
+			return zero, false
+		}
+		var key string
+		if !needsDecode {
+			if len(inner) > 0 {
+				key = unsafe.String(unsafe.SliceData(inner), len(inner))
+			}
+		} else {
+			if err := json.Unmarshal(quoted, &key); err != nil {
+				return zero, false
+			}
+		}
+		s.skipWS()
+		if s.pos >= len(s.data) || s.data[s.pos] != ':' {
+			return zero, false
+		}
+		s.pos++
+		h.Reset()
+		if !s.hashCanonicalValue(h, depth+1) {
+			return zero, false
+		}
+		var valDigest [sha256.Size]byte
+		h.Sum(valDigest[:0])
+		fields = append(fields, canonicalObjectField{
+			key:    key,
+			order:  order,
+			digest: valDigest,
+		})
+		s.skipWS()
+		if s.pos >= len(s.data) {
+			return zero, false
+		}
+		switch s.data[s.pos] {
+		case ',':
+			s.pos++
+		case '}':
+			s.pos++
+			goto done
+		default:
+			return zero, false
+		}
+	}
+
+done:
+	if len(fields) <= 32 {
+		for i := 1; i < len(fields); i++ {
+			cur := fields[i]
+			j := i - 1
+			for j >= 0 && (fields[j].key > cur.key || (fields[j].key == cur.key && fields[j].order > cur.order)) {
+				fields[j+1] = fields[j]
+				j--
+			}
+			fields[j+1] = cur
+		}
+	} else {
+		sort.Slice(fields, func(i, j int) bool {
+			if fields[i].key != fields[j].key {
+				return fields[i].key < fields[j].key
+			}
+			return fields[i].order < fields[j].order
+		})
+	}
+
+	h.Reset()
+	_, _ = h.Write([]byte{'{'})
+	for i := range fields {
+		// Duplicate keys keep the last occurrence to match map[string]any decoding.
+		if i+1 < len(fields) && fields[i].key == fields[i+1].key {
+			continue
+		}
+		var keyBytes []byte
+		if len(fields[i].key) > 0 {
+			keyBytes = unsafe.Slice(unsafe.StringData(fields[i].key), len(fields[i].key))
+		}
+		writeCanonicalTaggedBytes(h, 'K', keyBytes)
+		_, _ = h.Write(fields[i].digest[:])
+	}
+	_, _ = h.Write([]byte{'}'})
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+	return out, true
 }
 
 // StringValueEquals compares a pre-validated raw JSON string slice (including

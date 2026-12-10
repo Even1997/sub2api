@@ -112,13 +112,43 @@ type openAIAgentRecoveryRequest struct {
 // Ordinary sticky writes, HTTP 200 and reasoning are not proof.
 func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Context, c *gin.Context, body []byte, sessionHash, model string) context.Context {
 	request := &openAIAgentRecoveryRequest{groupID: getOpenAIGroupIDFromContext(c), model: model, session: sessionHash}
-	root := parseRawJSONView(body)
-	request.previousResponseID = strings.Clone(strings.TrimSpace(root.Get("previous_response_id").String()))
+	var prevRespRaw, modelRaw, inputRaw []byte
+	var hasPrevResp, hasModel, hasInput bool
+	topOK := jsonfast.ScanObjectFields(body, func(key, quoted []byte, needsDecode bool, start, end int) bool {
+		switch {
+		case !hasPrevResp && jsonfast.KeyEquals(key, quoted, needsDecode, "previous_response_id"):
+			prevRespRaw, hasPrevResp = body[start:end], true
+		case !hasModel && jsonfast.KeyEquals(key, quoted, needsDecode, "model"):
+			modelRaw, hasModel = body[start:end], true
+		case !hasInput && jsonfast.KeyEquals(key, quoted, needsDecode, "input"):
+			inputRaw, hasInput = body[start:end], true
+		}
+		return !(hasPrevResp && hasModel && hasInput)
+	})
+	if topOK {
+		if hasPrevResp {
+			if v, vok := jsonfast.DecodeStringValue(prevRespRaw); vok {
+				request.previousResponseID = strings.TrimSpace(v)
+			} else {
+				request.previousResponseID = strings.Clone(strings.TrimSpace(gjson.ParseBytes(prevRespRaw).String()))
+			}
+		}
+		if hasModel {
+			if v, vok := jsonfast.DecodeStringValue(modelRaw); vok {
+				request.shadowModel = v
+			} else {
+				request.shadowModel = strings.Clone(gjson.ParseBytes(modelRaw).String())
+			}
+		}
+	} else {
+		root := parseRawJSONView(body)
+		request.previousResponseID = strings.Clone(strings.TrimSpace(root.Get("previous_response_id").String()))
+		request.shadowModel = strings.Clone(root.Get("model").String())
+	}
 	keyID := getAPIKeyIDFromContext(c)
 	request.keyID = keyID
 	request.userID = openAIReadableRecoveryUser(c, keyID)
 	request.httpResponsePointer = openAIAgentRecoveryHTTPUser(c, keyID) > 0
-	request.shadowModel = strings.Clone(root.Get("model").String())
 	if strings.TrimSpace(request.shadowModel) == "" {
 		// A follow-up WS frame may legally inherit its client model. Use the
 		// authenticated current-frame preflight value, never the mapped model
@@ -137,27 +167,50 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 	if s == nil || keyID <= 0 || sessionHash == "" || model == "" {
 		return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 	}
-	if (bytes.Contains(body, []byte("agent_message")) || jsonfast.HasASCIIIdentUnicodeEscape(body)) &&
-		(!utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body)) {
+	hasAgentMessageHint := bytes.Contains(body, []byte("agent_message")) || jsonfast.HasASCIIIdentUnicodeEscape(body)
+	if hasAgentMessageHint && (!utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body)) {
 		request.conflict = true
 		request.diagnostics.subreason = "input_invalid"
 		return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 	}
-	request.items = openAIAgentRecoveryItemDigests(body)
+	if hasAgentMessageHint {
+		if topOK {
+			if hasInput {
+				request.items = openAIAgentRecoveryDigestsFromRaw(inputRaw)
+			}
+		} else {
+			request.items = openAIAgentRecoveryItemDigests(body)
+		}
+	}
 	request.diagnostics.tools, _ = inspectOpenAIWSCompletedTools(body)
 	request.diagnostics.shadow, _ = ctx.Value(openAIRecoveryShadowStateKey{}).(openAIRecoveryShadowState)
 	request.diagnostics.owners = openAIRecoveryOwnerCounts{observed: true, total: len(request.items), unexamined: len(request.items)}
 	if request.preservesHistory() {
-		request.inputDigest = openAIAgentRecoveryInputDigest(body)
+		if topOK && hasInput {
+			request.inputDigest = openAIAgentRecoveryInputDigestFromRaw(inputRaw)
+		} else {
+			request.inputDigest = openAIAgentRecoveryInputDigest(body)
+		}
 		request.replaySource = append([]byte(nil), body...)
 	}
 	if request.diagnostics.tools.results > 0 {
 		request.toolResult = true
 	} else if bytes.Contains(body, []byte("_call_output")) || bytes.Contains(body, []byte("tool_search_output")) || jsonfast.HasASCIIIdentUnicodeEscape(body) {
-		root.Get("input").ForEach(func(_, item gjson.Result) bool {
-			request.toolResult = request.toolResult || isCodexToolCallOutputItemType(item.Get("type").String())
-			return !request.toolResult
-		})
+		if topOK && hasInput {
+			if found, ok := openAIInputHasToolCallOutputFast(inputRaw); ok {
+				request.toolResult = found
+			} else {
+				parseRawJSONView(inputRaw).ForEach(func(_, item gjson.Result) bool {
+					request.toolResult = request.toolResult || isCodexToolCallOutputItemType(item.Get("type").String())
+					return !request.toolResult
+				})
+			}
+		} else if !topOK {
+			parseRawJSONView(body).Get("input").ForEach(func(_, item gjson.Result) bool {
+				request.toolResult = request.toolResult || isCodexToolCallOutputItemType(item.Get("type").String())
+				return !request.toolResult
+			})
+		}
 	}
 	for _, item := range request.items {
 		request.keys = append(request.keys, request.itemKey(item))
@@ -261,17 +314,81 @@ func openAIAgentRecoveryPreservesHistory(ctx context.Context) bool {
 // Keep the complete input, including ordinary history and executed tool
 // results. Only JSON object-key ordering is ignored, never array order/numbers.
 func openAIAgentRecoveryInputDigest(body []byte) [32]byte {
-	decoder := json.NewDecoder(strings.NewReader(gjson.GetBytes(body, "input").Raw))
-	decoder.UseNumber()
-	var value any
-	if decoder.Decode(&value) != nil {
+	if len(body) == 0 {
 		return [32]byte{}
 	}
-	canonical, err := json.Marshal(value)
-	if err != nil {
+	var inputRaw []byte
+	found := false
+	ok := jsonfast.ScanObjectFields(body, func(key, quoted []byte, needsDecode bool, start, end int) bool {
+		if !found && jsonfast.KeyEquals(key, quoted, needsDecode, "input") {
+			inputRaw = body[start:end]
+			found = true
+			return false
+		}
+		return true
+	})
+	if ok {
+		if !found {
+			return [32]byte{}
+		}
+		return openAIAgentRecoveryInputDigestFromRaw(inputRaw)
+	}
+	raw := gjson.GetBytes(body, "input").Raw
+	if raw == "" {
 		return [32]byte{}
 	}
-	return sha256.Sum256(canonical)
+	return openAIAgentRecoveryInputDigestFromRaw([]byte(raw))
+}
+
+func openAIAgentRecoveryInputDigestFromRaw(inputRaw []byte) [32]byte {
+	if len(inputRaw) == 0 {
+		return [32]byte{}
+	}
+	if digest, ok := jsonfast.CanonicalSHA256(inputRaw); ok {
+		return digest
+	}
+	return [32]byte{}
+}
+
+func openAIInputHasToolCallOutputFast(inputRaw []byte) (bool, bool) {
+	if len(inputRaw) == 0 || inputRaw[0] != '[' {
+		return false, true
+	}
+	found := false
+	itemErr := false
+	_, arrOK := jsonfast.StreamArrayItemsFrom(inputRaw, 0, func(itemStart int) (int, bool) {
+		if itemStart >= len(inputRaw) || inputRaw[itemStart] != '{' {
+			return 0, true
+		}
+		var typeRaw []byte
+		var hasType bool
+		itemEnd, objOK := jsonfast.ScanObjectFieldsFrom(inputRaw, itemStart, func(k, q []byte, nd bool, s, e int) bool {
+			if !hasType && jsonfast.KeyEquals(k, q, nd, "type") {
+				typeRaw, hasType = inputRaw[s:e], true
+			}
+			return true
+		})
+		if !objOK {
+			itemErr = true
+			return 0, false
+		}
+		if hasType {
+			if v, vok := jsonfast.StringValueView(typeRaw); vok {
+				if isCodexToolCallOutputItemType(v) {
+					found = true
+					return 0, false
+				}
+			} else if isCodexToolCallOutputItemType(gjson.ParseBytes(typeRaw).String()) {
+				found = true
+				return 0, false
+			}
+		}
+		return itemEnd, true
+	})
+	if !arrOK || itemErr {
+		return false, false
+	}
+	return found, true
 }
 
 func (s *OpenAIGatewayService) preserveOpenAIAgentHistory(body []byte) bool {
@@ -286,7 +403,122 @@ func openAIAgentRecoveryDigests(body []byte, path string) [][32]byte {
 	if !bytes.Contains(body, []byte("agent_message")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
 		return nil
 	}
+	if !strings.Contains(path, ".") {
+		var targetRaw []byte
+		found := false
+		ok := jsonfast.ScanObjectFields(body, func(key, quoted []byte, needsDecode bool, start, end int) bool {
+			if !found && jsonfast.KeyEquals(key, quoted, needsDecode, path) {
+				targetRaw = body[start:end]
+				found = true
+				return false
+			}
+			return true
+		})
+		if ok {
+			if !found {
+				return nil
+			}
+			return openAIAgentRecoveryDigestsFromRaw(targetRaw)
+		}
+	}
 	return openAIAgentRecoveryDigestsFromResult(parseRawJSONView(body).Get(path))
+}
+
+func openAIAgentRecoveryDigestsFromRaw(raw []byte) [][32]byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	var items [][32]byte
+	visitObj := func(objRaw []byte) bool {
+		var typeRaw, encRaw, contentRaw []byte
+		var hasType, hasEnc, hasContent bool
+		_, objOK := jsonfast.ScanObjectFieldsFrom(objRaw, 0, func(k, q []byte, nd bool, s, e int) bool {
+			switch {
+			case !hasType && jsonfast.KeyEquals(k, q, nd, "type"):
+				typeRaw, hasType = objRaw[s:e], true
+			case !hasEnc && jsonfast.KeyEquals(k, q, nd, "encrypted_content"):
+				encRaw, hasEnc = objRaw[s:e], true
+			case !hasContent && jsonfast.KeyEquals(k, q, nd, "content"):
+				contentRaw, hasContent = objRaw[s:e], true
+			}
+			return true
+		})
+		if !objOK {
+			return false
+		}
+		if !hasType || !jsonfast.StringValueEquals(typeRaw, "agent_message") {
+			return true
+		}
+		opaque := false
+		if hasEnc && len(encRaw) >= 2 && encRaw[0] == '"' {
+			if v, vok := jsonfast.StringValueView(encRaw); vok && v != "" {
+				opaque = true
+			}
+		}
+		if !opaque && hasContent && len(contentRaw) > 0 && contentRaw[0] == '[' {
+			_, arrOK := jsonfast.StreamArrayItemsFrom(contentRaw, 0, func(partStart int) (int, bool) {
+				if partStart >= len(contentRaw) || contentRaw[partStart] != '{' {
+					return 0, true
+				}
+				var pTypeRaw []byte
+				var hasPType bool
+				partEnd, pObjOK := jsonfast.ScanObjectFieldsFrom(contentRaw, partStart, func(k, q []byte, nd bool, s, e int) bool {
+					if !hasPType && jsonfast.KeyEquals(k, q, nd, "type") {
+						pTypeRaw, hasPType = contentRaw[s:e], true
+					}
+					return true
+				})
+				if !pObjOK {
+					return 0, false
+				}
+				if hasPType && jsonfast.StringValueEquals(pTypeRaw, "encrypted_content") {
+					opaque = true
+					return 0, false
+				}
+				return partEnd, true
+			})
+			if !arrOK {
+				return false
+			}
+		}
+		if opaque {
+			// Preserve exact encoding/json canonical digest for Redis key compatibility.
+			decoder := json.NewDecoder(bytes.NewReader(objRaw))
+			decoder.UseNumber()
+			var value any
+			if decoder.Decode(&value) == nil {
+				canonical, err := json.Marshal(value)
+				if err == nil {
+					items = append(items, sha256.Sum256(canonical))
+				}
+			}
+		}
+		return true
+	}
+
+	switch raw[0] {
+	case '[':
+		itemOK := true
+		_, arrOK := jsonfast.ForEachArrayItemFrom(raw, 0, func(start, end int) bool {
+			if start < end && raw[start] == '{' {
+				if !visitObj(raw[start:end]) {
+					itemOK = false
+					return false
+				}
+			}
+			return true
+		})
+		if arrOK && itemOK {
+			return items
+		}
+	case '{':
+		if visitObj(raw) {
+			return items
+		}
+	default:
+		return nil
+	}
+	return openAIAgentRecoveryDigestsFromResult(parseRawJSONView(raw))
 }
 
 func openAIAgentRecoveryDigestsFromResult(input gjson.Result) [][32]byte {

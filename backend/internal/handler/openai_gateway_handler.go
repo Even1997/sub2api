@@ -36,6 +36,7 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 // OpenAIGatewayHandler handles OpenAI API gateway requests
@@ -1333,7 +1334,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					CyberBlocked:       cyberBlocked,
 					NativeCompactionV2: nativeV2,
 				}); err != nil {
-					logger.L().With(
+					logger.L().WithOptions(zap.AddStacktrace(zapcore.DPanicLevel)).With(
 						zap.String("component", "handler.openai_gateway.responses"),
 						zap.Int64("user_id", subject.UserID),
 						zap.Int64("api_key_id", apiKey.ID),
@@ -2012,7 +2013,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					PricingAt:          pricingAt,
 					CyberBlocked:       cyberBlocked,
 				}); err != nil {
-					logger.L().With(
+					logger.L().WithOptions(zap.AddStacktrace(zapcore.DPanicLevel)).With(
 						zap.String("component", "handler.openai_gateway.messages"),
 						zap.Int64("user_id", subject.UserID),
 						zap.Int64("api_key_id", apiKey.ID),
@@ -4621,7 +4622,13 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 		).Warn("openai.usage_record_task_stopped_sync_fallback")
 	}
 	// 回退路径：worker 池未注入或已停止时同步执行，避免退回到无界 goroutine 模式。
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Durable billing batches allow up to 15s inside the owner lane; keep the
+	// caller deadline strictly higher so waiters don't time out mid-batch.
+	syncTimeout := 10 * time.Second
+	if h.gatewayService != nil && h.gatewayService.DurableUsageBillingEnabled() {
+		syncTimeout = 20 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), syncTimeout)
 	defer cancel()
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -4657,7 +4664,11 @@ func (h *OpenAIGatewayHandler) submitMandatoryUsageRecordTask(parent context.Con
 			zap.String("component", "handler.openai_gateway.usage"),
 		).Warn("openai.usage_record_task_mandatory_sync_fallback")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	syncTimeout := 10 * time.Second
+	if h.gatewayService != nil && h.gatewayService.DurableUsageBillingEnabled() {
+		syncTimeout = 20 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), syncTimeout)
 	defer cancel()
 	defer func() {
 		if recovered := recover(); recovered != nil {

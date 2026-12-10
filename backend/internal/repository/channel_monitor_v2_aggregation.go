@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -84,9 +85,26 @@ func (r *channelMonitorV2Repository) pruneChannelMonitorV2Retention(ctx context.
 		if rule.bucketSeconds == 0 {
 			_, err = tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE bucket_start < $1`, rule.table), cutoff)
 		} else {
+			// Probe the oldest bucket_start via the leading (bucket_seconds, bucket_start) index.
+			// Because bucket_seconds and bucket_start are strongly correlated across retention tiers,
+			// PostgreSQL's single-column statistics otherwise overestimate rows matching
+			// (bucket_seconds = 300 AND bucket_start < 7d) and pick a full Seq Scan every minute.
+			var oldest sql.NullTime
+			if err = tx.QueryRowContext(ctx,
+				fmt.Sprintf(`SELECT bucket_start FROM %s WHERE bucket_seconds = $1 ORDER BY bucket_start ASC LIMIT 1`, rule.table),
+				rule.bucketSeconds,
+			).Scan(&oldest); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				return fmt.Errorf("probe prune %s (bucket_seconds=%d): %w", rule.table, rule.bucketSeconds, err)
+			}
+			if !oldest.Valid || !oldest.Time.Before(cutoff) {
+				continue
+			}
 			_, err = tx.ExecContext(ctx,
-				fmt.Sprintf(`DELETE FROM %s WHERE bucket_seconds = $1 AND bucket_start < $2`, rule.table),
-				rule.bucketSeconds, cutoff,
+				fmt.Sprintf(`DELETE FROM %s WHERE bucket_seconds = $1 AND bucket_start >= $2 AND bucket_start < $3`, rule.table),
+				rule.bucketSeconds, oldest.Time, cutoff,
 			)
 		}
 		if err != nil {

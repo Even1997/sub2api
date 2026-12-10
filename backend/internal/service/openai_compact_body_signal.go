@@ -30,12 +30,15 @@ func NormalizeCompactionTriggerInputOrder(body []byte) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
-	// Escaped trigger names and invalid input retain the full decoder path.
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) > 0 && trimmed[0] == '{' &&
-		!bytes.Contains(body, []byte("compaction_trigger")) &&
-		!jsonfast.HasASCIIIdentUnicodeEscape(body) && jsonfast.Valid(body) {
-		return body, false, nil
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		if !bytes.Contains(body, []byte("compaction_trigger")) &&
+			!jsonfast.HasASCIIIdentUnicodeEscape(body) && jsonfast.Valid(body) {
+			return body, false, nil
+		}
+		if unchanged, ok := compactionTriggerInputOrderUnchangedFast(body); ok && unchanged {
+			return body, false, nil
+		}
 	}
 	var payload map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &payload); err != nil {
@@ -167,6 +170,71 @@ func applyOpenAICodexBetaFeatures(c *gin.Context, account *Account, h http.Heade
 	h.Set("x-codex-beta-features", openAIRemoteCompactionV2Feature)
 }
 
+// compactionTriggerInputOrderUnchangedFast validates the JSON object and checks
+// top-level "input" in a single zero-allocation streaming pass. It returns
+// (true, true) when body is valid JSON and requires no compaction_trigger
+// reordering or deduplication.
+func compactionTriggerInputOrderUnchangedFast(body []byte) (unchanged bool, ok bool) {
+	inputCount := 0
+	triggerCount := 0
+	lastWasTrigger := false
+	needFallback := false
+	stopped, valid := jsonfast.StreamValidObjectFields(body, func(key, quoted []byte, needsDecode bool, valStart int) (int, bool) {
+		if !jsonfast.KeyEquals(key, quoted, needsDecode, "input") {
+			return 0, true
+		}
+		inputCount++
+		if inputCount > 1 {
+			needFallback = true
+			return 0, false
+		}
+		if valStart >= len(body) || body[valStart] != '[' {
+			return 0, true
+		}
+		endPos, arrOK := jsonfast.StreamArrayItemsFrom(body, valStart, func(itemStart int) (int, bool) {
+			lastWasTrigger = false
+			if itemStart >= len(body) || body[itemStart] != '{' {
+				return 0, true
+			}
+			var typeRaw []byte
+			typeCount := 0
+			itemEnd, objOK := jsonfast.ScanObjectFieldsFrom(body, itemStart, func(k, q []byte, nd bool, s, e int) bool {
+				if jsonfast.KeyEquals(k, q, nd, "type") {
+					typeRaw = body[s:e]
+					typeCount++
+				}
+				return true
+			})
+			if !objOK {
+				needFallback = true
+				return 0, false
+			}
+			// Keep the last "type" value on duplicate keys, matching map[string]any.
+			if typeCount > 0 && jsonfast.StringValueEquals(typeRaw, "compaction_trigger") {
+				triggerCount++
+				lastWasTrigger = true
+				if triggerCount > 1 {
+					needFallback = true
+					return 0, false
+				}
+			}
+			return itemEnd, true
+		})
+		if !arrOK || needFallback {
+			needFallback = true
+			return 0, false
+		}
+		return endPos, true
+	})
+	if stopped || !valid || needFallback {
+		return false, false
+	}
+	if triggerCount == 0 || (triggerCount == 1 && lastWasTrigger) {
+		return true, true
+	}
+	return false, true
+}
+
 // HasCompactionTriggerInInput detects an input item with
 // type="compaction_trigger". The handler combines this body signal with the
 // request path and stream flag to distinguish the native remote compaction v2
@@ -175,11 +243,51 @@ func HasCompactionTriggerInInput(body []byte) bool {
 	if len(body) == 0 {
 		return false
 	}
+	if !bytes.Contains(body, []byte("compaction_trigger")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
+		return false
+	}
+	found := false
+	arrOK := true
+	topOK := jsonfast.StreamObjectFields(body, func(key, quoted []byte, needsDecode bool, valStart int) (int, bool) {
+		if !jsonfast.KeyEquals(key, quoted, needsDecode, "input") {
+			return 0, true
+		}
+		if valStart >= len(body) || body[valStart] != '[' {
+			return 0, false
+		}
+		_, ok := jsonfast.StreamArrayItemsFrom(body, valStart, func(itemStart int) (int, bool) {
+			if itemStart >= len(body) || body[itemStart] != '{' {
+				return 0, true
+			}
+			var typeRaw []byte
+			var hasType bool
+			itemEnd, objOK := jsonfast.ScanObjectFieldsFrom(body, itemStart, func(k, q []byte, nd bool, s, e int) bool {
+				if !hasType && jsonfast.KeyEquals(k, q, nd, "type") {
+					typeRaw, hasType = body[s:e], true
+				}
+				return true
+			})
+			if !objOK {
+				arrOK = false
+				return 0, false
+			}
+			if hasType && jsonfast.StringValueEquals(typeRaw, "compaction_trigger") {
+				found = true
+				return 0, false
+			}
+			return itemEnd, true
+		})
+		arrOK = arrOK && ok
+		return 0, false
+	})
+	if topOK && arrOK {
+		return found
+	}
 	input := gjson.GetBytes(body, "input")
 	if !input.IsArray() {
 		return false
 	}
-	found := false
+	found = false
 	input.ForEach(func(_, item gjson.Result) bool {
 		if item.Get("type").String() == "compaction_trigger" {
 			found = true

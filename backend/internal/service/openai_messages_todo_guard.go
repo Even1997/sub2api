@@ -112,10 +112,35 @@ func inputContainsText(input []any, needle string) bool {
 		return false
 	}
 	for _, item := range input {
-		b, err := json.Marshal(item)
-		if err == nil && strings.Contains(string(b), needle) {
+		if jsonValueContainsText(item, needle) {
 			return true
 		}
 	}
 	return false
+}
+
+func jsonValueContainsText(v any, needle string) bool {
+	switch typed := v.(type) {
+	case nil, bool, int, int64, float64, json.Number:
+		return false
+	case string:
+		return strings.Contains(typed, needle)
+	case []any:
+		for _, elem := range typed {
+			if jsonValueContainsText(elem, needle) {
+				return true
+			}
+		}
+		return false
+	case map[string]any:
+		for k, val := range typed {
+			if strings.Contains(k, needle) || jsonValueContainsText(val, needle) {
+				return true
+			}
+		}
+		return false
+	default:
+		b, err := json.Marshal(v)
+		return err == nil && strings.Contains(string(b), needle)
+	}
 }

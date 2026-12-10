@@ -17,7 +17,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 func accountUsesPrismBrowser(account *Account, cfg *config.Config) bool {
@@ -2237,10 +2236,18 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	// x-codex-beta-features：按真实 Codex 的会话级行为补注（在账号级覆写之后，
 	// 保证不被覆盖丢失）。
 	applyOpenAICodexBetaFeatures(c, account, req.Header)
-	setOpenAICodexRoutingHintFromBody(req.Header, account, body)
-	logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", req.Header, body, "not_applicable")
-	fields := gjson.GetManyBytes(body, "model", "service_tier")
-	s.recordOpenAIOutboundDiagnostics(c, account, req.Header, fields[0].String(), fields[1].String(), "http")
+	outboundModel, outboundTier := extractOpenAIModelAndServiceTierFast(body)
+	setOpenAICodexRoutingHint(req.Header, account, outboundModel, outboundTier)
+	logOpenAIRoutingDiagnostics(
+		ctx,
+		account,
+		"http",
+		outboundModel,
+		outboundTier,
+		strings.TrimSpace(req.Header.Get(openAICodexRoutingHintHeader)) != "",
+		"not_applicable",
+	)
+	s.recordOpenAIOutboundDiagnostics(c, account, req.Header, outboundModel, outboundTier, "http")
 	if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
 		return nil, err
 	}

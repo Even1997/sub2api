@@ -116,14 +116,20 @@ func applyDurableUsageBilling(ctx context.Context, repo DurableUsageBillingRepos
 		target.Usage.CacheCreationInputTokens = canonical.CacheCreationTokens
 	}
 	auth, _ := p.APIKeyService.(APIKeyAuthCacheInvalidator)
-	if err := invalidateDurableUsageBilling(ctx, recovered, deps.billingCacheService, auth); err != nil {
+	// The monetary ledger has already committed durably. Use a fresh bounded
+	// context for post-commit cache invalidation and receipt acknowledgement so
+	// an almost-expired caller deadline does not strand committed receipts in
+	// applied/cache_invalidation_failed state.
+	postCommitCtx, postCommitCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer postCommitCancel()
+	if err := invalidateDurableUsageBilling(postCommitCtx, recovered, deps.billingCacheService, auth); err != nil {
 		// The committed canonical usage is already authoritative. Cache work
 		// stays pending for the recovery worker; never call legacy billing.
-		deferUsageBillingCache(repo, ctx, key)
+		deferUsageBillingCache(repo, postCommitCtx, key)
 		return false, err
 	}
 	if recovered != nil && recovered.NeedsCache {
-		if err := repo.AcknowledgeUsageBillingCache(ctx, key); err != nil {
+		if err := repo.AcknowledgeUsageBillingCache(postCommitCtx, key); err != nil {
 			return false, err
 		}
 	}
