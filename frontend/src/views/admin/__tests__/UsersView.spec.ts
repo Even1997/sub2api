@@ -207,6 +207,51 @@ describe('admin UsersView', () => {
     vi.restoreAllMocks()
   })
 
+  it('updates the confirmed balance without reloading list-only data', async () => {
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+    wrapper.getComponent({ name: 'UserBalanceModal' }).vm.$emit('success', { id: 42, balance: 9.25 })
+    await flushPromises()
+    expect(wrapper.get('[data-test="balance-42"]').text()).toContain('9.25')
+    expect(listUsers).toHaveBeenCalledTimes(1)
+  })
+
+  it('reloads once for an id-only balance acknowledgement', async () => {
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+    listUsers.mockResolvedValueOnce({ items: [createAdminUser({ balance: 6.75 })], total: 1, pages: 1 })
+    wrapper.getComponent({ name: 'UserBalanceModal' }).vm.$emit('success', { id: 42 })
+    await flushPromises()
+    expect(wrapper.get('[data-test="balance-42"]').text()).toContain('6.75')
+    expect(listUsers).toHaveBeenCalledTimes(2)
+  })
+
+  it('requeries a balance-sorted page after a balance change', async () => {
+    localStorage.setItem('admin-users-table-sort', JSON.stringify({ key: 'balance', order: 'desc' }))
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+    listUsers.mockResolvedValueOnce({ items: [createAdminUser({ id: 77, email: 'next@example.com' })], total: 2, pages: 2 })
+    wrapper.getComponent({ name: 'UserBalanceModal' }).vm.$emit('success', { id: 42, balance: 0 })
+    await flushPromises()
+    expect(wrapper.get('[data-test="row-order"]').text()).toBe('next@example.com')
+    expect(listUsers).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the refreshed page when an older request resolves last', async () => {
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+    let stale!: (data: unknown) => void
+    listUsers.mockImplementationOnce(() => new Promise(resolve => { stale = resolve }))
+    await wrapper.get('[data-test="next-page"]').trigger('click')
+    listUsers.mockResolvedValueOnce({ items: [createAdminUser({ balance: 8.75 })], total: 1, pages: 1 })
+    wrapper.getComponent({ name: 'UserBalanceModal' }).vm.$emit('success', { id: 42, balance: 8.75 })
+    await flushPromises()
+    stale({ items: [createAdminUser({ balance: 1 })], total: 1, pages: 1 })
+    await flushPromises()
+    expect(wrapper.get('[data-test="balance-42"]').text()).toContain('8.75')
+    expect(listUsers).toHaveBeenCalledTimes(3)
+  })
+
   it('shows the limiter column by default and distinguishes missing RPM from zero', async () => {
     listUsers.mockResolvedValueOnce({ items: [createAdminUser({ current_rpm: 0, rpm_limit: 60 })], total: 1, pages: 1 })
     const wrapper = mountBulkDeleteView()

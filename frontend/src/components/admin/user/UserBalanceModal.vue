@@ -29,11 +29,12 @@ import { reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
+import type { BalanceUpdate } from '@/api/admin/users'
 import type { AdminUser } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 
 const props = defineProps<{ show: boolean, user: AdminUser | null, operation: 'add' | 'subtract' }>()
-const emit = defineEmits(['close', 'success']); const { t } = useI18n(); const appStore = useAppStore()
+const emit = defineEmits<{ close: []; success: [update: BalanceUpdate] }>(); const { t } = useI18n(); const appStore = useAppStore()
 
 const submitting = ref(false); const form = reactive({ amount: 0, notes: '' })
 watch(() => props.show, (v) => { if(v) { form.amount = 0; form.notes = '' } })
@@ -64,7 +65,7 @@ const calculateNewBalance = () => {
   return Math.abs(result) < 1e-10 ? 0 : result
 }
 const handleBalanceSubmit = async () => {
-  if (!props.user) return
+  if (!props.user || submitting.value) return
   if (!form.amount || form.amount <= 0) {
     appStore.showError(t('admin.users.amountRequired'))
     return
@@ -74,13 +75,17 @@ const handleBalanceSubmit = async () => {
     appStore.showError(t('admin.users.insufficientBalance'))
     return
   }
+  const userID = props.user.id
+  const operation = props.operation
   submitting.value = true
   try {
-    await adminAPI.users.updateBalance(props.user.id, form.amount, props.operation, form.notes)
-    appStore.showSuccess(t('common.success')); emit('success'); emit('close')
+    const update = await adminAPI.users.updateBalance(userID, form.amount, operation, form.notes)
+    appStore.showSuccess(t('common.success'))
+    emit('success', update?.id === userID ? update : { id: userID })
+    if (props.user?.id === userID && props.operation === operation) emit('close')
   } catch (e: any) {
     console.error('Failed to update balance:', e)
-    appStore.showError(e.response?.data?.detail || t('common.error'))
+    appStore.showError(e.response?.data?.detail || e.message || t('common.error'))
   } finally { submitting.value = false }
 }
 </script>

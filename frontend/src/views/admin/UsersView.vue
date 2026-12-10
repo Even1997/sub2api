@@ -804,7 +804,7 @@
     <UserApiKeysModal :show="showApiKeysModal" :user="viewingUser" @close="closeApiKeysModal" />
     <UserAllowedGroupsModal :show="showAllowedGroupsModal" :user="allowedGroupsUser" @close="closeAllowedGroupsModal" @success="loadUsers" />
     <UserAutoCreditModal :show="!!autoCreditUser" :user="autoCreditUser" @close="autoCreditUser = null" @success="loadUsers" />
-    <UserBalanceModal :show="showBalanceModal" :user="balanceUser" :operation="balanceOperation" @close="closeBalanceModal" @success="loadUsers" />
+    <UserBalanceModal :show="showBalanceModal" :user="balanceUser" :operation="balanceOperation" @close="closeBalanceModal" @success="onBalanceUpdated" />
     <UserBalanceHistoryModal :show="showBalanceHistoryModal" :user="balanceHistoryUser" @close="closeBalanceHistoryModal" @deposit="handleDepositFromHistory" @withdraw="handleWithdrawFromHistory" />
     <GroupReplaceModal :show="showGroupReplaceModal" :user="groupReplaceUser" :old-group="groupReplaceOldGroup" :all-groups="allGroups" @close="closeGroupReplaceModal" @success="loadUsers" />
     <UserAttributesConfigModal :show="showAttributesModal" @close="handleAttributesModalClose" />
@@ -812,6 +812,7 @@
 </template>
 
 <script setup lang="ts">
+import type { BalanceUpdate } from '@/api/admin/users'
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -1679,6 +1680,18 @@ const loadUsers = async () => {
       loading.value = false
     }
   }
+}
+
+const onBalanceUpdated = (update: BalanceUpdate) => {
+  const row = users.value.find(user => user.id === update?.id)
+  if (loading.value || sortState.sort_by === 'balance' || !row ||
+      typeof update.balance !== 'number' || !Number.isFinite(update.balance) ||
+      Number(row.auto_credit_outstanding || 0) !== 0) {
+    void loadUsers()
+    return
+  }
+  row.balance = update.balance
+  if (update.updated_at) row.updated_at = update.updated_at
 }
 
 const handleBulkLimitsSuccess = async () => {

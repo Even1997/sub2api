@@ -165,6 +165,8 @@ export async function deleteUser(id: number): Promise<{ message: string }> {
   return data
 }
 
+export type BalanceUpdate = Pick<AdminUser, 'id'> & Partial<Pick<AdminUser, 'balance' | 'updated_at'>>
+
 /**
  * Update user balance
  * @param id - User ID
@@ -178,8 +180,8 @@ export async function updateBalance(
   balance: number,
   operation: 'set' | 'add' | 'subtract' = 'set',
   notes?: string
-): Promise<AdminUser> {
-  const { data } = await apiClient.post<AdminUser>(`/admin/users/${id}/balance`, {
+): Promise<BalanceUpdate> {
+  const { data } = await apiClient.post<BalanceUpdate>(`/admin/users/${id}/balance`, {
     balance,
     operation,
     notes: notes || ''
