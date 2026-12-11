@@ -678,6 +678,46 @@ func TestSchedulerRebuildBatchPreservesLockBusyAndFencingPolicy(t *testing.T) {
 	})
 }
 
+func TestAccountRetryRechecksOnlyTransientBusyBucket(t *testing.T) {
+	const groupID int64 = 207
+	first := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
+	second := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	for _, tc := range []struct {
+		name           string
+		release, fence bool
+		wantErr        error
+	}{
+		{"released while sibling publishes", true, false, nil},
+		{"still busy", false, false, ErrSchedulerBucketRebuildBusy},
+		{"token fenced before recheck", true, true, ErrSchedulerBucketWriteFenced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newBatchSnapshotCache()
+			cache.lockBusy[first] = true
+			cache.beforeSet = func() {
+				cache.lockBusy[first] = !tc.release
+				if tc.fence {
+					cache.setErrors[first] = ErrSchedulerBucketWriteFenced
+				}
+			}
+			svc := newBatchQueryTestService(cache, newBatchAccountQueryRepo(), config.RunModeStandard)
+			ctx := context.WithValue(context.Background(), schedulerOutboxRetryPublicationKey{}, true)
+			err := svc.rebuildBuckets(ctx, []SchedulerBucket{first, second}, "account_change")
+			require.ErrorIs(t, err, tc.wantErr)
+			locks, _, version, _ := cache.bucketState(first)
+			require.Equal(t, 2, locks)
+			if tc.wantErr == nil {
+				require.Equal(t, 1, version)
+			} else {
+				require.Zero(t, version)
+			}
+			_, attempts, version, _ := cache.bucketState(second)
+			require.Equal(t, 1, attempts)
+			require.Equal(t, 1, version)
+		})
+	}
+}
+
 func TestSchedulerRebuildBatchReleasesResultsAfterLastConsumer(t *testing.T) {
 	const groups = 128
 	cache := newBatchSnapshotCache()

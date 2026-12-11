@@ -1203,10 +1203,23 @@ func (s *SchedulerSnapshotService) rebuildPreparedBucketTasks(
 	queries *schedulerAccountQueryCache,
 ) error {
 	var firstErr error
-	for _, task := range tasks {
-		if err := s.rebuildBucketWithTokenPolicyAndQueryCache(ctx, task, reason, strict, queries); err != nil && firstErr == nil {
-			firstErr = err
+	recheck := -1
+	for i, task := range tasks {
+		if err := s.rebuildBucketWithTokenPolicyAndQueryCache(ctx, task, reason, strict, queries); err != nil {
+			if firstErr == nil {
+				firstErr = err
+				if i+1 < len(tasks) && reason == "account_change" && isOutboxRetryPublication(ctx) && errors.Is(err, ErrSchedulerBucketRebuildBusy) {
+					recheck = i
+				}
+			} else {
+				recheck = -1
+			}
 		}
+	}
+	// A durable retry may spend time publishing its other buckets. If only
+	// one lock was busy, try it once more without replaying those publications.
+	if recheck >= 0 && ctx.Err() == nil {
+		return s.rebuildBucketWithTokenPolicyAndQueryCache(ctx, tasks[recheck], reason, true, nil)
 	}
 	return firstErr
 }
