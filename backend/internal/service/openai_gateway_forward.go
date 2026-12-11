@@ -554,6 +554,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	bodyModified := false
 	clientPromptCacheKey := promptCacheKey
 	var reqBody map[string]any
+	// Once edits are finalized, retries need only decode the current wire body.
+	decodeReqBody := func(raw []byte) (map[string]any, error) {
+		if reqBody != nil {
+			return reqBody, nil
+		}
+		decoded, decodeErr := getOpenAIRequestBodyMap(c, raw)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		reqBody = decoded
+		return reqBody, nil
+	}
 	ensureReqBody := func() (map[string]any, error) {
 		if requestView.HasPatches() {
 			patchedBody, patchErr := requestView.ApplyPatches()
@@ -565,15 +577,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			reqBody = nil
 			bodyModified = false
 		}
-		if reqBody != nil {
-			return reqBody, nil
-		}
-		decoded, decodeErr := requestView.Decode(c)
-		if decodeErr != nil {
-			return nil, decodeErr
-		}
-		reqBody = decoded
-		return reqBody, nil
+		return decodeReqBody(requestView.body)
 	}
 	markPatchSet := func(path string, value any) {
 		bodyModified = true
@@ -992,7 +996,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if requestView.HasPatches() {
 			if patchedBody, patchErr := requestView.ApplyPatches(); patchErr == nil {
 				body = patchedBody
-				requestView = newOpenAIRequestView(body)
 				reqBody = nil
 				bodyModified = false
 			}
@@ -1007,7 +1010,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if marshalErr != nil {
 				return nil, fmt.Errorf("serialize request body: %w", marshalErr)
 			}
-			requestView = newOpenAIRequestView(body)
 		}
 	}
 	// Run after orphan-output filtering and all request-map rebuilds so a
@@ -1016,7 +1018,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return nil, fmt.Errorf("normalize compaction trigger order: %w", normalizeErr)
 	} else if changed {
 		body = normalizedBody
-		requestView = newOpenAIRequestView(body)
 		reqBody = nil
 	}
 	// 剥离本会话已被上游判定失效的加密项（invalid_encrypted_content lineage），
@@ -1034,7 +1035,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 			if strippedCount > 0 {
 				body = strippedBody
-				requestView = newOpenAIRequestView(body)
 				reqBody = nil
 			}
 		}
@@ -1091,7 +1091,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// only after a local pre-send rejection or an eligible handshake failure.
 	if wsDecision.Transport == OpenAIUpstreamTransportResponsesWebsocketV2 {
 		// WS 分支需要结构化 payload 与重连恢复，命中后再触发 full-map decode。
-		wsReqBody, err := ensureReqBody()
+		wsReqBody, err := decodeReqBody(body)
 		if err != nil {
 			return nil, err
 		}
@@ -1379,7 +1379,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				return nil, err
 			}
 		}
-		requestView = newOpenAIRequestView(body)
+
 		reqBody = nil
 		c.Set("openai_ws_transport_decision", string(OpenAIUpstreamTransportHTTPSSE))
 		c.Set("openai_ws_transport_reason", fallbackReason)
@@ -1409,7 +1409,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			(c != nil && c.Request != nil && c.Request.Context().Err() != nil) || openAIStreamClientOutputStarted(c, false) {
 			return false, nil
 		}
-		decoded, decodeErr := ensureReqBody()
+		decoded, decodeErr := decodeReqBody(body)
 		if decodeErr != nil {
 			return false, decodeErr
 		}
@@ -1421,7 +1421,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return false, fmt.Errorf("serialize invalid_encrypted_content retry body: %w", marshalErr)
 		}
 		body = retryBody
-		requestView = newOpenAIRequestView(body)
 		reqBody = nil
 		httpInvalidEncryptedContentRetryTried = true
 		rejectedFieldRetryState.remember(body)
@@ -1573,7 +1572,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				if next, clean, changed := s.prepareOpenAI400HistoryRecovery(ctx, c, account, body, nativeHTTPAttempts); changed {
 					ctx, body = next, clean
 					c.Request = c.Request.WithContext(next)
-					requestView, reqBody = newOpenAIRequestView(body), nil
+					reqBody = nil
 					rejectedFieldRetryState.remember(body)
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 						ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
@@ -1601,7 +1600,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				return nil, fmt.Errorf("normalize rejected Responses field retry body: %w", retryErr)
 			} else if !isControlledExperiment(ctx) && changed && rejectedFieldRetryState.Allow(retryBody) {
 				body = retryBody
-				requestView = newOpenAIRequestView(body)
 				reqBody = nil
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying non-WSv2 request after %s (account: %s)", reason, account.Name)
 				continue
@@ -1612,7 +1610,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, respBody, upstreamMsg, false)
 				fromModel := strings.TrimSpace(parseRawJSONView(body).Get("model").String())
 				body = retryBody
-				requestView = newOpenAIRequestView(body)
 				reqBody = nil
 				upstreamModel = fallbackModel
 				compactModelFallbackRetried = true
@@ -1737,7 +1734,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					); retry && !openAIAgentRecoveryPreservesHistory(ctx) {
 						s.appendOpenAICompactFallbackRetryOps(c, account, resp, signal.payload, signal.message, false)
 						body = retryBody
-						requestView = newOpenAIRequestView(body)
 						upstreamModel = fallbackModel
 						compactModelFallbackRetried = true
 						SetOpsUpstreamModel(c, fallbackModel)
@@ -1794,7 +1790,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					); retry && !openAIAgentRecoveryPreservesHistory(ctx) {
 						s.appendOpenAICompactFallbackRetryOps(c, account, resp, signal.payload, signal.message, false)
 						body = retryBody
-						requestView = newOpenAIRequestView(body)
 						upstreamModel = fallbackModel
 						compactModelFallbackRetried = true
 						SetOpsUpstreamModel(c, fallbackModel)
