@@ -4,6 +4,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -174,9 +175,24 @@ func BenchmarkRecoveryControlsToolHistory(b *testing.B) {
 // Exercise the HTTP API-key Forward path without network latency or a
 // second copy of the outbound body in the simulated upstream.
 func BenchmarkForward16MiBHistory(b *testing.B) {
-	gin.SetMode(gin.TestMode)
 	body := []byte(`{"model":"gpt-5","stream":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"` +
 		strings.Repeat("x", 16<<20) + `"}]}]}`)
+	benchmarkForwardHistory(b, body, nil)
+}
+
+func BenchmarkForward16MiB409Replay(b *testing.B) {
+	entry := `{"type":"message","role":"user","content":[{"type":"input_text","text":"` +
+		strings.Repeat(`Synthetic tool output: line 01\nvalue = 12345.  `, (16<<20)/32/50) + `"}]}`
+	prefix := `{"model":"gpt-5","stream":false,"input":[` + strings.Repeat(entry+",", 31) + entry +
+		`],"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}],"instructions":"inspect history", "padding":"`
+	body := []byte(prefix + strings.Repeat(" ", (16<<20)-len(prefix)-2) + `"}`)
+	snapshot := &openAIAgentRecoveryRequest{omittedHistory: true, keyID: 1, userID: 1, session: "fixture", model: "gpt-5",
+		inputDigest: openAIAgentRecoveryInputDigest(body), replayControlsDigest: openAI409ControlsDigest(body)}
+	benchmarkForwardHistory(b, body, snapshot)
+}
+
+func benchmarkForwardHistory(b *testing.B, body []byte, replay *openAIAgentRecoveryRequest) {
+	gin.SetMode(gin.TestMode)
 	upstream := &httpUpstreamStub{}
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
@@ -189,6 +205,10 @@ func BenchmarkForward16MiBHistory(b *testing.B) {
 			Body:   io.NopCloser(strings.NewReader(`{"usage":{"input_tokens":1,"output_tokens":2}}`))}
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		if replay != nil {
+			snapshot := *replay
+			c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), openAIAgentRecoveryContextKey{}, &snapshot))
+		}
 		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
 		if result, err := svc.Forward(c.Request.Context(), c, account, body); err != nil || result == nil || result.Usage.OutputTokens != 2 {
 			b.Fatalf("forward did not complete: %v", err)

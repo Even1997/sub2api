@@ -338,3 +338,54 @@ func TestOpenAI409NamespaceProjectionPreservesNumbers(t *testing.T) {
 	require.Equal(t, "9007199254740993", gjson.GetBytes(projected, "input.0.sequence").Raw)
 	require.Equal(t, "9007199254740993", gjson.GetBytes(projected, "tools.0.parameters.properties.count.enum.0").Raw)
 }
+
+func TestOpenAI409ProjectedInputDigestAcrossBuilders(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	c, _ := newTurnStateTestContext(t, 715, "projection")
+	body := []byte(`{"model":"gpt-5","instructions":"keep task","parallel_tool_calls":true,"input":[{"role":"user","content":[{"type":"input_text","text":"original"},{"type":"input_image","image_url":"data:image/png;base64,"}]}]}`)
+	original := &openAIAgentRecoveryRequest{omittedHistory: true, keyID: 715, userID: 1, model: "gpt-5", session: "projection",
+		inputDigest: openAIAgentRecoveryInputDigest(body), replayControlsDigest: openAI409ControlsDigest(body)}
+	ctx := context.WithValue(context.Background(), openAIAgentRecoveryContextKey{}, original)
+	ctx, clean, err := svc.prepareOpenAI409HTTPProjection(ctx, c, account, body)
+	require.NoError(t, err)
+	projected := openAIAgentRecoveryFromContext(ctx)
+	require.False(t, gjson.GetBytes(clean, "input.0.content.1").Exists())
+	require.NotEqual(t, original.inputDigest, projected.inputDigest)
+	require.Equal(t, openAIAgentRecoveryInputDigest(clean), projected.inputDigest)
+
+	// Same length and backing array: trusting slice identity would accept this.
+	i := bytes.Index(clean, []byte("original"))
+	require.NotEqual(t, -1, i)
+	clean[i] = 'X'
+	_, err = prepareOpenAI409APIKeyReplay(ctx, clean, false)
+	require.Error(t, err)
+	require.False(t, projected.apiReplayPrepared)
+	clean[i] = 'o'
+
+	// Different bytes with the same canonical input are still valid.
+	prepared, err := prepareOpenAI409APIKeyReplay(ctx, append([]byte(" "), clean...), false)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(prepared, "parallel_tool_calls").Exists())
+	require.Equal(t, openAIAgentRecoveryInputDigest(prepared), projected.apiInputDigest)
+	require.Equal(t, openAI409ControlsDigest(prepared), projected.apiControlsDigest)
+
+	// The final wire still has its own input and control checks.
+	for _, field := range []string{"", "original", "keep task"} {
+		wire := bytes.Clone(prepared)
+		if field != "" {
+			i := bytes.Index(wire, []byte(field))
+			require.NotEqual(t, -1, i)
+			wire[i] = 'X'
+		}
+		req, err := http.NewRequest(http.MethodPost, "https://native.example/v1/responses", bytes.NewReader(wire))
+		require.NoError(t, err)
+		finish, err := svc.prepareOpenAIAgentRecoveryAttempt(ctx, account, req)
+		if field == "" {
+			require.NoError(t, err)
+			finish(false)
+		} else {
+			require.Error(t, err, "final wire changed: %s", field)
+		}
+	}
+}

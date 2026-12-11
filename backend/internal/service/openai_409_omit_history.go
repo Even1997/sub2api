@@ -991,13 +991,16 @@ func prepareOpenAI409APIKeyReplay(ctx context.Context, body []byte, responsesLit
 	if err := checkOpenAIRecoveryProjectionSource(ctx, "apikey_projection_source", body, r); err != nil {
 		return nil, err
 	}
-	prepared, _, err := normalizeOpenAIParallelToolCallsWithoutTools(body, responsesLite)
+	prepared, changed, err := normalizeOpenAIParallelToolCallsWithoutTools(body, responsesLite)
 	if err != nil {
 		return nil, err
 	}
 	r.apiControlsDigest = openAI409ControlsDigest(prepared)
 	r.apiFingerprints = openAI409FingerprintControls(prepared)
-	r.apiInputDigest = openAIAgentRecoveryInputDigest(prepared)
+	r.apiInputDigest = r.inputDigest // source verified above
+	if changed {
+		r.apiInputDigest = openAIAgentRecoveryInputDigest(prepared)
+	}
 	r.apiReplayPrepared = true
 	return prepared, nil
 }
@@ -1117,8 +1120,22 @@ func openAIRecoveryControlsWireRefusal(ctx context.Context, report OpsRecoveryCo
 	return err
 }
 
+// A match proves the whole document is byte-identical, even when a builder
+// reuses a slice's backing array. A miss needs the usual canonical input check.
+type openAI409ProjectionDigest struct {
+	bodyHash [32]byte
+	input    [32]byte
+}
+
+func (p *openAI409ProjectionDigest) inputFor(body []byte) [32]byte {
+	if p != nil && p.bodyHash == sha256.Sum256(body) {
+		return p.input
+	}
+	return openAIAgentRecoveryInputDigest(body)
+}
+
 func checkOpenAIRecoveryProjectionSource(ctx context.Context, stage string, body []byte, r *openAIAgentRecoveryRequest) error {
-	inputChanged := openAIAgentRecoveryInputDigest(body) != r.inputDigest
+	inputChanged := r.httpProjection.inputFor(body) != r.inputDigest
 	controlsChanged := openAI409ControlsDigest(body) != r.replayControlsDigest
 	if !inputChanged && !controlsChanged {
 		return nil
@@ -1140,6 +1157,7 @@ func (s *OpenAIGatewayService) prepareOpenAI409HTTPProjection(ctx context.Contex
 	if err := checkOpenAIRecoveryProjectionSource(ctx, "http_projection_source", body, r); err != nil {
 		return ctx, body, err
 	}
+	sourceHash := sha256.Sum256(body)
 	clean := s.normalizeRequestTimezone(ctx, account, body, "http")
 	var err error
 	if account.IsOpenAIOAuthLike() {
@@ -1186,7 +1204,11 @@ func (s *OpenAIGatewayService) prepareOpenAI409HTTPProjection(ctx context.Contex
 		return ctx, body, err
 	}
 	snapshot := *r
-	snapshot.inputDigest = openAIAgentRecoveryInputDigest(clean)
+	projectedHash := sha256.Sum256(clean)
+	if projectedHash != sourceHash {
+		snapshot.inputDigest = openAIAgentRecoveryInputDigest(clean)
+	}
+	snapshot.httpProjection = &openAI409ProjectionDigest{bodyHash: projectedHash, input: snapshot.inputDigest}
 	snapshot.replayControlsDigest = openAI409ControlsDigest(clean)
 	snapshot.controlFingerprints = openAI409FingerprintControls(clean)
 	snapshot.apiReplayPrepared, snapshot.oauthReplayPrepared = false, false

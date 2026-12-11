@@ -55,7 +55,8 @@ type openAIAgentRecoveryRequest struct {
 	disableOwnerBinding  bool
 	previousResponseID   string
 	inputDigest          [32]byte
-	replaySource         []byte // immutable pre-builder source, never a retry's mutable wire
+	httpProjection       *openAI409ProjectionDigest // immutable; never used for final wire validation
+	replaySource         []byte                     // immutable pre-builder source, never a retry's mutable wire
 	nativeInputDigest    [32]byte
 	nativeReplayPrepared bool
 	nativeAccountID      int64
