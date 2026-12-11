@@ -1118,6 +1118,7 @@ type openAIRequestView struct {
 	ResponseFormatType      string
 	MaxOutputTokens         gjson.Result
 	MaxTokens               gjson.Result
+	Tools                   gjson.Result
 	HasMaxCompletionTokens  bool
 	HasPromptCacheRetention bool
 	HasSafetyIdentifier     bool
@@ -1153,6 +1154,7 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 		promptCacheRetentionField
 		safetyIdentifierField
 		promptCacheOptionsField
+		toolsField
 	)
 
 	view := openAIRequestView{body: body, InstructionsEmpty: true}
@@ -1160,6 +1162,11 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 	// parseRawJSONView reads body without copying; view keeps body alive for extracted strings.
 	parseRawJSONView(body).ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
+		case "tools":
+			if seen&toolsField == 0 {
+				view.Tools = value
+				seen |= toolsField
+			}
 		case "model":
 			if seen&modelField == 0 {
 				view.Model = strings.Clone(strings.TrimSpace(value.String()))

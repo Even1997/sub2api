@@ -878,19 +878,39 @@ func prepareOpenAI409KnownReadableReplay(raw []byte) ([]byte, error) {
 // Protect the caller's available tools/schema and task instructions as well as
 // input. Model mappings and transport flags are independently account-specific.
 func openAI409ControlsDigest(raw []byte) [32]byte {
-	fields := []string{"tools", "tool_choice", "parallel_tool_calls", "instructions", "functions", "function_call"}
+	fields := [...]string{"tools", "tool_choice", "parallel_tool_calls", "instructions", "functions", "function_call"}
+	var values [len(fields)][]byte
+	remaining := len(fields)
+	// The input history can be much larger than the controls. Walk past it
+	// once, keeping the first spelling of each field as gjson.GetBytes does.
+	ok := jsonfast.ScanObjectFields(raw, func(key, quoted []byte, escaped bool, start, end int) bool {
+		for i, field := range fields {
+			if values[i] == nil && jsonfast.KeyEquals(key, quoted, escaped, field) {
+				values[i] = raw[start:end]
+				remaining--
+				break
+			}
+		}
+		return remaining != 0
+	})
 	selected := make(map[string]any, len(fields))
 	// Bind legacy inputs to the same immutable source before converting them.
 	// Keep the digest of requests without aliases byte-for-byte compatible.
-	for _, field := range fields {
-		value := gjson.GetBytes(raw, field)
-		if !value.Exists() {
+	for i, field := range fields {
+		value := values[i]
+		if !ok { // Preserve the previous lookup behavior for malformed bodies.
+			value = nil
+			if result := gjson.GetBytes(raw, field); result.Exists() {
+				value = []byte(result.Raw)
+			}
+		}
+		if value == nil {
 			if field != "functions" && field != "function_call" {
 				selected[field] = nil
 			}
 			continue
 		}
-		decoder := json.NewDecoder(strings.NewReader(value.Raw))
+		decoder := json.NewDecoder(bytes.NewReader(value))
 		decoder.UseNumber()
 		var decoded any
 		if decoder.Decode(&decoded) != nil {

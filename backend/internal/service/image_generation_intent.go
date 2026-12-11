@@ -315,11 +315,14 @@ func openAIRequestBodyHasImageGenerationDeclaration(body []byte) bool {
 }
 
 func openAIRequestBodyImageGenerationToolNeedsNormalization(body []byte) bool {
-	if len(body) == 0 || !openAIBodyMayDeclareImageGeneration(body) || !jsonfast.Valid(body) {
+	return openAIImageToolsNeedNormalization(body, parseRawJSONView(body).Get("tools"))
+}
+
+func openAIImageToolsNeedNormalization(body []byte, tools gjson.Result) bool {
+	if !tools.IsArray() {
 		return false
 	}
-	tools := parseRawJSONView(body).Get("tools")
-	if !tools.IsArray() {
+	if !strings.Contains(tools.Raw, "image_generation") && !strings.Contains(tools.Raw, `\u`) {
 		return false
 	}
 	needsNormalization := false
@@ -339,7 +342,9 @@ func openAIRequestBodyImageGenerationToolNeedsNormalization(body []byte) bool {
 		}
 		return true
 	})
-	return needsNormalization
+	// Only a real rewrite needs a valid complete document. Ordinary histories
+	// without a matching tool need no validation pass for this predicate.
+	return needsNormalization && jsonfast.Valid(body)
 }
 
 func openAIJSONToolChoiceSelectsImageGeneration(choice gjson.Result) bool {
