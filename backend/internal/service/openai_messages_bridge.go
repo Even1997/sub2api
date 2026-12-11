@@ -9,6 +9,11 @@ import (
 
 const openAICompatMessagesBridgeContextKey = "openai_compat_messages_bridge"
 
+func (v *openAIRequestView) isCompatMessagesBridge() bool {
+	return isOpenAICompatMessagesBridgePromptCacheKey(v.PromptCacheKey) ||
+		bytes.Contains(v.body, []byte(openAICompatClaudeCodeTodoGuardMarker))
+}
+
 func isOpenAICompatMessagesBridgeBody(body []byte) bool {
 	if len(body) == 0 {
 		return false
