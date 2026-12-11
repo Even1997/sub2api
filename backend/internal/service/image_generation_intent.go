@@ -40,38 +40,17 @@ func GroupAllowsImageGeneration(group *Group) bool {
 	return group == nil || group.AllowImageGeneration
 }
 
-var (
-	// imageGenLiteralBytes 覆盖扫描侧的全部非模型分支：tool type image_generation
-	// 自带该前缀，namespace / tool_choice / 函数引用的名字都是 image_gen。
-	imageGenLiteralBytes = []byte("image_gen")
-	// imageModelFoldBytes 覆盖 model 分支：gpt-image-* 与 grok-imagine* 都含 imag，
-	// 模型名按 ToLower 比较，这里做 ASCII 折叠匹配。
-	imageModelFoldBytes = []byte("imag")
-)
-
-// openAIBodyMayDeclareImageGeneration 是生图意图扫描的字节级必要条件。
-//
-// 扫描侧每个能让意图成立的取值都要求 body 里出现 image_gen 字面量，或 model 值本身
-// 是图片模型；因此不满足本判定的 body 一定不会命中扫描，可以整段跳过
-// gjson.ValidBytes 全量校验与根对象遍历（大 body 上这两步各占数百微秒）。
-// 只做字节级预检查，宁多算不漏判：含 \u 转义时交给完整扫描兜底，因为 JSON 字符串
-// 允许把 image_gen 的任意字节写成 unicode 转义。
-//
-// Non-ASCII model names can also fold to ASCII in the full classifier.
+// Tool declarations require the literal image_gen or an escaped identifier.
+// Only the model value needs case folding; ordinary history can mention images.
 func openAIBodyMayDeclareImageGeneration(body []byte) bool {
 	if len(body) == 0 {
 		return false
 	}
-	if bytes.Contains(body, imageGenLiteralBytes) {
+	if bytes.Contains(body, []byte("image_gen")) || jsonfast.HasASCIIIdentUnicodeEscape(body) {
 		return true
 	}
-	if containsASCIIFold(body, imageModelFoldBytes) {
-		return true
-	}
-	return jsonfast.HasASCIIIdentUnicodeEscape(body) ||
-		bytes.Contains(body, []byte("İ")) ||
-		bytes.Contains(body, []byte(`\u0130`)) ||
-		bytes.Contains(body, []byte(`\u0131`))
+	model := parseRawJSONView(body).Get("model")
+	return model.Type == gjson.String && isOpenAIImageGenerationModel(model.Str)
 }
 
 // IsImageGenerationIntent classifies requests that can produce generated images.

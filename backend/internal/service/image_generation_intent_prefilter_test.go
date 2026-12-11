@@ -8,6 +8,21 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestImageIntentPrefilterUsesModelRatherThanHistoryText(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{`{"model":"gpt-5","input":"IMAGINE an image","metadata":{"model":"GPT-IMAGE-2"}}`, false},
+		{`{"input":"long history","model":"GrOk-ImAgInE"}`, true},
+		{`{"model":"gpt-5","model":"GPT-IMAGE-2"}`, false},
+		{`{"model":"GPT-\u0130MAGE-2","input":[]}`, true},
+		{`{"input":[{"type":"additional_tools","tools":[{"type":"image_\u0067eneration"}]}]}`, true},
+	} {
+		require.Equal(t, tc.want, openAIBodyMayDeclareImageGeneration([]byte(tc.body)))
+	}
+}
+
 // 生图意图的字节级预检查只能少算、不能漏判：任何能让扫描成立的 body，
 // openAIBodyMayDeclareImageGeneration 都必须放行。下面用扫描函数本身作为基准，
 // 逐个语料核对「带预检查」与「不带预检查」的结果完全一致。
