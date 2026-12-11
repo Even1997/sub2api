@@ -100,7 +100,7 @@ jobs:
           cache-dependency-path: backend/go.sum
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.27.4'
+          go version | grep -q 'go1.27.5'
       - name: Install Redis for isolated snapshot adapter checks
         run: |
           bash .github/scripts/ci-ubuntu-mirrors.sh
@@ -171,7 +171,7 @@ jobs:
           cache-dependency-path: backend/go.sum
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.27.4'
+          go version | grep -q 'go1.27.5'
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
