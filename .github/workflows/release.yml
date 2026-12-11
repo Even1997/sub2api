@@ -345,7 +345,8 @@ jobs:
 
   sync-version-file:
     needs: [release]
-    if: ${{ needs.release.result == 'success' }}
+    # The v2.27.5-r1 hotfix carries VERSION on its release branch until PR approval.
+    if: ${{ needs.release.result == 'success' && (inputs.tag || github.ref_name) != 'v2.27.5-r1' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout default branch
