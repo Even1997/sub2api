@@ -43,14 +43,26 @@ func IsLiveRequestRoute(routePath string) bool {
 // Live 入口取 session 候选（为空回落顶层候选），其余入口取顶层候选
 // （为空回落 session 候选）。候选包含重复键、大小写变体的全部出现。
 func FromBodyCandidates(routePath, contentType string, body []byte) []string {
+	live := IsLiveRequestRoute(routePath)
+	multipartBody := isMultipartContentType(contentType)
 	var topLevel, session []string
 	if doc := TrimUTF8BOM(body); LooksLikeJSON(doc) {
 		// 按内容识别 JSON，不看 Content-Type：JSON handler 不校验请求头，且宽容
 		// 读取会剥掉 BOM，两者都不能成为绕过准入的手段。gjson 只读首个顶层值。
+		if !multipartBody {
+			preferred, fallback := jsonModelCandidates, jsonSessionModelCandidates
+			if live {
+				preferred, fallback = fallback, preferred
+			}
+			if candidates := preferred(doc); len(candidates) > 0 {
+				return candidates
+			}
+			return fallback(doc)
+		}
 		topLevel = jsonModelCandidates(doc)
 		session = jsonSessionModelCandidates(doc)
 	}
-	if isMultipartContentType(contentType) {
+	if multipartBody {
 		// multipart handler 跳过首个 boundary 之前的前导内容（可以是任意 JSON），
 		// 所以两种解读的候选都要收集。只有声明为 multipart 时才按 multipart 解析，
 		// 不对非 multipart 字节流做 gjson 部分扫描。
@@ -59,7 +71,7 @@ func FromBodyCandidates(routePath, contentType string, body []byte) []string {
 		session = append(session, sessionModelCandidates(sessions)...)
 	}
 
-	if IsLiveRequestRoute(routePath) {
+	if live {
 		if len(session) > 0 {
 			return session
 		}

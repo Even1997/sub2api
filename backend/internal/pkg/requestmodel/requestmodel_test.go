@@ -5,6 +5,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -290,5 +291,25 @@ func TestFromBodyCandidatesMultipartWithJSONPreamble(t *testing.T) {
 	got := FromBodyCandidates("/v1/images/edits", "multipart/form-data; boundary=B", body)
 	if len(got) != 1 || got[0] != "gpt-image-2" {
 		t.Fatalf("candidates = %v, want [gpt-image-2]", got)
+	}
+}
+
+func TestFromBodyCandidatesCombinesJSONAndFormBeforeChoosingScope(t *testing.T) {
+	var body bytes.Buffer
+	body.WriteString(`{"model":"json-top","session":{"model":"json-session"}}` + "\r\n")
+	w := multipart.NewWriter(&body)
+	if err := w.WriteField("model", "form-top"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for route, want := range map[string][]string{
+		"/v1/responses": {"json-top", "form-top"},
+		"/v1/live":      {"json-session"},
+	} {
+		if got := FromBodyCandidates(route, w.FormDataContentType(), body.Bytes()); !slices.Equal(got, want) {
+			t.Errorf("%s: got %q, want %q", route, got, want)
+		}
 	}
 }
