@@ -915,12 +915,14 @@ func (h *AccountHandler) List(c *gin.Context) {
 	result := make([]AccountWithConcurrency, len(accounts))
 	for i := range accounts {
 		acc := &accounts[i]
-		accountResponse := dto.AccountForObserver(c.Request.Context(), h.accountResponseFromService(acc))
+		var accountResponse *dto.Account
 		if lite {
 			accountResponse = dto.AccountForObserver(c.Request.Context(), h.accountListResponseFromService(acc))
 			if h.isSimpleMode() {
 				accountResponse.GroupIDs = filterSimpleModeGroupIDs(accountResponse.GroupIDs, simpleModeCompositeServiceGroupIDs(acc))
 			}
+		} else {
+			accountResponse = dto.AccountForObserver(c.Request.Context(), h.accountResponseFromService(acc))
 		}
 		item := AccountWithConcurrency{
 			Account:                 accountResponse,
