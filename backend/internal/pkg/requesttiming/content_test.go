@@ -50,6 +50,35 @@ func TestIssue605TypedContentDoesNotInferReasoning(t *testing.T) {
 	}
 }
 
+func TestUnattributedParsedTextKeepsFirstNonemptyText(t *testing.T) {
+	start := time.Now()
+	now := start
+	c := newCollector(start, 0, func() time.Time { return now })
+	ctx := With(context.Background(), c)
+	for _, event := range []string{
+		`{"type":"keepalive"}`, `{"type":"response.metadata.delta","delta":"working"}`,
+		`{"type":"response.reasoning_text.delta","delta":"thinking"}`,
+		`{"type":"response.function_call_arguments.delta","delta":"{}"}`,
+		`{"type":"response.output_text.delta","delta":""}`, `{`,
+	} {
+		Content(ctx, []byte(event))
+	}
+	now = start.Add(90 * time.Millisecond)
+	Content(ctx, []byte(`{"delta":"hi"}`), "response.output_text.delta")
+	now = start.Add(200 * time.Millisecond)
+	Content(ctx, []byte(`{"type":"response.output_text.delta","delta":"again"}`))
+	// A later attributed attempt still measures its own first text.
+	r := httptest.NewRequest("POST", "/", nil).WithContext(ctx)
+	r, _ = StartAttempt(r, 1, 0)
+	Content(r.Context(), []byte(`{"type":"response.output_text.delta","delta":"ok"}`))
+	c.Finish(200, false)
+	c.WhenFinished(func(s Snapshot) {
+		require.Equal(t, 90.0, s.Events["first_unattributed_parsed_text"])
+		require.NotContains(t, s.Events, "first_semantic")
+		require.Equal(t, 200.0, s.Attempts[0].Events["first_visible_text"])
+	})
+}
+
 func TestPluginContentProjectionKeepsFinalAttemptScope(t *testing.T) {
 	end := 1000.0
 	plugin := Attempt{Kind: "egress", StartMS: 50, EndMS: &end, Route: transportdiag.Route{Mode: "plugin", Upstream: "plugin"}, Events: map[string]float64{"first_sse_event_flush": 100, "first_semantic": 300, "first_reasoning": 300, "first_visible_text": 800, "first_byte": 80}}

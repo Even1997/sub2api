@@ -149,6 +149,39 @@ func setSemanticTTFTTestMode(t *testing.T) {
 	t.Cleanup(func() { gatewayForwardingCache.Store(previous) })
 }
 
+func TestResponsesUnattributedParsedTextTiming(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, text := range []bool{false, true} {
+			t.Run(fmt.Sprintf("passthrough=%t/text=%t", passthrough, text), func(t *testing.T) {
+				wire := "data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.metadata.delta\",\"delta\":\"working\"}\n\n"
+				if text {
+					wire += "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"
+				}
+				wire += "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+				collector := requesttiming.New(time.Now(), 0)
+				ctx := requesttiming.With(context.Background(), collector)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+				resp := &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(wire)), Request: c.Request}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}}
+				account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+				var err error
+				if passthrough {
+					_, err = svc.handleStreamingResponsePassthrough(ctx, resp, c, account, time.Now(), "synthetic", "synthetic")
+				} else {
+					_, err = svc.handleStreamingResponse(ctx, resp, c, account, time.Now(), "synthetic", "synthetic")
+				}
+				require.NoError(t, err)
+				collector.Finish(200, false)
+				collector.WhenFinished(func(s requesttiming.Snapshot) {
+					_, ok := s.Events["first_unattributed_parsed_text"]
+					require.Equal(t, text, ok)
+				})
+			})
+		}
+	}
+}
+
 func TestOpenAIResponsesTTFTMultilineSemanticEvent(t *testing.T) {
 	setSemanticTTFTTestMode(t)
 	for _, path := range []string{"native", "native_guarded", "passthrough"} {

@@ -5,6 +5,7 @@ package requesttiming
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/util/transportdiag"
@@ -72,12 +73,13 @@ type Snapshot struct {
 	Attempts          []Attempt          `json:"attempts"`
 }
 type Collector struct {
-	mu        sync.Mutex
-	start     time.Time
-	now       func() time.Time
-	data      Snapshot
-	finished  bool
-	callbacks []func(Snapshot)
+	unattributedTextSeen atomic.Bool
+	mu                   sync.Mutex
+	start                time.Time
+	now                  func() time.Time
+	data                 Snapshot
+	finished             bool
+	callbacks            []func(Snapshot)
 }
 
 func New(start time.Time, expected int64) *Collector {

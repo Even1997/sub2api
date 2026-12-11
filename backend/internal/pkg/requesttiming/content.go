@@ -9,7 +9,12 @@ import (
 // Content records typed protocol observations without retaining generated text.
 // The legacy first_semantic/first_visible meanings remain unchanged.
 func Content(ctx context.Context, data []byte, eventTypes ...string) {
-	if From(ctx) == nil {
+	c := From(ctx)
+	if c == nil {
+		return
+	}
+	trace, _ := ctx.Value(attemptKey{}).(*Trace)
+	if trace == nil && c.unattributedTextSeen.Load() {
 		return
 	}
 	var event struct {
@@ -48,6 +53,14 @@ func Content(ctx context.Context, data []byte, eventTypes ...string) {
 				visibleText = true
 			}
 		}
+	}
+	if trace == nil {
+		// The parser can run without an upstream attempt trace. Keep that
+		// observation request-scoped; it does not prove downstream delivery.
+		if visibleText && c.unattributedTextSeen.CompareAndSwap(false, true) {
+			Mark(ctx, "first_unattributed_parsed_text")
+		}
+		return
 	}
 	if reasoning {
 		Stage(ctx, "first_reasoning")
