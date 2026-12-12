@@ -87,8 +87,8 @@ jobs:
           retention-days: 1
 
   build-reauth-runtime:
-    # v2.27.0 through v2.27.3 and both v2.27.5 releases ship the gateway only.
-    if: ${{ !contains(fromJSON('["v2.27.0","v2.27.1","v2.27.2","v2.27.3","v2.27.5","v2.27.5-r1"]'), inputs.tag || github.ref_name) }}
+    # These releases ship the gateway only.
+    if: ${{ !contains(fromJSON('["v2.27.0","v2.27.1","v2.27.2","v2.27.3","v2.27.5","v2.27.5-r1","v2.27.6"]'), inputs.tag || github.ref_name) }}
     needs: update-version
     strategy:
       fail-fast: false
@@ -135,7 +135,7 @@ jobs:
     if: >-
       !cancelled() && needs.update-version.result == 'success' && needs.build-frontend.result == 'success' &&
       (needs.build-reauth-runtime.result == 'success' ||
-      (contains(fromJSON('["v2.27.0","v2.27.1","v2.27.2","v2.27.3","v2.27.5","v2.27.5-r1"]'), inputs.tag || github.ref_name) && needs.build-reauth-runtime.result == 'skipped'))
+      (contains(fromJSON('["v2.27.0","v2.27.1","v2.27.2","v2.27.3","v2.27.5","v2.27.5-r1","v2.27.6"]'), inputs.tag || github.ref_name) && needs.build-reauth-runtime.result == 'skipped'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
