@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -26,7 +28,7 @@ const (
 	ReasoningEffortMappingDeny = "deny"
 )
 
-var openAIReasoningEffortValues = []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+var openAIReasoningEffortValues = []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
 var anthropicReasoningEffortValues = []string{"low", "medium", "high", "xhigh", "max"}
 
 func normalizeReasoningEffortMappingSource(raw string) string {
@@ -37,6 +39,9 @@ func normalizeReasoningEffortMappingSource(raw string) string {
 }
 
 func normalizeReasoningEffortMappingTarget(raw string) string {
+	if NormalizeMaxReasoningEffort(raw) == "persistent" {
+		return "" // Long-running tasks must be requested explicitly.
+	}
 	if isReasoningEffortMappingDeny(raw) {
 		return ReasoningEffortMappingDeny
 	}
@@ -135,6 +140,8 @@ func NormalizeMaxReasoningEffort(raw string) string {
 		return "max"
 	case "ultra":
 		return "ultra"
+	case "persistent":
+		return "persistent"
 	default:
 		return ""
 	}
@@ -233,6 +240,8 @@ func reasoningEffortRank(raw string) (int, bool) {
 		return 6, true
 	case "ultra":
 		return 7, true
+	case "persistent":
+		return 8, true
 	default:
 		return 0, false
 	}
@@ -601,8 +610,8 @@ func ApplyReasoningEffortPolicy(body []byte, maxEffort string, mappings []Reason
 // The optional key preference extends the original group-only policy call.
 func applyOpenAIWSReasoningEffortPolicy(payload []byte, hooks *OpenAIWSIngressHooks, forcedEfforts ...string) ([]byte, error) {
 	forced := firstNonEmpty(forcedEfforts...)
-	if hooks == nil || (forced == "" && hooks.MaxReasoningEffort == "" && len(hooks.ReasoningEffortMappings) == 0) {
-		return payload, nil
+	if hooks == nil {
+		hooks = &OpenAIWSIngressHooks{}
 	}
 	capped, changed, err := ApplyAPIKeyOpenAIReasoningEffortPolicy(payload, forced, hooks.MaxReasoningEffort, hooks.ReasoningEffortMappings, hooks.MaxReasoningEffortOverLimit)
 	if err != nil {
@@ -617,6 +626,91 @@ func applyOpenAIWSReasoningEffortPolicy(payload []byte, hooks *OpenAIWSIngressHo
 // ApplyOpenAIReasoningEffortPolicy also recognizes explicit ultra model suffixes.
 // The optional client model takes precedence over an already rewritten model.
 func ApplyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []ReasoningEffortMapping, overLimit string, requestModels ...string) ([]byte, bool, error) {
+	return applyOpenAIReasoningPolicy(body, "", maxEffort, mappings, overLimit, requestModels...)
+}
+
+const persistentReasoningPath = "reasoning.experimental.persistent"
+
+type InvalidPersistentReasoningError struct{ Message string }
+
+func (e *InvalidPersistentReasoningError) Error() string { return e.Message }
+
+// Persistent is a Codex menu choice, but a separate mode on the Responses wire.
+// Evaluate it as an effort only inside the group policy.
+func applyPersistentReasoning(body []byte, view gjson.Result, forced, maxEffort string, mappings []ReasoningEffortMapping, overLimit, requestModel string) ([]byte, bool, error) {
+	model := view.Get("model").String()
+	if !openai.IsGPT63AstraModelSpelling(model) || view.Get("messages").Exists() {
+		return body, false, &InvalidPersistentReasoningError{"persistent requires gpt-6.3-astra on /v1/responses"}
+	}
+	native := view.Get(persistentReasoningPath)
+	if native.Exists() && native.Get("deadline").String() != "24h" {
+		return body, false, &InvalidPersistentReasoningError{"reasoning.experimental.persistent.deadline must be 24h"}
+	}
+	payload := []byte(view.Raw)
+	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
+		field := view.Get(path)
+		if !field.Exists() {
+			continue
+		}
+		if native.Exists() || !strings.EqualFold(strings.TrimSpace(field.String()), "persistent") {
+			return body, false, &InvalidPersistentReasoningError{"persistent cannot be combined with a fixed reasoning effort"}
+		}
+		var err error
+		payload, err = sjson.DeleteBytes(payload, path)
+		if err != nil {
+			return body, false, err
+		}
+	}
+	effective := forced
+	if effective == "" {
+		effective, _ = mapReasoningEffort("persistent", mappings, firstNonEmpty(requestModel, model))
+		if isReasoningEffortMappingDeny(effective) {
+			return body, false, &ReasoningEffortMappingDeniedError{Requested: "persistent"}
+		}
+	}
+	rank, _ := reasoningEffortRank(effective)
+	if ceiling, ok := reasoningEffortRank(maxEffort); ok && rank > ceiling {
+		if NormalizeMaxReasoningEffortOverLimit(overLimit) == ReasoningEffortOverLimitDeny {
+			return body, false, &ReasoningEffortOverLimitError{Requested: effective, Max: maxEffort}
+		}
+		effective = NormalizeMaxReasoningEffort(maxEffort)
+	}
+	var err error
+	if effective != "persistent" {
+		payload, err = sjson.DeleteBytes(payload, persistentReasoningPath)
+		if err == nil {
+			payload, err = sjson.SetBytes(payload, "reasoning.effort", effective)
+		}
+	} else {
+		if !native.Exists() {
+			payload, err = sjson.SetBytes(payload, persistentReasoningPath+".deadline", "24h")
+		}
+		if tools := view.Get("tools"); tools.Exists() && !tools.IsArray() {
+			return body, false, &InvalidPersistentReasoningError{"persistent requires tools to be an array"}
+		}
+		if err == nil && !view.Get(`tools.#(type=="clock")`).Exists() && !view.Get(`input.#(type=="additional_tools").tools.#(type=="clock")`).Exists() {
+			payload, err = sjson.SetRawBytes(payload, "tools.-1", []byte(`{"type":"clock"}`))
+		}
+	}
+	if err != nil || bytes.Equal(payload, []byte(view.Raw)) {
+		return body, false, err
+	}
+	if view.Index > 0 && gjson.GetBytes(body, "response").IsObject() {
+		payload, err = sjson.SetRawBytes(body, "response", payload)
+	}
+	return payload, true, err
+}
+
+func applyOpenAIReasoningPolicy(body []byte, forced, maxEffort string, mappings []ReasoningEffortMapping, overLimit string, requestModels ...string) ([]byte, bool, error) {
+	if bytes.Contains(body, []byte("persistent")) || bytes.Contains(body, []byte(`\u`)) {
+		view := openAIRequestPayloadView(body)
+		if view.Get(persistentReasoningPath).Exists() || strings.EqualFold(strings.TrimSpace(view.Get("reasoning.effort").String()), "persistent") || strings.EqualFold(strings.TrimSpace(view.Get("reasoning_effort").String()), "persistent") {
+			return applyPersistentReasoning(body, view, forced, maxEffort, mappings, overLimit, firstNonEmpty(requestModels...))
+		}
+	}
+	if forced != "" {
+		return applyFixedAPIKeyReasoningEffort(body, forced, maxEffort, overLimit, requestModels...)
+	}
 	if maxEffort == "" && len(mappings) == 0 {
 		return body, false, nil
 	}

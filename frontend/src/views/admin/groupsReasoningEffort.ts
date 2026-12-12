@@ -12,6 +12,7 @@ const openAIReasoningEffortValues = [
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ] as const;
 const openAIReasoningEffortSourceValues = [
   "none",
@@ -73,7 +74,7 @@ export function reasoningEffortTargetOptionsForPlatform(
   const options = reasoningEffortOptionsForPlatform(platform);
   if (options.length === 0) return options;
   return [
-    ...options,
+    ...options.filter(({ value }) => value !== "persistent"),
     { value: reasoningEffortMappingDeny, label: reasoningEffortMappingDeny },
   ];
 }
@@ -106,6 +107,7 @@ export function normalizeReasoningEffortTargetForPlatform(
   value: string | null | undefined,
 ): string {
   const normalized = value?.trim().toLowerCase() ?? "";
+  if (normalized === "persistent") return "";
   return supportsReasoningEffortPolicyPlatform(platform) &&
     normalized === reasoningEffortMappingDeny
     ? reasoningEffortMappingDeny

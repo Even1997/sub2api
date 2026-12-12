@@ -487,6 +487,8 @@ func configuredCodexReasoningLevelDescription(level string) string {
 		return "Extra-high reasoning depth for difficult tasks"
 	case "max":
 		return "Maximum reasoning depth for complex tasks"
+	case "persistent":
+		return "Keep working on long-running tasks"
 	case "ultra":
 		return "Maximum reasoning with automatic task delegation"
 	default:

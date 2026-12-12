@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func accountUsesPrismBrowser(account *Account, cfg *config.Config) bool {
@@ -171,6 +172,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// A failed account attempt must not leave a bypass reason on a later BPS response.
 	c.Writer.Header().Del("X-Codex2API-Basispoints-Bypass")
 	c.Writer.Header().Del("X-Codex2API-Upstream")
+	if bytes.Contains(body, []byte("persistent")) && gjson.GetBytes(body, persistentReasoningPath).IsObject() {
+		mapped := account.GetMappedModel(gjson.GetBytes(body, "model").String())
+		if !openai.IsGPT63AstraModelSpelling(mapped) || shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
+			err := &InvalidPersistentReasoningError{"persistent requires an upstream gpt-6.3-astra Responses route"}
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+			return nil, err
+		}
+	}
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}

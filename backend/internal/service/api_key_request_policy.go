@@ -73,9 +73,10 @@ func IsAPIKeyModelPolicyPath(path string) bool {
 // enforces the group's ceiling. A fixed effort replaces ordinary group remaps;
 // an empty setting retains the complete existing group policy.
 func ApplyAPIKeyOpenAIReasoningEffortPolicy(body []byte, forced, maxEffort string, mappings []ReasoningEffortMapping, overLimit string, requestModels ...string) ([]byte, bool, error) {
-	if forced == "" {
-		return ApplyOpenAIReasoningEffortPolicy(body, maxEffort, mappings, overLimit, requestModels...)
-	}
+	return applyOpenAIReasoningPolicy(body, forced, maxEffort, mappings, overLimit, requestModels...)
+}
+
+func applyFixedAPIKeyReasoningEffort(body []byte, forced, maxEffort, overLimit string, requestModels ...string) ([]byte, bool, error) {
 	view := openAIRequestPayloadView(body)
 	payload := []byte(view.Raw)
 	path := "reasoning.effort"

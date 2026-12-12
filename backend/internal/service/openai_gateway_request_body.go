@@ -1053,6 +1053,9 @@ func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel 
 
 	// Primary: reasoning.effort
 	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
+		if experimental, ok := reasoning["experimental"].(map[string]any); ok && experimental["persistent"] != nil {
+			return "persistent", true
+		}
 		if effort, ok := reasoning["effort"].(string); ok {
 			return normalizeOpenAIReasoningEffortForModel(effort, requestedModel), true
 		}
@@ -1863,6 +1866,10 @@ func isOpenAICodexModel(model string) bool {
 // 非空候选；body 未携带 effort 时的模型后缀推导依次尝试每个候选——OAuth 的
 // normalizeCodexModel 会剥掉 upstreamModel 的 effort 后缀，只有原始模型名还留着。
 func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
+	if gjson.GetBytes(body, persistentReasoningPath).IsObject() {
+		value := "persistent"
+		return &value
+	}
 	reasoningEffort := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
 	if reasoningEffort == "" {
 		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
@@ -1971,6 +1978,9 @@ func extractNestedStringFieldFast(objRaw []byte, target string) (string, bool) {
 }
 
 func explicitRequestedReasoningEffortFromBody(body []byte) string {
+	if gjson.GetBytes(body, persistentReasoningPath).IsObject() {
+		return "persistent"
+	}
 	if len(body) == 0 {
 		return ""
 	}
@@ -2867,6 +2877,10 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 	}
 	raw := ""
 	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
+		if experimental, ok := reasoning["experimental"].(map[string]any); ok && experimental["persistent"] != nil {
+			value := "persistent"
+			return &value
+		}
 		if effort, ok := reasoning["effort"].(string); ok {
 			raw = strings.TrimSpace(effort)
 		}
