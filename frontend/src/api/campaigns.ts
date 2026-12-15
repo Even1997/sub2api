@@ -57,6 +57,7 @@ export interface Report {
   saved: number
 }
 export interface ModelCard extends CardSpec {
+  ranch?: boolean
   spend_id?: number | null
   manual_spec?: CardTerms | null
   id: number
@@ -134,6 +135,7 @@ export const campaignAPI = {
       await apiClient.get<{
         now: string
         events: UserCampaign[]
+        ranch?: boolean
         cards: ModelCard[]
         spend?: SpendProgress[]
       }>('/campaigns')
