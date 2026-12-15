@@ -482,4 +482,4 @@ mail(
   null,
   { tone: 1, camera: -1 },
 )
-export { lands, tiles, notes, wet, vacant, pipes, squares, row, col }
+export { lands, tiles, notes, wet, vacant, pipes, openings, squares, row, col }

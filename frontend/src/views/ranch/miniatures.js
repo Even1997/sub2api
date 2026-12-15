@@ -1,18 +1,5 @@
 // Miniatures are built on first visit. Reuse the same meshes while arranging the garden.
-export function createIsles({
-  T,
-  group,
-  box,
-  oval,
-  cyl,
-  bake,
-  egret,
-  rabbit,
-  cow,
-  boat,
-  basket,
-  flowers,
-}) {
+export function createIsles({ T, group, box, oval, cyl, bake, egret, rabbit, cow, boat, basket, flowers }) {
   const pi = Math.PI,
     tau = 2 * pi,
     white = 0xfff3d5,
@@ -303,7 +290,16 @@ export function createIsles({
   })
   const vivid = islets[0].children[0].material,
     distant = vivid.clone()
-  distant.color.setRGB(0.48, 0.68, 0.86)
+  distant.color.setRGB(0.38, 0.61, 0.82)
+  // One draw for the dotted sailing route. Its points follow the map on resize.
+  const dots = new T.InstancedMesh(
+    new T.CircleGeometry(0.075, 8),
+    new T.MeshBasicMaterial({ color: 0xfff8db }),
+    (islets.length - 1) * 12,
+  )
+  dots.frustumCulled = false
+  chart.add(dots)
+  const dotPose = new T.Matrix4().makeRotationX(-pi / 2)
   const pins = (i) => pos(i)
   function update(state) {
     chart.visible = state.map
@@ -339,12 +335,26 @@ export function createIsles({
       const scale = Math.min((w - 12) / (n * 4.78), availableH / (n * 4.69))
       const dx = Math.min(7.8, (w - 12) / (n * scale)),
         dz = Math.min(9.8, availableH / (n * scale * Math.sin(0.92)))
+      dots.count = 0
       islets.forEach((o, i) => {
         const row = Math.floor(i / n),
           col = row % 2 ? n - 1 - (i % n) : i % n
         o.position.set((col - (n - 1) * 0.5) * dx, 0, (row - (islets.length / n - 1) * 0.5) * dz)
         points[i] = [o.position.x, 0, o.position.z + 1.96]
+        if (!i) return
+        const start = islets[i - 1].position
+        const delta = o.position.clone().sub(start)
+        const distance = delta.length()
+        const steps = Math.max(2, Math.round((distance - 4) / 0.52))
+        for (let j = 0; j < steps; j++) {
+          const t = (2 + ((distance - 4) * (j + 0.5)) / steps) / distance
+          dots.setMatrixAt(
+            dots.count++,
+            dotPose.setPosition(start.x + t * delta.x, -0.42, start.z + t * delta.z),
+          )
+        }
       })
+      dots.instanceMatrix.needsUpdate = true
       return { points, scale, dx, dz, x: w / 2, y: h / 2 - 4, a: 0, t: 0.92 }
     }
     for (let i = 0; i < 12; i++) points[i] = pins(i)

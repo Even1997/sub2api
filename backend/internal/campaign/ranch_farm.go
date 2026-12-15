@@ -289,7 +289,9 @@ func (j *journal) stamps(n int) int {
 func (s *farm) island(a RanchAction) error {
 	j, i := &s.Journal, a.Index
 	bad := invalid("请按海图顺序完成任务并备齐材料")
-	if !s.Cape || i < 0 {
+	// The garden's three letters are playable on day one. The trial
+	// still gates construction, trading and the rest of the archipelago.
+	if i < 0 || (!s.Cape && (a.Action != "takeShot" || i >= 3)) {
 		return bad
 	}
 	if a.Action == "takeShot" {

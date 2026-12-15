@@ -1156,6 +1156,10 @@ nav [data-do='harbor'] .ico {
   white-space: nowrap;
   line-height: 1.33;
 }
+.port:not([style]),
+.ground:not([style]) {
+  visibility: hidden;
+}
 .port {
   display: flex;
   align-items: center;
@@ -1186,6 +1190,9 @@ nav [data-do='harbor'] .ico {
   background: #ffdc74;
   color: #334529;
   border: 2px solid #fff4c0;
+}
+.port.current:not(.locked) {
+  box-shadow: 0 3px 0 #985932, 0 0 0 3px #ffcc5070, 0 0 20px #fff0a1;
 }
 .mapTip,
 #noteFoot,
@@ -1586,7 +1593,10 @@ nav [data-do='harbor'] .ico {
     font-size: 10px;
   }
   .port.locked:after {
-    display: none;
+    position: absolute;
+    right: 0;
+    top: -7px;
+    filter: drop-shadow(0 1px 2px #002d49);
   }
 }
 /* Island field kit */
