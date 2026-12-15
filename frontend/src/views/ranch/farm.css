@@ -1149,6 +1149,52 @@ nav [data-do='harbor'] .ico {
   font-size: 13px;
   text-shadow: 0 2px 3px #004250;
 }
+.chartHead > div {
+  text-align: left;
+}
+@media (max-width: 440px) {
+  .chartHead small span {
+    display: block;
+  }
+}
+@media (min-width: 441px) {
+  .chartHead small span::before {
+    content: ' · ';
+  }
+}
+.homeIsland {
+  position: absolute;
+  left: 50%;
+  top: max(env(safe-area-inset-top), 5px);
+  z-index: 2;
+  transform: translateX(-50%);
+  display: grid;
+  justify-items: center;
+}
+.homeIsland img {
+  height: clamp(49px, 15dvh, 136px);
+  max-width: min(37vw, 100vw - 192px);
+  object-fit: contain;
+  filter: drop-shadow(0 3px 2px #006185) drop-shadow(0 0 9px #aeffeb);
+}
+.homeIsland span {
+  position: relative;
+  margin-top: -12px;
+  border: 2px solid #fff3c3;
+  padding: 4px 17px;
+  border-radius: 30px;
+  background: linear-gradient(#fff0ac, #ffc451);
+  color: #613819;
+  font-size: 14px;
+  box-shadow: 0 3px #9f5a26, 0 6px 9px #04485e66;
+  white-space: nowrap;
+}
+@media (max-width: 765px), (max-height: 540px) {
+  .homeIsland span {
+    padding: 2px 10px;
+    font-size: 12px;
+  }
+}
 .port,
 .ground {
   position: absolute;
@@ -1179,19 +1225,17 @@ nav [data-do='harbor'] .ico {
   color: #fff;
   width: 23px;
 }
-.port.later {
+.port.locked {
   background: #0c4456ee;
   color: #fffce7;
 }
-.port.later em {
+.port.locked em {
   background: #377183;
 }
 .port.current {
   background: #ffdc74;
   color: #334529;
   border: 2px solid #fff4c0;
-}
-.port.current:not(.locked) {
   box-shadow: 0 3px 0 #985932, 0 0 0 3px #ffcc5070, 0 0 20px #fff0a1;
 }
 .mapTip,

@@ -1,3 +1,6 @@
+// Reserve the same space for the home island above both map renderers.
+export const mapTop = (h) => Math.max(49, Math.min(h * 0.15, 136)) + 28
+
 // Miniatures are built on first visit. Reuse the same meshes while arranging the garden.
 export function createIsles({ T, group, box, oval, cyl, bake, egret, rabbit, cow, boat, basket, flowers }) {
   const pi = Math.PI,
@@ -331,7 +334,8 @@ export function createIsles({ T, group, box, oval, cyl, bake, egret, rabbit, cow
     const points = {}
     if (v.map) {
       const n = 4,
-        availableH = Math.max(150, h - (h < 540 ? 134 : 202))
+        top = mapTop(h),
+        availableH = Math.max(150, h - top - (h < 540 ? 62 : 110))
       const scale = Math.min((w - 12) / (n * 4.78), availableH / (n * 4.69))
       const dx = Math.min(7.8, (w - 12) / (n * scale)),
         dz = Math.min(9.8, availableH / (n * scale * Math.sin(0.92)))
@@ -355,7 +359,7 @@ export function createIsles({ T, group, box, oval, cyl, bake, egret, rabbit, cow
         }
       })
       dots.instanceMatrix.needsUpdate = true
-      return { points, scale, dx, dz, x: w / 2, y: h / 2 - 4, a: 0, t: 0.92 }
+      return { points, scale, dx, dz, x: w / 2, y: top + availableH / 2 - 4, a: 0, t: 0.92 }
     }
     for (let i = 0; i < 12; i++) points[i] = pins(i)
     if (v.shot)

@@ -1,8 +1,10 @@
 import { apiClient } from '@/api/client'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { world } from './ocean-world'
+import { mapTop } from './miniatures'
 import { lands, tiles, notes, wet, vacant, pipes, openings, squares, row, col } from './missions'
 import icons from './icons.json'
+import homeIsland from './home-island.webp'
 import style from './farm.css?inline'
 import markup from './farm.html?raw'
 
@@ -283,7 +285,7 @@ export function mountFarm(host, initial, navigate, signal) {
     )
       return ['gather', '一键收下成熟的农产']
     if (!s.oven && s.items.wheat > 0) return ['mill', s.bakes ? '再烤一炉面包' : '麦子有余，烤第一炉面包']
-    if (book().level < lands.length) {
+    if (s.cape && book().level < lands.length) {
       const n = book().level
       if (!access(n)) return ['map', (gateReady(n) ? '解锁' : '查看开岛任务 · ') + lands[n][0]]
       if (canBuild(n)) return ['map', '建成地标 · ' + lands[n][2]]
@@ -360,7 +362,7 @@ export function mountFarm(host, initial, navigate, signal) {
         ? prod(
             'light',
             '主岛灯塔试航',
-            '累计交单 ' + Math.min(2, s.total) + '/2 · 航程 3 分钟，接船后开放地标建设。',
+            '累计交单 ' + Math.min(2, s.total) + '/2 · 航程 3 分钟，接船后解锁第 1 岛「灯塔花园」。',
             s.total >= 2 ? btn('sail:0', '出发') : btn('orders', '先交 ' + (2 - s.total) + ' 单'),
           )
         : !can
@@ -385,7 +387,6 @@ export function mountFarm(host, initial, navigate, signal) {
     openBox(
       '风屿码头',
       port +
-        (!s.cape && !returned() ? btn('garden', '去灯塔花园回信', 'line') : '') +
         routeHint() +
         prod(
           'cow',
@@ -412,14 +413,15 @@ export function mountFarm(host, initial, navigate, signal) {
     region = 0
   const book = () => s.journal
   const stamps = (n) => [0, 1, 2].filter((i) => book().photos[3 * n + i]).length
-  const access = (n) => n === 0 || (s.cape && n > 0 && n <= book().level && n <= book().entered)
+  const lastOpen = () => (s.cape ? book().entered : -1)
+  const access = (n) => n >= 0 && n <= lastOpen()
   const seasonCount = () => (book().level === lands.length ? wk() - book().finished + 1 : 0)
   const baseLetter = (id) => (id < notes.length ? id : ((id - notes.length) * 7) % notes.length)
   const caughtAt = (t) => fishNames.slice(t * 3, t * 3 + 3).some((k) => s.fish[k])
   const shotAt = (t) =>
     !!(book().lightBits & (1 << t)) || Object.values(book().photos).some((p) => p.v.tone === t)
   const gates = [
-    null, // 灯塔花园开局即可回信
+    ['主岛交单', 2, () => s.total, 'trial'],
     ['用牛奶给咖啡馆交一单', 1, () => s.dairyOrders || 0, 'orders'],
     ['在磨坊烤面包并款待访客', 2, () => s.bakes, 'mill'],
     ['拍下灯塔花园的「花园步道」', 1, () => +!!book().photos[2], 2],
@@ -448,6 +450,12 @@ export function mountFarm(host, initial, navigate, signal) {
   }
   function need(n) {
     const [title, target, score] = gates[n]
+    if (n === 0) {
+      if (returned()) return '试航船已靠岸，回主岛接船即可解锁。'
+      if (s.trip) return '试航还需 ' + clocked(s.trip.end) + '，到港后接船解锁。'
+      if (score() >= target) return '交单已完成，到主岛码头试航 3 分钟，接船解锁。'
+      return title + ' ' + score() + '/' + target + '，完成 3 分钟试航并接船。'
+    }
     const missing = n === 9 || n === 14 ? tides.filter((_, i) => !(n === 9 ? caughtAt(i) : shotAt(i))) : []
     return (
       title +
@@ -466,6 +474,7 @@ export function mountFarm(host, initial, navigate, signal) {
     if (goto === 'side') return openNote(0)
     if (goto === 'light') return openNote(2)
     homePort()
+    if (goto === 'trial') return s.total < 2 ? orders() : harbor()
     if (goto === 'orders') orders()
     if (goto === 'mill') mill()
     if (goto === 'harbor') harbor()
@@ -484,6 +493,7 @@ export function mountFarm(host, initial, navigate, signal) {
     const jump = Number.isInteger(gates[n][3])
       ? '去拍照'
       : {
+          trial: s.total < 2 ? '去交单' : returned() ? '去接船' : s.trip ? '看航程' : '去试航',
           harbor: '去码头',
           mill: '去磨坊',
           orders: '去交单',
@@ -524,10 +534,10 @@ export function mountFarm(host, initial, navigate, signal) {
   }
   function canBuild(n) {
     const { logs, flowers } = material(n)
-    return s.cape && access(n) && n === book().level && s.wood >= logs && s.seeds >= flowers && stamps(n) >= 2
+    return access(n) && n === book().level && s.wood >= logs && s.seeds >= flowers && stamps(n) >= 2
   }
   function exchange(n) {
-    if (!s.cape || !access(n) || n !== book().level || book().swaps.includes(n)) return 0
+    if (!access(n) || n !== book().level || book().swaps.includes(n)) return 0
     const { logs, flowers } = material(n)
     return s.wood < logs && s.seeds > flowers ? 1 : s.seeds < flowers && s.wood > logs ? -1 : 0
   }
@@ -556,7 +566,7 @@ export function mountFarm(host, initial, navigate, signal) {
   const tides = ['晴天', '晚霞', '月夜']
   function viewIsland() {
     if (!journey) return
-    if (journey.map) return { map: true, tone: 0, done: book().level, opened: book().entered }
+    if (journey.map) return { map: true, tone: 0, done: book().level, opened: lastOpen() }
     const { n, v, task, shot } = journey
     const ok = solved(),
       visitors = ok && task.reward ? task.reward(v.m) : {}
@@ -579,27 +589,30 @@ export function mountFarm(host, initial, navigate, signal) {
     $('notice').textContent = ''
     $('play').hidden = true
     $('explore').hidden = false
+    drawMap()
+  }
+  function drawMap() {
     const n = book().level,
       letters = Object.keys(book().photos).length
     $('explore').innerHTML =
-      '<div class="seaHead">' +
-      btn('homePort', '‹ 主牧场', 'spray') +
+      '<div class="seaHead chartHead">' +
       '<div><b>风屿群岛</b><small>开放 ' +
-      (book().entered + 1) +
+      (lastOpen() + 1) +
       '/' +
       lands.length +
-      ' · 建成 ' +
+      '<span>建成 ' +
       n +
-      '</small></div>' +
+      '</span></small></div>' +
       btn('memories', '相册 · ' + letters, 'spray') +
       '</div>' +
+      btn('homePort', '<img alt="" src="' + homeIsland + '"><span>我的主岛</span>', 'homeIsland') +
       '<div id="berths">' +
       lands
         .map(([name], i) =>
           btn(
             'port:' + i,
             '<em>' + pad(i + 1) + '</em>' + name + (i < n ? ' ✓' : ''),
-            'port ' + (i === n ? 'current' : i > n ? 'later' : '') + (access(i) ? '' : ' locked'),
+            'port ' + (access(i) ? (i === n ? 'current' : '') : 'locked'),
           ),
         )
         .join('') +
@@ -617,8 +630,8 @@ export function mountFarm(host, initial, navigate, signal) {
       '<small>' +
       (n === lands.length
         ? '所有地标已建成，旧信还能补拍'
-        : n === 0
-          ? '第 1 岛已开放，建成地标后逐岛探索'
+        : !s.cape
+          ? need(0)
           : '点击岛屿查看条件，按编号依次开放') +
       '</small></div>'
   }
@@ -668,15 +681,7 @@ export function mountFarm(host, initial, navigate, signal) {
           ? ''
           : note(
               (stamps(n) < 2 ? '任选 2 封来信，布置后拍照。' : '回信已达标。') +
-                (!s.cape
-                  ? returned()
-                    ? '试航船已靠岸，去码头接船。'
-                    : s.trip
-                      ? '试航中，接船后开放建设。'
-                      : '主牧场交 2 单，试航接船后开放建设。'
-                  : supplied
-                    ? '建材已齐。'
-                    : '到主牧场码头远航收集建材。'),
+                (supplied ? '建材已齐。' : '到主牧场码头远航收集建材。'),
               canBuild(n),
             )) +
         [0, 1, 2]
@@ -702,17 +707,8 @@ export function mountFarm(host, initial, navigate, signal) {
         btn('map', '海图', 'line') +
         (done
           ? btn('memories', '看相册')
-          : !s.cape || !supplied
-            ? btn(
-                'toDock',
-                !s.cape && s.total < 2
-                  ? '去交单'
-                  : !s.cape && !s.trip
-                    ? '去试航'
-                    : returned()
-                      ? '去接船'
-                      : '去码头',
-              )
+          : !supplied
+            ? btn('toDock', returned() ? '去接船' : '去码头')
             : btn('found:' + n, '建成地标', 'btn', !canBuild(n))) +
         '</div>',
     )
@@ -781,7 +777,7 @@ export function mountFarm(host, initial, navigate, signal) {
     const n = homeIndex(id),
       task = challenge(id),
       j = book()
-    if (!access(n) || (shot && !j.photos[id])) return
+    if (shot ? !j.photos[id] : !access(n)) return
     region = n
     const source = shot ? j.photos[id].v : j.drafts[id] || j.photos[id]?.v
     const v = source ? fork(source) : setup(task)
@@ -1013,7 +1009,9 @@ export function mountFarm(host, initial, navigate, signal) {
     openBox(
       '海岛相册 · ' + ids.length,
       (!ids.length
-        ? note('第 1 岛「灯塔花园」已开放。布置好花园并拍照，作品就会留在这里。') + btn('garden', '去回信')
+        ? s.cape
+          ? note('布置好花园并拍照，作品就会留在这里。') + btn('garden', '去回信')
+          : note('完成主岛试航并接船后，解锁第 1 岛「灯塔花园」。') + btn('garden', '看开岛任务')
         : '') +
         '<div class="collection">' +
         ids
@@ -1061,8 +1059,7 @@ export function mountFarm(host, initial, navigate, signal) {
     } else if (a === 'homePort') homePort()
     else if (a === 'toDock') {
       homePort()
-      if (!s.cape && s.total < 2) orders()
-      else harbor()
+      harbor()
     } else if (a === 'backPort') {
       const n = journey.n
       showMap()
@@ -1145,7 +1142,7 @@ export function mountFarm(host, initial, navigate, signal) {
     const side = W >= 850 || (H < 560 && W > H * 1.42)
     const rail = map || state.shot || !side ? 0 : W >= 850 ? 305 : 240
     const rows = map ? 4 : 3
-    const top = map ? 60 : state.shot ? 0 : side ? 54 : $('instructions').getBoundingClientRect().bottom + 10
+    const top = map ? mapTop(H) : state.shot ? 0 : side ? 54 : $('instructions').getBoundingClientRect().bottom + 10
     const floor = H - (map ? (H < 540 ? 52 : 94) : state.shot ? 0 : side ? 90 : 126)
     const dy = Math.min((floor - top) / rows, (W - rail) / (map ? 2.7 : 4))
     const dx = Math.min((W - rail - 12) / 4, dy * (map ? 1.7 : 1.25))
@@ -1686,7 +1683,7 @@ export function mountFarm(host, initial, navigate, signal) {
       Math.floor(before * 60) === Math.floor(s.t * 60) &&
       ![s.oven?.end, s.trip?.end, s.until, s.tideEnd, ...Object.values(s.due)].some(elapsed)
     ) {
-      for (const el of box.querySelectorAll('[data-due]')) el.textContent = left(Number(el.dataset.due))
+      for (const el of root.querySelectorAll('[data-due]')) el.textContent = left(Number(el.dataset.due))
       for (const [key, job] of [
         ['mill', s.oven],
         ['harbor', s.trip],
@@ -1698,6 +1695,10 @@ export function mountFarm(host, initial, navigate, signal) {
       }
       schedule()
       return
+    }
+    if (journey?.map && (resumed || elapsed(s.trip?.end))) {
+      drawMap()
+      if (box.open && box.querySelector('[data-do="gateGo:0"]')) port(0)
     }
     if (box.open) {
       if (activeBox === '海风磨坊') mill()
@@ -2052,7 +2053,7 @@ export function mountFarm(host, initial, navigate, signal) {
     if (a === 'claim') {
       w?.aim()
       return msg(
-        ['主岛灯塔亮了，可以建设地标了', '松木湾归航 · 木料 +1', '花种岛归航 · 花种 +1'][before.trip.i],
+        ['主岛灯塔亮了，已解锁第 1 岛「灯塔花园」', '松木湾归航 · 木料 +1', '花种岛归航 · 花种 +1'][before.trip.i],
       )
     }
     if (a === 'gather')
@@ -2193,7 +2194,7 @@ export function mountFarm(host, initial, navigate, signal) {
               prod(
                 'light',
                 '⑥ 群岛来信',
-                '主牧场之外有 16 座岛。第 1 岛可直接布置拍照。每岛任选两封回信，集齐材料建地标，再按海图任务解锁下一岛。',
+                '海图最上方是你的主岛。试航接船后解锁第 1 岛，每岛任选两封回信，集齐材料建地标，再按任务解锁下一岛。',
               ) +
               note(
                 '拖动画面转动海岛，双指或滚轮缩放。点左上时间切换光线。每周一北京时间零点重置限购。经营进度随账号保存。',
