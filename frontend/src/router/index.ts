@@ -286,6 +286,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/ranch',
+    name: 'Ranch',
+    component: () => import('@/views/ranch/RanchView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: false, title: '风屿牧场' }
+  },
+  {
+    path: '/admin/ranch',
+    name: 'AdminRanch',
+    component: () => import('@/views/ranch/AdminRanchView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: true, title: '牧场运营' }
+  },
+  {
     path: '/campaigns',
     name: 'Campaigns',
     component: () => import('@/views/user/CampaignsView.vue'),

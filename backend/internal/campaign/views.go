@@ -16,6 +16,7 @@ func (s *Service) dashboard(ctx context.Context, query string, args ...any) (jso
 
 func (s *Service) User(ctx context.Context, uid int64) (json.RawMessage, error) {
 	return s.dashboard(ctx, `SELECT jsonb_build_object('now',now(),
+ 'ranch',(SELECT public_access FROM ranch_shop WHERE id=1),
  'spend',ARRAY(SELECT jsonb_build_object('id',s.id,'name',s.name,'model',s.model,'tiers',s.tiers,
  'starts_at',s.starts_at,'ends_at',s.ends_at,'period_days',s.period_days,'spent',coalesce(p.spent,0),
  'resets_at',least(s.ends_at,(b.first_day+s.period_days)::timestamp AT TIME ZONE 'Asia/Shanghai'))
@@ -32,7 +33,8 @@ func (s *Service) User(ctx context.Context, uid int64) (json.RawMessage, error) 
  FROM model_campaigns a LEFT JOIN campaign_codes c ON c.campaign_id=a.id AND c.owner_id=$1
  LEFT JOIN campaign_members m ON m.campaign_id=a.id AND m.user_id=$1
  WHERE a.enabled OR c.code IS NOT NULL OR m.id IS NOT NULL ORDER BY a.id DESC),
- 'cards',ARRAY(SELECT to_jsonb(t)-'issue_key'-'issuer_id'-'manual_spec'-'invite_member_id' FROM model_cards t WHERE user_id=$1 ORDER BY id DESC))`, uid)
+ 'cards',ARRAY(SELECT (to_jsonb(t)-'issue_key'-'issuer_id'-'manual_spec'-'invite_member_id') ||
+ jsonb_build_object('ranch',coalesce(t.manual_spec->>'source'='ranch',false)) FROM model_cards t WHERE user_id=$1 ORDER BY id DESC))`, uid)
 }
 
 type AdminQuery struct {
@@ -82,8 +84,8 @@ const adminManualTotals = ` || (
 )`
 
 const adminGrants = ` || (SELECT jsonb_build_object('manual_total',count(*),'manual_saved',coalesce(sum(used),0))
- FROM model_cards WHERE code IS NULL AND spend_id IS NULL) || jsonb_build_object('manual',ARRAY(
- SELECT to_jsonb(t)-'issue_key' FROM model_cards t WHERE code IS NULL AND spend_id IS NULL ORDER BY id DESC LIMIT $2 OFFSET $3
+ FROM model_cards WHERE code IS NULL AND spend_id IS NULL AND manual_spec->>'source' IS DISTINCT FROM 'ranch') || jsonb_build_object('manual',ARRAY(
+ SELECT to_jsonb(t)-'issue_key' FROM model_cards t WHERE code IS NULL AND spend_id IS NULL AND manual_spec->>'source' IS DISTINCT FROM 'ranch' ORDER BY id DESC LIMIT $2 OFFSET $3
 ))`
 
 const adminCodes = ` || (

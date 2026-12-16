@@ -34,6 +34,8 @@ func RegisterUserRoutes(
 		bot.POST("/binding-confirm", h.QQBot.ConfirmBinding)
 	}
 	if c := h.Campaign; c != nil {
+		authenticated.GET("/ranch", c.Ranch)
+		authenticated.POST("/ranch/actions", c.Ranch)
 		events := authenticated.Group("/campaigns")
 		events.GET("", c.User)
 		events.POST("/:id/code", c.Code)

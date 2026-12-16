@@ -1,0 +1,25 @@
+<main id="farm" aria-label="风屿牧场">
+<canvas id="ocean" aria-label="海岛，可拖动旋转、滚轮缩放" tabindex="0"></canvas>
+<canvas hidden id="flat" aria-label="海岛，静景模式"></canvas>
+<div id="veil"></div>
+<section id="play">
+<header>
+<button id="profile" data-do="friends" title="岛主手册 · 更换头像"></button>
+<div class="tray"><button id="score" data-do="shop"></button><button class="round" data-do="photo" aria-label="拍照" title="拍照"></button><button class="round" id="sound" data-do="sound" aria-label="切换音效"></button><button class="round" data-do="menu" aria-label="菜单" title="菜单"></button></div></header>
+<button id="clock" data-do="phase" title="切换光线"></button>
+<div id="sideGames">
+<button id="atlasBtn" data-do="map"></button>
+<button id="outing" data-do="fish"></button>
+<button id="tideBtn" data-do="hunt"></button>
+</div><button id="guide" data-do="greet" aria-label="和阿帆说话" title="和阿帆说话" hidden></button><div id="birdTalk" role="status"></div><div id="spots"></div>
+<div id="tools"></div>
+<footer>
+<button data-do="orders" id="mission"></button>
+<nav id="dock" aria-label="常用功能"></nav>
+<div class="sim"><button data-do="exit">‹ 活动中心</button></div>
+</footer>
+</section>
+<section hidden id="explore" aria-label="群岛海图"></section><div id="stars"></div><div id="trail" hidden></div><div id="waters" hidden></div>
+<div id="camera" hidden><button data-do="back">退出拍照</button><button data-do="phase" title="切换光线">换光线</button><button class="round" data-do="save" title="保存照片" aria-label="保存照片"></button></div>
+<div id="notice" role="status"></div>
+</main><dialog id="box" aria-labelledby="title"></dialog>
