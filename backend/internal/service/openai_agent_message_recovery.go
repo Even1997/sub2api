@@ -50,6 +50,7 @@ type openAIAgentRecoveryState struct {
 }
 
 type openAIAgentRecoveryRequest struct {
+	preferNativeAgent    bool // metadata alone is a preference, not a transport requirement
 	omitted400History    bool // one authorized, same-route HTTP 400 history replacement
 	retry400Route        *openAIAgentRecoveryBinding
 	omittedHistory       bool // explicit Beta sanitization; only proven native HTTP quota refusals may switch accounts
@@ -169,8 +170,18 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 	// A readable rebuild can remove the last agent_message and clear parent
 	// affinity. Keep the original transport requirement through selection.
 	hasAgentMessageHint := bytes.Contains(body, []byte("agent_message")) || jsonfast.HasASCIIIdentUnicodeEscape(body)
-	if IsCodexSubagentRequest(c, body) || (hasAgentMessageHint && hasOpenAIAgentInput(body)) {
+	if request.shadowObservation != nil || (hasAgentMessageHint && hasOpenAIAgentInput(body)) {
 		ctx = context.WithValue(ctx, openAIMultiAgentContextKey{}, true)
+	} else if IsCodexSubagentRequest(c, body) {
+		view := openAIRequestPayloadView(body)
+		input := view.Get("input")
+		if !request.disallowLearning && request.previousResponseID == "" && view.Get("previous_response_id").Type == gjson.Null &&
+			view.Get("conversation").Type == gjson.Null && (input.Type == gjson.String || input.IsArray()) &&
+			!input.Get(`#(type=="item_reference")`).Exists() {
+			request.preferNativeAgent = true
+		} else {
+			ctx = context.WithValue(ctx, openAIMultiAgentContextKey{}, true)
+		}
 	}
 	if s == nil || keyID <= 0 || sessionHash == "" || model == "" {
 		return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)

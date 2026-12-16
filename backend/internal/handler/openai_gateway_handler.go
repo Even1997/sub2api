@@ -2285,7 +2285,7 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 	if len(calls) == 0 {
 		return body, nil
 	}
-	paired := make(map[string]bool, len(calls))
+	paired := make(map[string]string, len(calls))
 	otherResults := make(map[string]bool)
 	var repaired bytes.Buffer
 	start := 0
@@ -2308,10 +2308,24 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 		if kind.String() != "custom_tool_call_output" && kind.String() != "function_call_output" {
 			continue
 		}
-		if i < call || paired[id.String()] || item.Get("output").Type == gjson.Null {
-			return nil, fmt.Errorf("input[%d].custom_tool_call requires exactly one subsequent output with the same call_id", call)
+		if i < call {
+			return nil, fmt.Errorf("input[%d] must follow its custom_tool_call at input[%d]", i, call)
 		}
-		paired[id.String()] = true
+		if item.Get("output").Type == gjson.Null {
+			return nil, fmt.Errorf("input[%d] requires a non-null output for custom_tool_call at input[%d]", i, call)
+		}
+		if first, seen := paired[id.String()]; seen {
+			// Drop only an exact replay. Never choose between distinct results
+			// or merge IDs that collide after Codex normalization.
+			if first != item.Raw {
+				return nil, fmt.Errorf("input[%d] conflicts with a previous output for custom_tool_call at input[%d]", i, call)
+			}
+			prev := items[i-1]
+			repaired.Write(body[start : prev.Index+len(prev.Raw)])
+			start = item.Index + len(item.Raw)
+			continue
+		}
+		paired[id.String()] = item.Raw
 		if kind.String() == "function_call_output" {
 			// Only replace the type token. Preserve IDs, result bytes and schemas.
 			repaired.Write(body[start:kind.Index])
@@ -2322,7 +2336,7 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 	for id, i := range calls {
 		// An alias may be a valid pair on Codex. The adapter checks uniqueness
 		// and ordering on the final IDs before it removes orphan outputs.
-		if !paired[id] && !otherResults[service.CodexCustomToolCallID(id)] {
+		if paired[id] == "" && !otherResults[service.CodexCustomToolCallID(id)] {
 			return nil, fmt.Errorf("input[%d].custom_tool_call is missing its custom_tool_call_output. Include the existing result with the same call_id", i)
 		}
 	}

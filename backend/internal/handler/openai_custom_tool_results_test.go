@@ -19,6 +19,13 @@ func TestCustomToolResultBoundaries(t *testing.T) {
 	got, err := normalizeOpenAICustomToolResults([]byte(raw))
 	require.NoError(t, err)
 	require.Equal(t, strings.ReplaceAll(raw, "function_call_output", "custom_tool_call_output"), string(got))
+	replay := strings.Replace(raw, `],"metadata"`, ", "+old+`],"metadata"`, 1)
+	deduped, err := normalizeOpenAICustomToolResults([]byte(replay))
+	require.NoError(t, err)
+	require.Equal(t, got, deduped)
+	duplicateKey := strings.Replace(old, `"call_id"`, `"output":"other","call_id"`, 1)
+	_, err = normalizeOpenAICustomToolResults([]byte(`{"input":[` + call + "," + duplicateKey + "," + duplicateKey + `]}`))
+	require.ErrorContains(t, err, "ambiguous")
 	withNull := `{"conversation":null,"input":[` + pair + `]}`
 	got, err = normalizeOpenAICustomToolResults([]byte(withNull))
 	require.NoError(t, err)
@@ -46,6 +53,11 @@ func TestResponsesCustomToolResults(t *testing.T) {
 		valid       bool
 	}{
 		{"complete", call + "," + result, true},
+		{"identical_replay", call + "," + result + ", " + result + "," + result, true},
+		{"legacy_replay", call + "," + legacy + "," + legacy, true},
+		{"different_output", call + "," + result + "," + strings.Replace(result, "saved", "failed", 1), false},
+		{"different_metadata", call + "," + result + "," + strings.Replace(result, "}", `,"id":"new"}`, 1), false},
+		{"missing_output_field", call + `,{"type":"custom_tool_call_output","call_id":"ctc_private"}`, false},
 		{"mistyped_result", call + "," + legacy, true},
 		{"codex_alias", alias + "," + strings.Replace(result, "ctc_private", "fc_private", 1), true},
 		{"long_alias", strings.Replace(alias, "private", long, 1) + "," + strings.Replace(result, "ctc_private", "fc_"+long, 1), true},
@@ -73,6 +85,14 @@ func TestResponsesCustomToolResults(t *testing.T) {
 				require.Equal(t, http.StatusBadRequest, rec.Code)
 				require.Contains(t, rec.Body.String(), "custom_tool_call")
 				require.NotContains(t, rec.Body.String(), "ctc_private")
+				switch tc.name {
+				case "different_output", "different_metadata":
+					require.Contains(t, rec.Body.String(), "conflicts")
+				case "out_of_order":
+					require.Contains(t, rec.Body.String(), "must follow")
+				case "null", "missing_output_field":
+					require.Contains(t, rec.Body.String(), "non-null output")
+				}
 				return
 			}
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())

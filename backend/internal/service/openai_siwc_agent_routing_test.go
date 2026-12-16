@@ -21,25 +21,38 @@ func TestSIWCAgentRouting(t *testing.T) {
 	for _, advanced := range []string{"false", "true"} {
 		for _, tc := range []struct {
 			name, body, header, value string
-			ordinary, rebuild, cool   bool
+			rebuild, cool, siwcOnly   bool
+			want, afterExclusion      int64
 		}{
-			{name: "ordinary", body: ordinary, ordinary: true},
-			{name: "worker", body: ordinary, header: openAISubagentHeader, value: "worker"},
-			{name: "parent", body: ordinary, header: codexParentThreadIDHeader, value: "parent"},
-			{name: "parent affinity", body: ordinary, header: codexTurnMetadataHeader, value: `{"subagent_kind":"collab_spawn","parent_thread_id":"parent"}`},
-			{name: "nested metadata", body: `{"type":"response.create","response":{"client_metadata":{"x-openai-subagent":"worker"}}}`},
-			{name: "agent item", body: `{"input":[{"type":"agent_message","content":"result"}]}`},
-			{name: "encrypted continuation", body: continuation, rebuild: true},
-			{name: "quota cooldown", body: continuation, rebuild: true, cool: true},
+			{name: "ordinary", body: ordinary, want: 1},
+			{name: "worker", body: ordinary, header: openAISubagentHeader, value: "worker", want: 2, afterExclusion: 1},
+			{name: "parent", body: ordinary, header: codexParentThreadIDHeader, value: "parent", want: 2, afterExclusion: 1},
+			{name: "parent affinity", body: ordinary, header: codexTurnMetadataHeader, value: `{"subagent_kind":"collab_spawn","parent_thread_id":"parent"}`, want: 2, afterExclusion: 1},
+			{name: "guardian", body: ordinary, header: openAISubagentHeader, value: "guardian", want: 2, afterExclusion: 1},
+			{name: "guardian SIWC only", body: `{"model":"gpt-6.3-astra","input":"review","stream":true}`, header: openAISubagentHeader, value: "guardian", siwcOnly: true, want: 1},
+			{name: "worker SIWC only", body: ordinary, header: openAISubagentHeader, value: "worker", siwcOnly: true, want: 1},
+			{name: "guardian SIWC exhausted", body: ordinary, header: openAISubagentHeader, value: "guardian", siwcOnly: true, cool: true, want: 0},
+			{name: "guardian SIWC opaque", body: continuation, header: openAISubagentHeader, value: "guardian", siwcOnly: true, rebuild: true, want: 0},
+			{name: "review on cooldown", body: `{"input":"review","client_metadata":{"x-codex-turn-metadata":{"subagent_kind":"review"}}}`, cool: true, want: 1},
+			{name: "guardian agent item", body: `{"input":[{"type":"agent_message","content":"result"}]}`, header: openAISubagentHeader, value: "guardian", want: 2},
+			{name: "guardian conversation", body: `{"conversation":"conv_123","input":"review"}`, header: openAISubagentHeader, value: "guardian", rebuild: true, want: 2},
+			{name: "guardian reference", body: `{"input":[{"type":"item_reference","id":"msg_1"}]}`, header: openAISubagentHeader, value: "guardian", want: 2},
+			{name: "nested metadata", body: `{"type":"response.create","response":{"client_metadata":{"x-openai-subagent":"worker"}}}`, want: 2},
+			{name: "agent item", body: `{"input":[{"type":"agent_message","content":"result"}]}`, want: 2},
+			{name: "encrypted continuation", body: continuation, rebuild: true, want: 2},
+			{name: "quota cooldown", body: continuation, rebuild: true, cool: true, want: 0},
 		} {
 			t.Run("advanced="+advanced+"/"+tc.name, func(t *testing.T) {
 				accounts := []Account{
 					{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID}, Extra: map[string]any{OpenAISIWCEnabledKey: true}},
 					{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID}, Priority: 10},
 				}
+				if tc.siwcOnly {
+					accounts = accounts[:1]
+				}
 				if tc.cool {
 					reset := time.Now().Add(time.Hour)
-					accounts[1].RateLimitResetAt = &reset
+					accounts[len(accounts)-1].RateLimitResetAt = &reset
 				}
 				cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:child": 1, "openai:" + parent: 1}}
 				s := &OpenAIGatewayService{
@@ -62,7 +75,7 @@ func TestSIWCAgentRouting(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, tc.rebuild, changed)
 				sel, _, err := s.SelectAccountWithScheduler(ctx, &groupID, "", "child", model, nil, OpenAIUpstreamTransportAny, false)
-				if tc.cool {
+				if tc.want == 0 {
 					require.ErrorIs(t, err, ErrNoAvailableAccounts)
 					require.Nil(t, sel)
 					return
@@ -72,11 +85,20 @@ func TestSIWCAgentRouting(t *testing.T) {
 				if sel.ReleaseFunc != nil {
 					defer sel.ReleaseFunc()
 				}
-				require.Equal(t, tc.ordinary, sel.Account.IsSIWCEnabled())
+				require.Equal(t, tc.want, sel.Account.ID)
 				require.NoError(t, s.checkOpenAIAgentRecoveryDispatch(ctx, c, sel.Account, body))
 				require.Equal(t, int64(1), cache.sessionBindings["openai:"+parent])
-				if !tc.ordinary {
-					_, _, err = s.SelectAccountWithScheduler(ctx, &groupID, "", "child", model, map[int64]struct{}{2: {}}, OpenAIUpstreamTransportAny, false)
+				if tc.want == 2 {
+					retry, _, err := s.SelectAccountWithScheduler(ctx, &groupID, "", "child", model, map[int64]struct{}{2: {}}, OpenAIUpstreamTransportAny, false)
+					if tc.afterExclusion != 0 {
+						require.NoError(t, err)
+						require.Equal(t, tc.afterExclusion, retry.Account.ID)
+						require.NoError(t, s.checkOpenAIAgentRecoveryDispatch(ctx, c, retry.Account, body))
+						if retry.ReleaseFunc != nil {
+							retry.ReleaseFunc()
+						}
+						return
+					}
 					require.ErrorIs(t, err, ErrNoAvailableAccounts)
 				}
 			})

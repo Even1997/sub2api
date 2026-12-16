@@ -2899,7 +2899,19 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	SetAccountSlotReservationSession(ctx, sessionHash)
-	selection, decision, err := s.selectAccountWithSchedulerOnce(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+	selectOnce := func(attempt context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		return s.selectAccountWithSchedulerOnce(attempt, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+	}
+	// A standalone Guardian or worker turn can use SIWC when the group has no
+	// native route. Retry selection only, keeping all normal eligibility checks.
+	if r := openAIAgentRecoveryFromContext(ctx); r != nil && r.preferNativeAgent && !openAIAgentRecoveryBound(ctx) &&
+		previousResponseID == "" && !requireCompact && platform == PlatformOpenAI && ctx.Value(openAIMultiAgentContextKey{}) != true {
+		selection, decision, err := selectOnce(context.WithValue(ctx, openAIMultiAgentContextKey{}, true))
+		if !errors.Is(err, ErrNoAvailableAccounts) || selection != nil || ctx.Err() != nil {
+			return selection, decision, err
+		}
+	}
+	selection, decision, err := selectOnce(ctx)
 	if err == nil || openAIProxyStreamQuarantineBypassed(ctx) {
 		return selection, decision, err
 	}
@@ -2915,7 +2927,7 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 		return selection, decision, err
 	}
 	s.logOpenAIProxyStreamQuarantineFailOpen(requestedModel, blocked)
-	return s.selectAccountWithSchedulerOnce(withOpenAIProxyStreamQuarantineBypass(ctx), groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+	return selectOnce(withOpenAIProxyStreamQuarantineBypass(ctx))
 }
 
 type openAIGroupPrivacyRequirementContextKey struct{}
