@@ -66,6 +66,7 @@ func TestDesktopRoutesExposeOnlyRestrictedPersonalSurface(t *testing.T) {
 	expected := []string{
 		"GET /api/v1/desktop/profile",
 		"GET /api/v1/desktop/keys",
+		"POST /api/v1/desktop/keys",
 		"GET /api/v1/desktop/keys/:id",
 		"PUT /api/v1/desktop/keys/:id/group",
 		"GET /api/v1/desktop/groups/available",

@@ -73,7 +73,7 @@ type UpdateAPIKeyRequest struct {
 	ResetRateLimitUsage *bool    `json:"reset_rate_limit_usage"` // 重置限速用量
 }
 
-// UpdateAPIKeyGroupRequest is the only API key mutation accepted from desktop sessions.
+// UpdateAPIKeyGroupRequest selects a single group for a desktop key.
 type UpdateAPIKeyGroupRequest struct {
 	GroupID int64 `json:"group_id" binding:"required,gt=0"`
 }
@@ -313,6 +313,43 @@ func (h *APIKeyHandler) Update(c *gin.Context) {
 	}
 
 	response.Success(c, dto.APIKeyFromService(key).Localized(c.GetHeader("Accept-Language")))
+}
+
+// CreateDesktop only accepts a group. Return an ID so the idempotency store never holds a key.
+func (h *APIKeyHandler) CreateDesktop(c *gin.Context) {
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	var req UpdateAPIKeyGroupRequest
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(c.GetHeader("Idempotency-Key")) == "" {
+		response.BadRequest(c, "A positive group_id and Idempotency-Key are required")
+		return
+	}
+	groups, err := h.apiKeyService.GetAvailableGroups(c.Request.Context(), subject.UserID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	for i := range groups {
+		g := &groups[i]
+		if g.ID != req.GroupID || !g.IsActive() || g.Platform != service.PlatformOpenAI ||
+			(g.SubscriptionType != "" && g.SubscriptionType != service.SubscriptionTypeStandard) {
+			continue
+		}
+		executeUserIdempotentJSON(c, "desktop.api_keys.create", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+			key, err := h.apiKeyService.Create(ctx, subject.UserID, service.CreateAPIKeyRequest{
+				Name: "小羊咩咩 Connect", GroupID: &req.GroupID,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return gin.H{"id": key.ID}, nil
+		})
+		return
+	}
+	response.Forbidden(c, "Choose an available metered OpenAI group")
 }
 
 // UpdateGroup handles changing an API key's group from a restricted desktop session.

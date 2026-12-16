@@ -332,8 +332,7 @@ func RegisterAuthRoutes(
 		authenticated.POST("/auth/oauth/bind-token", h.Auth.PrepareOAuthBindAccessTokenCookie)
 	}
 
-	// Desktop device tokens are restricted to this personal surface. The only write
-	// operation changes the group of a user-owned key through a dedicated handler.
+	// Desktop sessions use restricted handlers for creation and group changes.
 	desktop := v1.Group("/desktop")
 	desktop.Use(desktopAuth.Authenticate())
 	desktop.Use(servermiddleware.BackendModeUserGuard(settingService))
@@ -344,6 +343,7 @@ func RegisterAuthRoutes(
 	{
 		desktop.GET("/profile", h.User.GetProfile)
 		desktop.GET("/keys", h.APIKey.List)
+		desktop.POST("/keys", h.APIKey.CreateDesktop)
 		desktop.GET("/keys/:id", h.APIKey.GetByID)
 		desktop.PUT("/keys/:id/group", h.APIKey.UpdateGroup)
 		desktop.GET("/groups/available", h.APIKey.GetAvailableGroups)
