@@ -865,6 +865,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		shadowCtx, restored := h.gatewayService.RestoreOpenAIReadableShadow(c.Request.Context(), c, body, sessionHash)
 		c.Request = c.Request.WithContext(shadowCtx)
 		body = restored
+		if isBareOpenAIResponsesPath(c) && !nativeV2 && previousResponseID == "" {
+			normalized, err := normalizeOpenAICustomToolResults(body)
+			if err != nil {
+				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+				return
+			}
+			body = normalized
+		}
 	}
 
 	setOpsRequestContext(c, reqModel, reqStream)
@@ -2245,6 +2253,75 @@ func (h *OpenAIGatewayHandler) ensureAnthropicErrorResponse(c *gin.Context, stre
 	}
 	h.anthropicStreamingAwareError(c, http.StatusBadGateway, "api_error", "Upstream request failed", streamStarted)
 	return true
+}
+
+// Match before Codex assigns distinct fc_ and ctc_ prefixes and removes orphan
+// outputs. Only a complete inline history can prove a result is missing.
+func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
+	if !bytes.Contains(body, []byte("custom_tool_call")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
+		return body, nil
+	}
+	root := rawJSONView(body)
+	if root.Get("conversation").Exists() || !root.Get("input").IsArray() {
+		return body, nil
+	}
+	items := root.Get("input").Array()
+	calls := make(map[string]int)
+	for i, item := range items {
+		switch item.Get("type").String() {
+		case "item_reference":
+			return body, nil
+		case "custom_tool_call":
+			id := item.Get("call_id")
+			if id.Type != gjson.String || strings.TrimSpace(id.String()) == "" {
+				return nil, fmt.Errorf("input[%d].custom_tool_call requires a call_id", i)
+			}
+			calls[id.String()] = i
+		}
+	}
+	if len(calls) == 0 {
+		return body, nil
+	}
+	paired := make(map[string]bool, len(calls))
+	var repaired bytes.Buffer
+	start := 0
+	for i, item := range items {
+		id := item.Get("call_id")
+		call, ok := calls[id.String()]
+		if !ok || id.Type != gjson.String || i == call {
+			continue
+		}
+		kind := item.Get("type")
+		if strings.HasSuffix(kind.String(), "_call") {
+			return nil, fmt.Errorf("input[%d].custom_tool_call requires a unique call_id", call)
+		}
+		if kind.String() != "custom_tool_call_output" && kind.String() != "function_call_output" {
+			continue
+		}
+		if i < call || paired[id.String()] || item.Get("output").Type == gjson.Null {
+			return nil, fmt.Errorf("input[%d].custom_tool_call requires exactly one subsequent output with the same call_id", call)
+		}
+		paired[id.String()] = true
+		if kind.String() == "function_call_output" {
+			// Only replace the type token. Preserve IDs, result bytes and schemas.
+			repaired.Write(body[start:kind.Index])
+			repaired.WriteString(`"custom_tool_call_output"`)
+			start = kind.Index + len(kind.Raw)
+		}
+	}
+	for id, i := range calls {
+		if !paired[id] {
+			return nil, fmt.Errorf("input[%d].custom_tool_call is missing its custom_tool_call_output. Include the existing result with the same call_id", i)
+		}
+	}
+	if start == 0 {
+		return body, nil
+	}
+	if !hasUniqueJSONMembers(body) {
+		return nil, errors.New("ambiguous custom_tool_call history")
+	}
+	repaired.Write(body[start:])
+	return repaired.Bytes(), nil
 }
 
 func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger) bool {
