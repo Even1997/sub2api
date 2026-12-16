@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -57,6 +58,7 @@ func normalizeSIWCBody(body []byte) ([]byte, error) {
 		payload["input"] = kept
 	}
 	if tools, ok := payload["tools"].([]any); ok {
+		const namespaceDescription = "Available client tools."
 		var local []any
 		grouped := make([]any, 0, len(tools))
 		for _, raw := range tools {
@@ -68,6 +70,9 @@ func normalizeSIWCBody(body []byte) ([]byte, error) {
 			case "function", "custom":
 				local = append(local, tool)
 			case "namespace":
+				if desc, ok := tool["description"].(string); tool["description"] == nil || (ok && strings.TrimSpace(desc) == "") {
+					tool["description"] = namespaceDescription
+				}
 				children, _ := tool["tools"].([]any)
 				for _, child := range children {
 					entry, ok := child.(map[string]any)
@@ -93,7 +98,7 @@ func normalizeSIWCBody(body []byte) ([]byte, error) {
 				}
 			}
 			if !merged {
-				grouped = append(grouped, map[string]any{"type": "namespace", "name": "functions", "tools": local})
+				grouped = append(grouped, map[string]any{"type": "namespace", "name": "functions", "description": namespaceDescription, "tools": local})
 			}
 		}
 		payload["tools"] = grouped

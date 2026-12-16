@@ -192,6 +192,33 @@ func TestSIWCBoundSessionCannotUseGenericExchange(t *testing.T) {
 	_, err = svc.oauth.ExchangeCode(context.Background(), &OpenAIExchangeCodeInput{SessionID: auth.SessionID, Code: "code", State: u.Query().Get("state")})
 	require.Error(t, err)
 }
+func TestSIWCNamespaceDescription(t *testing.T) {
+	for _, tc := range []struct {
+		name, tools, description string
+	}{
+		{"generated", `[{"type":"function","name":"local","description":"Do work"}]`, "Available client tools."},
+		{"merged", `[{"type":"namespace","name":"functions","tools":[]},{"type":"custom","name":"local","description":"Do work"}]`, "Available client tools."},
+		{"supplied", `[{"type":"namespace","name":"editor","description":"Edit files","tools":[{"type":"function","name":"local","description":"Do work"}]}]`, "Edit files"},
+		{"blank", `[{"type":"namespace","name":"editor","description":"  ","tools":[{"type":"custom","name":"local","description":"Do work"}]}]`, "Available client tools."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := normalizeSIWCBody([]byte(`{"tools":` + tc.tools + `}`))
+			require.NoError(t, err)
+			require.Len(t, gjson.GetBytes(body, "tools").Array(), 1)
+			require.Equal(t, tc.description, gjson.GetBytes(body, "tools.0.description").String())
+			require.Equal(t, "Do work", gjson.GetBytes(body, "tools.0.tools.0.description").String())
+			again, err := normalizeSIWCBody(body)
+			require.NoError(t, err)
+			require.JSONEq(t, string(body), string(again))
+		})
+	}
+	body, err := normalizeSIWCBody([]byte(`{"tools":[{"type":"web_search"},{"type":"function","name":"local"}]}`))
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(body, "tools.0.description").Exists())
+	require.NotEmpty(t, gjson.GetBytes(body, "tools.1.description").String())
+	require.False(t, gjson.GetBytes(body, "tools.1.tools.0.description").Exists())
+}
+
 func TestSIWCRequestUsesOfficialEndpointWithoutCodexSecrets(t *testing.T) {
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ctx.Request = httptest.NewRequest("POST", "/v1/responses", nil)
