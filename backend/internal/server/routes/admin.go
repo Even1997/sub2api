@@ -41,8 +41,6 @@ func RegisterAdminRoutes(
 	admin.Use(h.Admin.Account.ScopedAdminKeyAccounts)
 	registerQQBotAdminRoutes(admin, h)
 	if c := h.Campaign; c != nil {
-		admin.GET("/ranch", middleware.AdminOnly(), c.RanchAdmin)
-		admin.PUT("/ranch", middleware.AdminOnly(), c.RanchAdmin)
 		events := admin.Group("/campaigns")
 		events.GET("", c.Admin)
 		events.POST("", c.Save)

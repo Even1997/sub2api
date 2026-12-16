@@ -20,17 +20,10 @@
       </nav>
       <p v-if="error" role="alert" class="text-red-500">{{ error }}</p>
       <template v-if="tab !== 2">
-        <RouterLink v-if="tab === 0 && ranch" to="/ranch" class="card flex items-center justify-between gap-4 border-emerald-200 bg-emerald-50 p-5 text-emerald-950 hover:border-emerald-500 dark:bg-emerald-950 dark:text-emerald-100">
-          <div>
-            <strong class="text-lg">风屿牧场</strong>
-            <p class="mt-1">收获农产、出海建岛，用订单积分兑换好礼。</p>
-          </div>
-          <span class="btn btn-primary shrink-0">进入牧场</span>
-        </RouterLink>
         <div v-if="tab === 0 && spend.length" class="grid items-start gap-4 md:grid-cols-2">
           <SpendReward v-for="item in spend" :key="item.id" :offer="item" :cards="cards" :now="now" />
         </div>
-        <p v-if="!events.length && (tab || (!spend.length && !ranch)) && !busy && !error" class="card p-6">
+        <p v-if="!events.length && (tab || !spend.length) && !busy && !error" class="card p-6">
           暂无可参与的活动，已获卡券可在「我的卡包」使用。
         </p>
         <template v-if="event">
@@ -220,7 +213,7 @@
               :validity="c.ends_at ? '至 ' + dateTime(c.ends_at) : '激活截止 ' + dateTime(c.valid_until)"
               >{{ status(c) }}</ModelTicket
             >
-            <p class="break-words">{{ c.ranch ? '牧场兑换' : c.spend_id ? '消费奖励' : c.code || '管理员发放' }} · {{ c.note }}</p>
+            <p class="break-words">{{ c.spend_id ? '消费奖励' : c.code || '管理员发放' }} · {{ c.note }}</p>
             <p v-if="c.activated_at">生效时间：{{ dateTime(c.activated_at) }}</p>
             <p>
               已减免 {{ usd(c.used) }} <span v-if="c.cap"> / {{ usd(c.cap) }}</span>
@@ -274,8 +267,7 @@ const auth = useAuthStore()
 const spend = ref<SpendProgress[]>([])
 const events = ref<UserCampaign[]>([]),
   cards = ref<ModelCard[]>([])
-const ranch = ref(false)
-const tab = ref(new URLSearchParams(window.location.search).get('tab') === 'cards' ? 2 : 0),
+const tab = ref(0),
   id = ref(0),
   confirming = ref(0),
   busy = ref(false),
@@ -317,7 +309,6 @@ async function execute(action?: () => Promise<unknown>, message?: string) {
     offset = Date.parse(data.now) - Date.now()
     now.value = Date.now() + offset
     events.value = data.events
-    ranch.value = !!data.ranch
     cards.value = data.cards
     spend.value = data.spend ?? []
     if (!event.value) id.value = (events.value.find((a) => a.open) || events.value[0])?.id || 0
