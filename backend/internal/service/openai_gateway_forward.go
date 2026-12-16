@@ -765,6 +765,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
+	var inputBeforeCodex []any
 	if account.UsesOpenAICodexProtocol() {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
@@ -792,6 +793,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		promptOpts.PreserveToolCallIDs = compatMessagesBridge
 		promptOpts.PreserveReadableReplay = readableReplay || openAIAgentRecoveryPreservesHistory(ctx)
 		promptOpts.OmitPromotedSystemMessagesFromInput = omitPromotedSystemMessages
+		inputBeforeCodex, _ = decoded["input"].([]any)
 		codexResult := applyCodexOAuthTransformWithOptions(decoded, promptOpts)
 		if compatMessagesBridge {
 			ensureCodexOAuthInstructionsField(decoded)
@@ -974,7 +976,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if decoded["conversation"] == nil && firstNonEmptyString(decoded["previous_response_id"]) == "" &&
 			!isCompactRequest && !isOpenAINativeCompactionV2(c) && !promptOpts.PreserveReadableReplay {
 			input, _ := decoded["input"].([]any)
-			if err := validateCodexCustomToolPairs(input); err != nil {
+			if err := validateCodexCustomToolPairs(input, inputBeforeCodex, promptOpts.PreserveToolCallIDs); err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error(), "param": "input"}})
 				return nil, err
 			}

@@ -2266,9 +2266,13 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 		return body, nil
 	}
 	items := root.Get("input").Array()
-	calls := make(map[string]int)
+	type inlineCall struct {
+		index, outputs  int
+		hasCustomOutput bool
+	}
+	calls := make(map[string]inlineCall)
 	for i, item := range items {
-		switch item.Get("type").String() {
+		switch kind := item.Get("type").String(); kind {
 		case "item_reference":
 			return body, nil
 		case "custom_tool_call":
@@ -2279,19 +2283,28 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 			if id.Type != gjson.String || strings.TrimSpace(id.String()) == "" {
 				return nil, fmt.Errorf("input[%d].custom_tool_call requires a call_id", i)
 			}
-			calls[id.String()] = i
+			calls[id.String()] = inlineCall{index: i}
+		case "custom_tool_call_output", "function_call_output":
+			rawID := item.Get("call_id")
+			id := rawID.String()
+			if call, ok := calls[id]; ok && rawID.Type == gjson.String {
+				call.outputs++
+				call.hasCustomOutput = call.hasCustomOutput || kind == "custom_tool_call_output"
+				calls[id] = call
+			}
 		}
 	}
 	if len(calls) == 0 {
 		return body, nil
 	}
-	paired := make(map[string]string, len(calls))
+	seen := make(map[string]bool)
 	otherResults := make(map[string]bool)
 	var repaired bytes.Buffer
 	start := 0
 	for i, item := range items {
 		id := item.Get("call_id")
-		call, ok := calls[id.String()]
+		pair, ok := calls[id.String()]
+		call := pair.index
 		if id.Type != gjson.String || (ok && i == call) {
 			continue
 		}
@@ -2314,18 +2327,17 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 		if item.Get("output").Type == gjson.Null {
 			return nil, fmt.Errorf("input[%d] requires a non-null output for custom_tool_call at input[%d]", i, call)
 		}
-		if first, seen := paired[id.String()]; seen {
-			// Drop only an exact replay. Never choose between distinct results
-			// or merge IDs that collide after Codex normalization.
-			if first != item.Raw {
-				return nil, fmt.Errorf("input[%d] conflicts with a previous output for custom_tool_call at input[%d]", i, call)
+		if pair.outputs > 1 {
+			// Prefer the native result over a mislabeled copy in either order.
+			// Otherwise keep distinct results in order and drop only exact replays.
+			if (pair.hasCustomOutput && kind.String() == "function_call_output") || seen[item.Raw] {
+				prev := items[i-1]
+				repaired.Write(body[start : prev.Index+len(prev.Raw)])
+				start = item.Index + len(item.Raw)
+				continue
 			}
-			prev := items[i-1]
-			repaired.Write(body[start : prev.Index+len(prev.Raw)])
-			start = item.Index + len(item.Raw)
-			continue
+			seen[item.Raw] = true
 		}
-		paired[id.String()] = item.Raw
 		if kind.String() == "function_call_output" {
 			// Only replace the type token. Preserve IDs, result bytes and schemas.
 			repaired.Write(body[start:kind.Index])
@@ -2333,11 +2345,11 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 			start = kind.Index + len(kind.Raw)
 		}
 	}
-	for id, i := range calls {
+	for id, call := range calls {
 		// An alias may be a valid pair on Codex. The adapter checks uniqueness
 		// and ordering on the final IDs before it removes orphan outputs.
-		if paired[id] == "" && !otherResults[service.CodexCustomToolCallID(id)] {
-			return nil, fmt.Errorf("input[%d].custom_tool_call is missing its custom_tool_call_output. Include the existing result with the same call_id", i)
+		if call.outputs == 0 && !otherResults[service.CodexCustomToolCallID(id)] {
+			return nil, fmt.Errorf("input[%d].custom_tool_call is missing its custom_tool_call_output. Include the existing result with the same call_id", call.index)
 		}
 	}
 	if start == 0 {

@@ -46,6 +46,8 @@ func TestResponsesCustomToolResults(t *testing.T) {
 	const call = `{"type":"custom_tool_call","name":"editor","call_id":"ctc_private","input":"edit"}`
 	const result = `{"type":"custom_tool_call_output","call_id":"ctc_private","output":"saved"}`
 	const legacy = `{"type":"function_call_output","call_id":"ctc_private","output":"saved"}`
+	failed := strings.Replace(result, "saved", "failed", 1)
+	reordered := `{"output":"saved","type":"custom_tool_call_output","call_id":"ctc_private"}`
 	alias := strings.Replace(call, "ctc_private", "call_private", 1)
 	long := strings.Repeat("x", 70)
 	for _, tc := range []struct {
@@ -55,14 +57,19 @@ func TestResponsesCustomToolResults(t *testing.T) {
 		{"complete", call + "," + result, true},
 		{"identical_replay", call + "," + result + ", " + result + "," + result, true},
 		{"legacy_replay", call + "," + legacy + "," + legacy, true},
-		{"different_output", call + "," + result + "," + strings.Replace(result, "saved", "failed", 1), false},
-		{"different_metadata", call + "," + result + "," + strings.Replace(result, "}", `,"id":"new"}`, 1), false},
+		{"different_output", call + "," + result + "," + failed, true},
+		{"different_metadata", call + "," + result + "," + strings.Replace(result, "}", `,"id":"new"}`, 1), true},
+		{"different_order", call + "," + result + "," + reordered, true},
+		{"interleaved_replays", call + "," + result + "," + failed + "," + failed + "," + result, true},
+		{"mixed", call + "," + result + "," + legacy, true},
+		{"mixed_legacy_first", call + "," + legacy + "," + result, true},
 		{"missing_output_field", call + `,{"type":"custom_tool_call_output","call_id":"ctc_private"}`, false},
 		{"mistyped_result", call + "," + legacy, true},
 		{"codex_alias", alias + "," + strings.Replace(result, "ctc_private", "fc_private", 1), true},
 		{"long_alias", strings.Replace(alias, "private", long, 1) + "," + strings.Replace(result, "ctc_private", "fc_"+long, 1), true},
 		{"item_id_fallback", strings.Replace(call, `"call_id"`, `"id"`, 1) + "," + result, true},
 		{"duplicate_after_rewrite", alias + "," + strings.Replace(legacy, "ctc_private", "call_private", 1) + "," + result, false},
+		{"duplicate_after_rewrite_with_space", strings.ReplaceAll(alias+","+strings.Replace(legacy, "ctc_private", "call_private", 1)+","+result, "private", "private "), false},
 		{"colliding_pairs", alias + "," + strings.Replace(result, "ctc_private", "call_private", 1) + "," + call + "," + result, false},
 		{"independent_function", call + `,{"type":"function_call","call_id":"call_private","name":"other","arguments":"{}"},{"type":"function_call_output","call_id":"call_private","output":"other"},` + result, true},
 		{"missing", call, false},
@@ -71,7 +78,6 @@ func TestResponsesCustomToolResults(t *testing.T) {
 		{"missing_id", `{"type":"custom_tool_call","input":"edit"}`, false},
 		{"null", call + `,{"type":"custom_tool_call_output","call_id":"ctc_private","output":null}`, false},
 		{"other_call", call + `,{"type":"custom_tool_call_output","call_id":"different","output":"saved"}`, false},
-		{"ambiguous", call + "," + result + "," + legacy, false},
 		{"conflicting_call", call + `,{"type":"function_call","call_id":"ctc_private","name":"other","arguments":"{}"},` + legacy, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -86,8 +92,6 @@ func TestResponsesCustomToolResults(t *testing.T) {
 				require.Contains(t, rec.Body.String(), "custom_tool_call")
 				require.NotContains(t, rec.Body.String(), "ctc_private")
 				switch tc.name {
-				case "different_output", "different_metadata":
-					require.Contains(t, rec.Body.String(), "conflicts")
 				case "out_of_order":
 					require.Contains(t, rec.Body.String(), "must follow")
 				case "null", "missing_output_field":
@@ -105,7 +109,19 @@ func TestResponsesCustomToolResults(t *testing.T) {
 				require.Equal(t, "custom_tool_call_output", items[3].Get("type").String())
 				return
 			}
-			require.Len(t, items, 2)
+			switch tc.name {
+			case "different_output", "different_metadata", "different_order", "interleaved_replays":
+				require.Len(t, items, 3)
+				require.Equal(t, "custom_tool_call_output", items[2].Get("type").String())
+				require.Equal(t, items[0].Get("call_id").String(), items[2].Get("call_id").String())
+				want := "saved"
+				if tc.name == "different_output" || tc.name == "interleaved_replays" {
+					want = "failed"
+				}
+				require.Equal(t, want, items[2].Get("output").String())
+			default:
+				require.Len(t, items, 2)
+			}
 			require.NotEmpty(t, items[0].Get("call_id").String())
 			require.Equal(t, "custom_tool_call_output", items[1].Get("type").String())
 			require.Equal(t, items[0].Get("call_id").String(), items[1].Get("call_id").String())

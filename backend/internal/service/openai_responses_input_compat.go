@@ -12,7 +12,7 @@ const openAIResponsesInputTextMaxChars = 10000000
 
 // Only the Codex adapter rewrites call IDs. Distinct IDs can collapse after
 // prefix normalization or shortening, so validate before orphan cleanup.
-func validateCodexCustomToolPairs(input []any) error {
+func validateCodexCustomToolPairs(input, original []any, preserveIDs bool) error {
 	var calls map[string]int
 	for i, raw := range input {
 		item, _ := raw.(map[string]any)
@@ -36,6 +36,7 @@ func validateCodexCustomToolPairs(input []any) error {
 	if len(calls) == 0 {
 		return nil
 	}
+	var repeated map[string]string
 	for i, raw := range input {
 		item, _ := raw.(map[string]any)
 		if item["type"] != "custom_tool_call_output" {
@@ -43,10 +44,37 @@ func validateCodexCustomToolPairs(input []any) error {
 		}
 		id, _ := item["call_id"].(string)
 		if call, ok := calls[id]; ok {
-			if call < 0 || call >= i || item["output"] == nil {
+			if call >= i || item["output"] == nil {
 				return fmt.Errorf("input[%d].custom_tool_call_output must follow a unique matching call", i)
 			}
+			if call < 0 {
+				if repeated == nil {
+					repeated = make(map[string]string)
+				}
+				repeated[id] = ""
+			}
 			calls[id] = -1
+		}
+	}
+	// Multiple results for one original ID are valid here. Never combine
+	// different IDs that happen to share a Codex prefix or shortened ID.
+	if len(repeated) > 0 {
+		for i, raw := range original {
+			item, _ := raw.(map[string]any)
+			if item["type"] != "custom_tool_call_output" {
+				continue
+			}
+			id, _ := item["call_id"].(string)
+			if strings.TrimSpace(id) == "" {
+				id, _ = item["id"].(string)
+			}
+			normalized := normalizeCodexFilterCallID("custom_tool_call_output", id, preserveIDs)
+			if first, ok := repeated[normalized]; ok {
+				if first != "" && first != id {
+					return fmt.Errorf("input[%d].custom_tool_call_output has a duplicate call_id after normalization", i)
+				}
+				repeated[normalized] = id
+			}
 		}
 	}
 	for _, i := range calls {
