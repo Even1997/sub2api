@@ -1,5 +1,16 @@
 package service
 
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+)
+
 // Minted only by the HTTP bridge from its reconstructed current-turn input,
 // before request builders. It is neither a retry grant nor portable ownership.
 type openAIWSPlaintextProjectionKey struct{}
@@ -7,6 +18,107 @@ type openAIWSPlaintextProjectionKey struct{}
 // The previous accepted input ends before the assistant's delivered output.
 // Only the live OAuth bridge can establish this boundary for its next turn.
 type openAIWSOAuthPriorInputKey struct{}
+
+type openAIWSOAuthPrior struct {
+	inputCount int
+	delivered  []json.RawMessage
+}
+
+// Derive the same representation from the original frame and the ingress
+// payload. Never infer a call from the result itself or from the final request.
+func normalizeOpenAIWSOAuthInput(body []byte, delivered []json.RawMessage) ([]byte, error) {
+	input := parseRawJSONView(body).Get("input")
+	if input.Type == gjson.String {
+		return sjson.SetRawBytes(body, "input", []byte(`[{"type":"message","role":"user","content":`+input.Raw+`}]`))
+	}
+	if !input.IsArray() || (!strings.Contains(input.Raw, "function_call_output") && !jsonfast.HasASCIIIdentUnicodeEscape(body)) {
+		return body, nil
+	}
+	custom := make(map[string]bool)
+	for _, raw := range delivered {
+		item := parseRawJSONView(raw)
+		if item.Get("type").String() == "custom_tool_call" {
+			custom[item.Get("call_id").String()] = true
+		}
+	}
+	var repaired bytes.Buffer
+	start := 0
+	for _, item := range input.Array() {
+		id := item.Get("call_id")
+		if id.Type != gjson.String || strings.TrimSpace(id.String()) == "" {
+			continue
+		}
+		kind := item.Get("type")
+		switch kind.String() {
+		case "custom_tool_call":
+			custom[id.String()] = true
+		case "function_call_output":
+			if !custom[id.String()] {
+				continue
+			}
+			repaired.Write(body[start:kind.Index])
+			repaired.WriteString(`"custom_tool_call_output"`)
+			start = kind.Index + len(kind.Raw)
+		}
+	}
+	if start == 0 {
+		return body, nil
+	}
+	if !jsonfast.HasUniqueKeys(body, 10000) {
+		return nil, errors.New("ambiguous custom_tool_call history")
+	}
+	repaired.Write(body[start:])
+	fixed, _, err := sanitizeOpenAIResponsesInputItemIDs(repaired.Bytes())
+	return fixed, err
+}
+
+// Search and MCP outputs have no function fingerprint. Match them exclusively
+// to calls in the previous response delivered on this live bridge.
+func (p openAIWSOAuthPrior) matchesToolResults(history []gjson.Result) bool {
+	end := p.inputCount + len(p.delivered)
+	if p.inputCount < 0 || end > len(history) {
+		return false
+	}
+	pending := make(map[string]string)
+	for _, item := range history[p.inputCount:end] {
+		kind := item.Get("type").String()
+		if kind != "tool_search_call" && kind != "mcp_tool_call" {
+			continue
+		}
+		id := item.Get("call_id")
+		if id.Type != gjson.String || strings.TrimSpace(id.String()) == "" || pending[id.String()] != "" {
+			return false
+		}
+		if status := item.Get("status"); status.Exists() && status.String() != "completed" {
+			return false
+		}
+		if kind == "tool_search_call" {
+			pending[id.String()] = "tool_search_output"
+		} else {
+			pending[id.String()] = "mcp_tool_call_output"
+		}
+	}
+	for _, item := range history[end:] {
+		switch kind := item.Get("type").String(); kind {
+		case "tool_search_call", "mcp_tool_call", "function_call", "custom_tool_call":
+			return false
+		case "tool_search_output", "mcp_tool_call_output":
+			id := item.Get("call_id")
+			if id.Type != gjson.String || pending[id.String()] != kind {
+				return false
+			}
+			if status := item.Get("status"); status.Exists() && status.String() != "completed" {
+				return false
+			}
+			if (kind == "tool_search_output" && !item.Get("tools").IsArray()) ||
+				(kind == "mcp_tool_call_output" && item.Get("output").Type == gjson.Null) {
+				return false
+			}
+			delete(pending, id.String())
+		}
+	}
+	return len(pending) == 0
+}
 
 type openAIWSPlaintextProjection struct {
 	anchor                                       openAIWSBridgeResponseAnchor

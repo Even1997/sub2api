@@ -1460,6 +1460,21 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					}
 				}
 			}
+			prior := openAIWSOAuthPrior{inputCount: acceptedInputCount}
+			hasPrior := preserveOAuthOutput && currentBridgePayload.previousResponseID != "" &&
+				acceptedInputCount >= 0 && acceptedInputCount <= len(bridgeReplayInput) && bridgeReplayInputExists
+			if hasPrior {
+				prior.delivered = bridgeReplayInput[acceptedInputCount:]
+			}
+			if preserveOAuthOutput && s.settingService != nil && s.settingService.IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx) &&
+				gjson.GetBytes(currentBridgePayload.clientPayloadRaw, "store").Type == gjson.False &&
+				len(openAIAgentRecoveryItemDigests(currentBridgePayload.clientPayloadRaw)) == 0 {
+				fixed, fixErr := normalizeOpenAIWSOAuthInput(currentBridgePayload.payloadRaw, prior.delivered)
+				if fixErr != nil {
+					return openAIAgentRecoveryError("wire_changed")
+				}
+				currentBridgePayload.payloadRaw, currentBridgePayload.payloadBytes = fixed, len(fixed)
+			}
 			bridgePayloadRaw := currentBridgePayload.payloadRaw
 			bridgePayloadBytes := currentBridgePayload.payloadBytes
 			toolOutputCoverage := AnalyzeToolCallOutputContextCoverageBytes(currentBridgePayload.payloadRaw)
@@ -1535,9 +1550,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			bridgeCtx := context.WithValue(ctx, openAIWSAgentSourceKey{}, currentBridgePayload.clientPayloadRaw)
 			// Replay sanitization can remove a call whose result never arrived.
 			// Authorize the projection only if the entire delivered prefix survived.
-			if preserveOAuthOutput && currentBridgePayload.previousResponseID != "" && acceptedInputCount >= 0 &&
-				bridgeReplayInputExists && openAIWSRawItemsHasPrefix(turnReplayInput, bridgeReplayInput) {
-				bridgeCtx = context.WithValue(bridgeCtx, openAIWSOAuthPriorInputKey{}, acceptedInputCount)
+			if hasPrior && openAIWSRawItemsHasPrefix(turnReplayInput, bridgeReplayInput) {
+				bridgeCtx = context.WithValue(bridgeCtx, openAIWSOAuthPriorInputKey{}, prior)
 			}
 			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(
 				context.WithValue(bridgeCtx, openAIWSQueueArrivalKey{}, turnArrivedAt),

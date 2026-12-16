@@ -2262,7 +2262,7 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 		return body, nil
 	}
 	root := rawJSONView(body)
-	if root.Get("conversation").Exists() || !root.Get("input").IsArray() {
+	if root.Get("conversation").Type != gjson.Null || !root.Get("input").IsArray() {
 		return body, nil
 	}
 	items := root.Get("input").Array()
@@ -2273,6 +2273,9 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 			return body, nil
 		case "custom_tool_call":
 			id := item.Get("call_id")
+			if id.Type == gjson.Null || (id.Type == gjson.String && strings.TrimSpace(id.String()) == "") {
+				id = item.Get("id")
+			}
 			if id.Type != gjson.String || strings.TrimSpace(id.String()) == "" {
 				return nil, fmt.Errorf("input[%d].custom_tool_call requires a call_id", i)
 			}
@@ -2283,15 +2286,22 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 		return body, nil
 	}
 	paired := make(map[string]bool, len(calls))
+	otherResults := make(map[string]bool)
 	var repaired bytes.Buffer
 	start := 0
 	for i, item := range items {
 		id := item.Get("call_id")
 		call, ok := calls[id.String()]
-		if !ok || id.Type != gjson.String || i == call {
+		if id.Type != gjson.String || (ok && i == call) {
 			continue
 		}
 		kind := item.Get("type")
+		if !ok {
+			if kind.String() == "custom_tool_call_output" && item.Get("output").Type != gjson.Null {
+				otherResults[service.CodexCustomToolCallID(id.String())] = true
+			}
+			continue
+		}
 		if strings.HasSuffix(kind.String(), "_call") {
 			return nil, fmt.Errorf("input[%d].custom_tool_call requires a unique call_id", call)
 		}
@@ -2310,7 +2320,9 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 		}
 	}
 	for id, i := range calls {
-		if !paired[id] {
+		// An alias may be a valid pair on Codex. The adapter checks uniqueness
+		// and ordering on the final IDs before it removes orphan outputs.
+		if !paired[id] && !otherResults[service.CodexCustomToolCallID(id)] {
 			return nil, fmt.Errorf("input[%d].custom_tool_call is missing its custom_tool_call_output. Include the existing result with the same call_id", i)
 		}
 	}

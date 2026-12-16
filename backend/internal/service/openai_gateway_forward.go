@@ -971,6 +971,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
+		if decoded["conversation"] == nil && firstNonEmptyString(decoded["previous_response_id"]) == "" &&
+			!isCompactRequest && !isOpenAINativeCompactionV2(c) && !promptOpts.PreserveReadableReplay {
+			input, _ := decoded["input"].([]any)
+			if err := validateCodexCustomToolPairs(input); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error(), "param": "input"}})
+				return nil, err
+			}
+		}
 		if input, ok := decoded["input"].([]any); ok && sanitizeOpenAIResponsesOrphanToolOutputs(
 			decoded,
 			input,

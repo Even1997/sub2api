@@ -378,11 +378,11 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 		if account.IsOpenAIOAuth() {
 			// Earlier client-supplied pairs are already part of the same accepted
 			// input. Only calls after that prefix must have been issued here.
-			n, verified := req.Context().Value(openAIWSOAuthPriorInputKey{}).(int)
-			if !verified || n < 0 || n > len(history) {
+			prior, verified := req.Context().Value(openAIWSOAuthPriorInputKey{}).(openAIWSOAuthPrior)
+			if !verified || !prior.matchesToolResults(history) {
 				return openAIWSWireRefusal(ctx, "ws_projection_integrity", source, payload)
 			}
-			history = history[n:]
+			history = history[prior.inputCount:]
 		}
 		for _, item := range history {
 			kind := item.Get("type").String()

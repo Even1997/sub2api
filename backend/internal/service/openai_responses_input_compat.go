@@ -2,12 +2,60 @@ package service
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 )
 
 const openAIResponsesInputTextMaxChars = 10000000
+
+// Only the Codex adapter rewrites call IDs. Distinct IDs can collapse after
+// prefix normalization or shortening, so validate before orphan cleanup.
+func validateCodexCustomToolPairs(input []any) error {
+	var calls map[string]int
+	for i, raw := range input {
+		item, _ := raw.(map[string]any)
+		switch item["type"] {
+		case "item_reference":
+			return nil
+		case "custom_tool_call":
+			id, _ := item["call_id"].(string)
+			if strings.TrimSpace(id) == "" {
+				return fmt.Errorf("input[%d].custom_tool_call requires a call_id", i)
+			}
+			if calls == nil {
+				calls = make(map[string]int)
+			}
+			if _, exists := calls[id]; exists {
+				return fmt.Errorf("input[%d].custom_tool_call has a duplicate call_id after normalization", i)
+			}
+			calls[id] = i
+		}
+	}
+	if len(calls) == 0 {
+		return nil
+	}
+	for i, raw := range input {
+		item, _ := raw.(map[string]any)
+		if item["type"] != "custom_tool_call_output" {
+			continue
+		}
+		id, _ := item["call_id"].(string)
+		if call, ok := calls[id]; ok {
+			if call < 0 || call >= i || item["output"] == nil {
+				return fmt.Errorf("input[%d].custom_tool_call_output must follow a unique matching call", i)
+			}
+			calls[id] = -1
+		}
+	}
+	for _, i := range calls {
+		if i >= 0 {
+			return fmt.Errorf("input[%d].custom_tool_call is missing its custom_tool_call_output", i)
+		}
+	}
+	return nil
+}
 
 // Only reject the expensive decode when all recognized output types contain
 // the common marker. If a future type does not, preserve the full path.

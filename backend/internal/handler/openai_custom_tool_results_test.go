@@ -19,6 +19,10 @@ func TestCustomToolResultBoundaries(t *testing.T) {
 	got, err := normalizeOpenAICustomToolResults([]byte(raw))
 	require.NoError(t, err)
 	require.Equal(t, strings.ReplaceAll(raw, "function_call_output", "custom_tool_call_output"), string(got))
+	withNull := `{"conversation":null,"input":[` + pair + `]}`
+	got, err = normalizeOpenAICustomToolResults([]byte(withNull))
+	require.NoError(t, err)
+	require.Equal(t, strings.Replace(withNull, "function_call_output", "custom_tool_call_output", 1), string(got))
 	for _, untouched := range []string{
 		`{"input":[{"type":"function_call","call_id":"c1"},` + old + `]}`,
 		`{"input":[` + call + `,{"type":"item_reference","id":"fc_previous"}]}`,
@@ -35,12 +39,20 @@ func TestResponsesCustomToolResults(t *testing.T) {
 	const call = `{"type":"custom_tool_call","name":"editor","call_id":"ctc_private","input":"edit"}`
 	const result = `{"type":"custom_tool_call_output","call_id":"ctc_private","output":"saved"}`
 	const legacy = `{"type":"function_call_output","call_id":"ctc_private","output":"saved"}`
+	alias := strings.Replace(call, "ctc_private", "call_private", 1)
+	long := strings.Repeat("x", 70)
 	for _, tc := range []struct {
 		name, input string
 		valid       bool
 	}{
 		{"complete", call + "," + result, true},
 		{"mistyped_result", call + "," + legacy, true},
+		{"codex_alias", alias + "," + strings.Replace(result, "ctc_private", "fc_private", 1), true},
+		{"long_alias", strings.Replace(alias, "private", long, 1) + "," + strings.Replace(result, "ctc_private", "fc_"+long, 1), true},
+		{"item_id_fallback", strings.Replace(call, `"call_id"`, `"id"`, 1) + "," + result, true},
+		{"duplicate_after_rewrite", alias + "," + strings.Replace(legacy, "ctc_private", "call_private", 1) + "," + result, false},
+		{"colliding_pairs", alias + "," + strings.Replace(result, "ctc_private", "call_private", 1) + "," + call + "," + result, false},
+		{"independent_function", call + `,{"type":"function_call","call_id":"call_private","name":"other","arguments":"{}"},{"type":"function_call_output","call_id":"call_private","output":"other"},` + result, true},
 		{"missing", call, false},
 		{"out_of_order", result + "," + call, false},
 		{"duplicate_call", call + "," + call + "," + legacy, false},
@@ -66,7 +78,15 @@ func TestResponsesCustomToolResults(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			require.Len(t, bodies, 1)
 			items := gjson.GetBytes(bodies[0], "input").Array()
+			if tc.name == "independent_function" {
+				require.Len(t, items, 4)
+				require.Equal(t, "function_call_output", items[2].Get("type").String())
+				require.Equal(t, "fc_private", items[2].Get("call_id").String())
+				require.Equal(t, "custom_tool_call_output", items[3].Get("type").String())
+				return
+			}
 			require.Len(t, items, 2)
+			require.NotEmpty(t, items[0].Get("call_id").String())
 			require.Equal(t, "custom_tool_call_output", items[1].Get("type").String())
 			require.Equal(t, items[0].Get("call_id").String(), items[1].Get("call_id").String())
 			require.Equal(t, "saved", items[1].Get("output").String())

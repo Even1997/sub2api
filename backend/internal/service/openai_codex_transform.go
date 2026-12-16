@@ -123,6 +123,12 @@ func normalizeCodexCallID(id string) string {
 	return normalizeCodexCallIDForItemType("function_call", id)
 }
 
+// CodexCustomToolCallID resolves legacy aliases using the same rules as the
+// outbound Codex adapter. Native Responses routes keep the caller's IDs.
+func CodexCustomToolCallID(id string) string {
+	return normalizeCodexCallIDForItemType("custom_tool_call", id)
+}
+
 func normalizeCodexCallIDForItemType(itemType, id string) string {
 	prefix := openAIResponsesToolCallIDPrefix(itemType) + "_"
 	candidate := id

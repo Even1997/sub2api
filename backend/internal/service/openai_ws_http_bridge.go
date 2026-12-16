@@ -592,21 +592,26 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	// store=false cannot carry a provider-side response pointer over HTTP.
 	// The ingress has reconstructed this same bridge's history; retain an immutable
 	// proof before request construction, rather than trusting final wire bytes.
-	_, oauthReplay := ctx.Value(openAIWSOAuthPriorInputKey{}).(int)
+	prior, oauthReplay := ctx.Value(openAIWSOAuthPriorInputKey{}).(openAIWSOAuthPrior)
 	if (account.IsOpenAIApiKey() || oauthReplay) && openAIWSPlaintextBridgeAccount(account) &&
 		s.settingService != nil && s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
 		source, _ := ctx.Value(openAIWSAgentSourceKey{}).([]byte)
 		previous := gjson.GetBytes(source, "previous_response_id").String()
-		// The ingress has already stripped invalid item IDs. Derive that one
-		// permitted normalization from the original frame, never from final wire.
+		// Independently reproduce permitted changes from the original frame.
 		normalizedSource, _, normalizationErr := sanitizeOpenAIResponsesInputItemIDs(source)
-		originalInput, historyInput := parseRawJSONView(source).Get("input"), parseRawJSONView(payload).Get("input")
+		if oauthReplay && normalizationErr == nil {
+			normalizedSource, normalizationErr = normalizeOpenAIWSOAuthInput(normalizedSource, prior.delivered)
+		}
+		originalInput, historyInput := parseRawJSONView(normalizedSource).Get("input"), parseRawJSONView(payload).Get("input")
 		if previous != "" && gjson.GetBytes(payload, "previous_response_id").String() == previous &&
 			gjson.GetBytes(source, "store").Type == gjson.False && !gjson.GetBytes(body, "previous_response_id").Exists() &&
 			len(openAIAgentRecoveryItemDigests(source)) == 0 && len(openAIAgentRecoveryItemDigests(payload)) == 0 &&
-			originalInput.IsArray() && historyInput.IsArray() && len(historyInput.Array()) >= len(originalInput.Array()) {
+			originalInput.IsArray() && historyInput.IsArray() {
 			current := originalInput.Array()
 			history := historyInput.Array()
+			if len(history) < len(current) {
+				return nil, openAIAgentRecoveryError("wire_changed")
+			}
 			var tail []json.RawMessage
 			for _, item := range history[len(history)-len(current):] {
 				tail = append(tail, json.RawMessage(item.Raw))
