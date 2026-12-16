@@ -40,6 +40,11 @@ func openAIConnectionCapabilityFromContext(ctx context.Context) (string, bool) {
 // Responses-family requirement it applies the same connection predicate as
 // prepareAuthConnection; every other account and capability is unchanged.
 func (a *Account) supportsOpenAIEndpointCapabilityForRequest(ctx context.Context, capability OpenAIEndpointCapability) bool {
+	// Both schedulers must reject SIWC before honoring a sticky account or
+	// taking a slot. Its Responses endpoint cannot resume Codex agent state.
+	if a.IsSIWCEnabled() && ctx != nil && (ctx.Value(openAIMultiAgentContextKey{}) == true || openAIAgentRecoveryBound(ctx)) {
+		return false
+	}
 	if a.HasManagedOpenAIConnections() && a.AuthConnectionID == "" {
 		switch capability {
 		case OpenAIEndpointCapabilityChatCompletions, OpenAIEndpointCapabilityResponses, OpenAIEndpointCapabilityResponsesCompact:

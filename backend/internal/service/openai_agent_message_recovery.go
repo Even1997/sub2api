@@ -30,6 +30,7 @@ import (
 const openAIAgentRecoveryMaxEntries = 65536
 
 type openAIAgentRecoveryContextKey struct{}
+type openAIMultiAgentContextKey struct{}
 
 type openAIAgentRecoveryBinding struct {
 	accountID  int64
@@ -165,10 +166,15 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 	request.disallowLearning = isOpenAIResponsesCompactPath(c) || request.nativeCompaction
 	request.disableOwnerBinding = !request.disallowLearning && request.previousResponseID == "" &&
 		(s == nil || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx))
+	// A readable rebuild can remove the last agent_message and clear parent
+	// affinity. Keep the original transport requirement through selection.
+	hasAgentMessageHint := bytes.Contains(body, []byte("agent_message")) || jsonfast.HasASCIIIdentUnicodeEscape(body)
+	if IsCodexSubagentRequest(c, body) || (hasAgentMessageHint && hasOpenAIAgentInput(body)) {
+		ctx = context.WithValue(ctx, openAIMultiAgentContextKey{}, true)
+	}
 	if s == nil || keyID <= 0 || sessionHash == "" || model == "" {
 		return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 	}
-	hasAgentMessageHint := bytes.Contains(body, []byte("agent_message")) || jsonfast.HasASCIIIdentUnicodeEscape(body)
 	if hasAgentMessageHint && (!utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body)) {
 		request.conflict = true
 		request.diagnostics.subreason = "input_invalid"
@@ -280,6 +286,14 @@ func (r *openAIAgentRecoveryRequest) completedOwnerUnchanged(key [32]byte, actua
 	}
 	expected, known := r.completedOwners[key]
 	return known && found && actual.pending == "" && !actual.failed && !actual.conflicted && sameOpenAIAgentRecoveryRoute(expected, actual)
+}
+
+func hasOpenAIAgentInput(body []byte) bool {
+	input := openAIRequestPayloadView(body).Get("input")
+	if input.IsObject() {
+		return input.Get("type").String() == "agent_message"
+	}
+	return input.IsArray() && input.Get(`#(type=="agent_message")`).Exists()
 }
 
 func openAIAgentRecoveryFromContext(ctx context.Context) *openAIAgentRecoveryRequest {

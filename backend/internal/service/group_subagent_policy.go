@@ -1,8 +1,10 @@
 package service
 
 import (
+	"bytes"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -25,9 +27,12 @@ func IsCodexSubagentRequest(c *gin.Context, body []byte) bool {
 			}
 		}
 	}
+	if !bytes.Contains(body, []byte("client_metadata")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
+		return false
+	}
 	// Inspect both envelope and payload so empty outer metadata cannot hide a
 	// marker in the nested response.create shape (or the reverse).
-	for _, view := range []gjson.Result{gjson.ParseBytes(body), openAIRequestPayloadView(body)} {
+	for _, view := range []gjson.Result{parseRawJSONView(body), openAIRequestPayloadView(body)} {
 		metadata := view.Get("client_metadata")
 		for _, key := range []string{openAISubagentHeader, codexParentThreadIDHeader} {
 			if value := metadata.Get(key); value.Type == gjson.String && strings.TrimSpace(value.String()) != "" {

@@ -7,10 +7,34 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestSIWCResponsesAgentUsesCodex(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"subagent", `{"model":"gpt-6-astra","client_metadata":{"x-openai-subagent":"worker"},"input":"continue"}`},
+		{"continuation", `{"model":"gpt-6-astra","input":[{"type":"agent_message","encrypted_content":"opaque"},{"role":"user","content":"continue"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newAstraProCapturedUpstream(astra200())
+			settings := service.NewSettingService(&omit409SettingsRepo{enabled: true}, nil)
+			h := newOpenAIResponsesFailoverTestHandlerWithSettings(t, upstream, 2, settings, func(accounts []service.Account) {
+				accounts[0].Extra = map[string]any{service.OpenAISIWCEnabledKey: true}
+			})
+			c, rec := newAstraProFailoverContext(t, tc.body)
+			c.Request.Header.Set("session_id", "agent-session")
+			h.Responses(c)
+			urls, ids, bodies := upstream.snapshot()
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, []int64{2}, ids)
+			require.Equal(t, []string{astraProCodexURL}, urls)
+			require.Contains(t, string(bodies[0]), "continue")
+		})
+	}
+}
 
 func TestIssue715HTTPExplicitRejectionCanMoveIntactToolResult(t *testing.T) {
 	gin.SetMode(gin.TestMode)
