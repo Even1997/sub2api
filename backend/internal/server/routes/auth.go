@@ -348,7 +348,14 @@ func RegisterAuthRoutes(
 		desktop.PUT("/keys/:id/group", h.APIKey.UpdateGroup)
 		desktop.GET("/groups/available", h.APIKey.GetAvailableGroups)
 		desktop.GET("/subscriptions/summary", h.Subscription.GetSummary)
-		desktop.GET("/channel-monitors", h.ChannelMonitor.List)
+		desktop.GET("/channel-monitors", panelRateLimiter.Heavy(), func(c *gin.Context) {
+			runtime := settingService.GetChannelMonitorRuntime(c.Request.Context())
+			if runtime.V3Active() {
+				h.ChannelMonitorV3.DesktopList(c)
+				return
+			}
+			h.ChannelMonitor.List(c)
+		})
 		desktop.DELETE("/session", desktopAuth.Revoke)
 
 		usage := desktop.Group("/usage")

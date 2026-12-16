@@ -242,3 +242,46 @@ func TestChannelMonitorV3StatusMarksProbedSlotsWithoutVolumesForUsers(t *testing
 	h.Status(c)
 	require.Contains(t, recorder.Body.String(), `"probes":1`)
 }
+
+func TestDesktopMonitorV3UsesDeviceScopeAndLegacyStatuses(t *testing.T) {
+	h, access := monitorV3HandlerFixture()
+	for _, role := range []string{service.RoleUser, service.RoleAdmin} {
+		c, recorder := monitorV3Request("/api/v1/desktop/channel-monitors", role, "")
+		h.DesktopList(c)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var envelope struct {
+			Data struct {
+				Mode  string
+				Items []map[string]any
+			}
+		}
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &envelope))
+		require.Equal(t, "v3", envelope.Data.Mode)
+		require.Len(t, envelope.Data.Items, 1)
+		item := envelope.Data.Items[0]
+		require.Equal(t, "Mine", item["name"])
+		require.Equal(t, "failed", item["primary_status"])
+		require.NotContains(t, item, "requests")
+		require.NotContains(t, item, "group_id")
+		require.NotContains(t, item, "cells")
+	}
+	access.err = errors.New("group lookup failed")
+	c, recorder := monitorV3Request("/api/v1/desktop/channel-monitors", service.RoleUser, "")
+	h.DesktopList(c)
+	require.Equal(t, http.StatusInternalServerError, recorder.Code)
+}
+
+func TestDesktopMonitorV3FeaturedAndAvailability(t *testing.T) {
+	rate := 98.5
+	line := service.ChannelMonitorV3ComponentStatus{ID: 1, Models: []string{"a", "b"}, Availability: &rate}
+	page := &service.ChannelMonitorV3Status{Featured: &line, AvailabilityRange: "24h",
+		Categories: []service.ChannelMonitorV3CategoryStatus{{Name: "Test", Components: []service.ChannelMonitorV3ComponentStatus{line, {ID: 2, Name: "Other"}}}}}
+	items := desktopMonitorItems(page)
+	require.Len(t, items, 2)
+	require.Equal(t, "a · b", items[0]["primary_model"])
+	require.Equal(t, &rate, items[0]["availability"])
+	require.Nil(t, items[0]["availability_7d"])
+	require.Equal(t, "Other", items[1]["name"])
+	page.Categories = nil
+	require.Len(t, desktopMonitorItems(page), 1)
+}

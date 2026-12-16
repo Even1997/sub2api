@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -38,6 +39,10 @@ func (h *ChannelMonitorV3Handler) viewer(c *gin.Context) (service.ChannelMonitor
 	if channelMonitorV2IsAdmin(c) {
 		return service.ChannelMonitorV3Viewer{Admin: true}, true
 	}
+	return h.userViewer(c)
+}
+
+func (h *ChannelMonitorV3Handler) userViewer(c *gin.Context) (service.ChannelMonitorV3Viewer, bool) {
 	subject, ok := middleware.GetAuthSubjectFromContext(c)
 	if !ok || subject.UserID <= 0 {
 		response.Unauthorized(c, "user not found in context")
@@ -61,6 +66,60 @@ func (h *ChannelMonitorV3Handler) viewer(c *gin.Context) (service.ChannelMonitor
 		return service.ChannelMonitorV3Viewer{}, false
 	}
 	return viewer, true
+}
+
+// DesktopList keeps the existing desktop wire format. Device sessions always
+// use group visibility, even when paired by an administrator.
+func (h *ChannelMonitorV3Handler) DesktopList(c *gin.Context) {
+	viewer, ok := h.userViewer(c)
+	if !ok {
+		return
+	}
+	page, err := h.service.Status(c.Request.Context(), viewer, nil)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"mode": "v3", "availability_range": page.AvailabilityRange, "items": desktopMonitorItems(page)})
+}
+
+func desktopMonitorItems(page *service.ChannelMonitorV3Status) []gin.H {
+	items := make([]gin.H, 0)
+	add := func(category string, line service.ChannelMonitorV3ComponentStatus) {
+		model := line.Model
+		if len(line.Models) > 0 {
+			model = strings.Join(line.Models, " · ")
+		}
+		if model == "" {
+			model = "全部模型"
+		}
+		status := line.Status
+		if status == service.ChannelMonitorV3StatusDown {
+			status = "failed"
+		}
+		// A traffic slot's first-token time is not a probe latency. Only
+		// return the legacy seven-day rate when that is the configured range.
+		item := gin.H{
+			"id": line.ID, "name": line.Name, "group_name": category, "provider": category,
+			"primary_model": model, "primary_status": status, "primary_latency_ms": nil,
+			"availability": line.Availability, "availability_7d": nil, "timeline": []channelMonitorUserTimelinePoint{},
+		}
+		if page.AvailabilityRange == "7d" {
+			item["availability_7d"] = line.Availability
+		}
+		items = append(items, item)
+	}
+	if page.Featured != nil {
+		add("推荐", *page.Featured)
+	}
+	for _, category := range page.Categories {
+		for _, line := range category.Components {
+			if page.Featured == nil || line.ID != page.Featured.ID {
+				add(category.Name, line)
+			}
+		}
+	}
+	return items
 }
 
 // Status serves the status page; end (unix seconds) pages back to an older window.
