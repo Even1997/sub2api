@@ -844,6 +844,9 @@ func stripOpenAILegacyResponsesBeta(headers http.Header) {
 }
 
 func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, responseBody []byte) bool {
+	if statusCode == http.StatusBadRequest && account.IsSIWCEnabled() && isSIWCUsageLimit(responseBody) {
+		return true
+	}
 	if isSIWCEligibilityRejection(account, statusCode, responseBody) {
 		return false
 	}
@@ -1043,7 +1046,11 @@ func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 	requestBody []byte,
 	responseBody []byte,
 ) error {
-	if isSIWCEligibilityRejection(account, resp.StatusCode, responseBody) {
+	statusCode := resp.StatusCode
+	if statusCode == http.StatusBadRequest && account.IsSIWCEnabled() && isSIWCUsageLimit(responseBody) {
+		statusCode = http.StatusTooManyRequests
+	}
+	if isSIWCEligibilityRejection(account, statusCode, responseBody) {
 		return writeSIWCEligibilityRejection(c, account, resp)
 	}
 	body := s.redactAgentIdentitySensitiveBody(ctx, account, responseBody)
@@ -1058,18 +1065,18 @@ func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 		}
 		upstreamDetail = truncateString(string(body), maxBytes)
 	}
-	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
-	logOpenAIInstructionsRequiredDebug(ctx, c, account, resp.StatusCode, upstreamMsg, requestBody, body)
+	setOpsUpstreamError(c, statusCode, upstreamMsg, upstreamDetail)
+	logOpenAIInstructionsRequiredDebug(ctx, c, account, statusCode, upstreamMsg, requestBody, body)
 	reqModel, _, _ := extractOpenAIRequestMetaFromBody(requestBody)
 	canonicalModel := canonicalOpenAIAccountSchedulingModel(account, reqModel)
-	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, canonicalModel)
+	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, resp.Header, body, canonicalModel)
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		ProxyID:              opsUpstreamProxyID(account),
 		ProxyName:            opsUpstreamProxyName(account),
 		Platform:             account.Platform,
 		AccountID:            account.ID,
 		AccountName:          account.Name,
-		UpstreamStatusCode:   resp.StatusCode,
+		UpstreamStatusCode:   statusCode,
 		UpstreamRequestID:    resp.Header.Get("x-request-id"),
 		Passthrough:          true,
 		Kind:                 "failover",
@@ -1079,12 +1086,12 @@ func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 	})
 	return s.newOpenAIAccountFailoverError(
 		account,
-		resp.StatusCode,
+		statusCode,
 		resp.Header,
 		body,
 		upstreamMsg,
 		shouldDisable,
-		!shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+		!shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode),
 	)
 }
 
@@ -1999,7 +2006,7 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffectsWithC
 			model = firstNonEmpty(gjson.GetBytes(payload, "model").String(), gjson.GetBytes(payload, "response.model").String())
 		}
 		accountHeaders := headers
-		if statusCode == http.StatusTooManyRequests {
+		if statusCode == http.StatusTooManyRequests && !account.IsSIWCEnabled() {
 			ctx = context.WithValue(ctx, openAI429WeeklyHeadersKey{}, headers)
 			// 普通模型的流式 429 不能继承外层 HTTP 200 的全局 quota 快照；
 			// 只有 OAuth/SetupToken 的 Spark 配额 429 才需要保留 headers 读取明确的 5h/7d reset。
@@ -2291,6 +2298,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	responseID := ""
 	ttftMode := s.openAITTFTMode(ctx)
 	firstResponseEnabled := s.settingService.IsStreamFirstResponseEnabled(ctx)
+	// SIWC sends response.created before rejecting an exhausted subscription.
+	// Keep measuring first response, but stage preamble until actual output.
+	commitFirstResponse := firstResponseEnabled && !account.IsSIWCEnabled()
 	firstResponseMs := upstreamResponseElapsedMs(startTime)
 	reportedFirstTokenMs := func() *int {
 		return reportedOpenAIFirstTokenMs(firstResponseEnabled, ttftMode, firstResponseMs, firstTokenMs)
@@ -2580,7 +2590,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				}
 				// 首条过载或中转并发拒绝不是已经提交的输出，仍可进入重试判断；
 				// 已经刷出的前序事件仍然不能重放。
-				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted) || (firstResponseEnabled && firstTokenMs != nil)
+				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted) || (commitFirstResponse && firstTokenMs != nil)
 				if !hadFirstResponse && (isOpenAIUpstreamCapacityShedEvent(dataBytes) ||
 					isOpenAIFirstResponseQuotaRejection(account, dataBytes) ||
 					isOpenAIRelayFirstResponseConcurrency(account, dataBytes)) {
@@ -2668,7 +2678,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 			if earlyPluginEvents && !forceFlushFailedEvent {
 				lineStartsClientOutput = len(metricPayload) > 0 && openAIStreamDataStartsClientOutput(string(metricPayload), metricType)
 			}
-			lineStartsClientOutput = lineStartsClientOutput || (firstResponseEnabled && !clientOutputStarted && isStreamFirstResponse(trimmedData, eventType))
+			lineStartsClientOutput = lineStartsClientOutput || (commitFirstResponse && !clientOutputStarted && isStreamFirstResponse(trimmedData, eventType))
 			if lineStartsClientOutput {
 				documentScanner.firstOutputDeadline = time.Time{}
 				stopKeepalive()
@@ -2677,7 +2687,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				semanticOutputSeen = true
 				budgetProgressPending = true
 			}
-			lineStartsClientOutput = lineStartsClientOutput || (firstResponseEnabled && !clientOutputStarted && isStreamFirstResponse(trimmedData, eventType))
+			lineStartsClientOutput = lineStartsClientOutput || (commitFirstResponse && !clientOutputStarted && isStreamFirstResponse(trimmedData, eventType))
 			// OpenAI Responses streams that terminate with an empty
 			// response.completed (no output, no usage, no error, nothing sent
 			// to the client) are silent upstream refusals: fail over instead of

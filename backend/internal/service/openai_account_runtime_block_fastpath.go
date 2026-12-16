@@ -153,8 +153,11 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		}
 		return false
 	}
-	// SIWC has independent credentials and limits. Never revoke or relogin the primary Codex grant on its errors.
+	// SIWC shares the quota window, but its errors must never revoke or relogin the Codex grant.
 	if account.IsSIWCEnabled() && account.AuthConnectionID == "" {
+		if statusCode == http.StatusTooManyRequests {
+			s.coolDownSIWC(ctx, account, headers, responseBody)
+		}
 		return false
 	}
 	if s != nil {

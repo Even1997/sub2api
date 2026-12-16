@@ -479,6 +479,9 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	shouldDisable bool,
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
+	if statusCode == http.StatusTooManyRequests && account.IsSIWCEnabled() && account.AuthConnectionID == "" {
+		return s.openAIUpstreamFailoverError(statusCode, responseHeaders, responseBody, upstreamMsg, false)
+	}
 	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, shouldDisable, classificationHeaders, responseBody)
 	failoverErr := s.openAIUpstreamFailoverError(
 		statusCode,
@@ -580,7 +583,7 @@ func isOpenAIAccountQuotaExhausted(statusCode int, headers http.Header, body []b
 		return false
 	}
 	disposition, _ := classifyOpenAIOAuth429(headers, body)
-	return disposition != openAIOAuth429Transient
+	return disposition != openAIOAuth429Transient || isSIWCUsageLimit(body)
 }
 
 func hasOpenAIAccountQuotaCode(body []byte) bool {

@@ -1,13 +1,71 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
+
+const siwcUsageLimitCode = "subscription_sharing_usage_limit_exceeded"
+
+// Only structured errors qualify. A response can echo arbitrary instructions.
+func isSIWCUsageLimit(body []byte) bool {
+	return openAIStreamFailedEventErrorCode(body) == siwcUsageLimitCode ||
+		(gjson.GetBytes(body, "type").String() == "error" && gjson.GetBytes(body, "code").String() == siwcUsageLimitCode)
+}
+
+func (s *OpenAIGatewayService) coolDownSIWC(ctx context.Context, a *Account, headers http.Header, body []byte) {
+	if s == nil {
+		return
+	}
+	now := time.Now()
+	until := now.Add(openAIOAuth429FallbackCooldown)
+	quota := isSIWCUsageLimit(body)
+	detail := gjson.GetBytes(body, "response.error")
+	if !detail.IsObject() {
+		detail = gjson.GetBytes(body, "error")
+	}
+	if reset := time.Unix(detail.Get("resets_at").Int(), 0); reset.After(now) {
+		until = reset
+	} else if seconds := detail.Get("resets_in_seconds").Int(); seconds > 0 && seconds <= int64((7*24*time.Hour)/time.Second) {
+		until = now.Add(time.Duration(seconds) * time.Second)
+	} else if retry := parseRetryAfterResetTime(headers, now); retry != nil && retry.After(now) {
+		until = *retry
+	} else if quota {
+		// Use the current shared 5h boundary, not five more hours on every hit.
+		until = now.Add(5 * time.Hour)
+		if reset, ok := openAICodexWindowResetAt(a.Extra, "5h"); ok && reset.After(now) && reset.Before(until) {
+			until = reset
+		}
+	}
+	s.BlockAccountScheduling(a, until, "429")
+	if s.accountRepo == nil {
+		return
+	}
+	stateCtx, cancel := openAIAccountStateContext(ctx)
+	defer cancel()
+	// Concurrent responses must not shorten an existing (e.g. weekly) limit.
+	var err error
+	if repo, ok := s.accountRepo.(interface {
+		SetRateLimitedIfLater(context.Context, int64, time.Time) error
+	}); ok {
+		err = repo.SetRateLimitedIfLater(stateCtx, a.ID, until)
+	} else {
+		err = s.accountRepo.SetRateLimited(stateCtx, a.ID, until)
+	}
+	if err != nil {
+		slog.Warn("siwc_cooldown_failed", "account_id", a.ID, "error", err)
+	} else if quota {
+		slog.Info("siwc_shared_quota_exhausted", "account_id", a.ID, "reset_at", until)
+	}
+}
 
 const siwcNotEligibleCode = "subscription_sharing_user_not_eligible"
 const siwcNotEligibleMessage = "ChatGPT plan usage is unavailable for the selected user, workspace, or policy. Review SIWC eligibility before trying again."
