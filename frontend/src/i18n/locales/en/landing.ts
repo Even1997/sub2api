@@ -234,6 +234,17 @@ export default {
 
   // Desktop companion download page
   desktop: {
+    connectSubtitle: 'Connect Codex and track your balance and service availability.',
+    connectDescription: 'Choose a metered group and API key, review the model and reasoning level, then back up your settings and launch Codex in one step.',
+    connectNote: '0.2.8 preview · Manual installation. Quit the previous assistant from the system tray or menu bar before upgrading.',
+    preview: 'Service status preview with sample data',
+    downloadTest: 'Download preview',
+    checksums: 'File checksums',
+    windowsNotice: 'Unsigned build. 360 quarantined version 0.2.6. The cause is still under review. If you see a security warning, stop installation and keep the file quarantined.',
+    macNotice: 'Apple silicon only. This build has an ad hoc signature and has not been notarized by Apple. macOS may block it.',
+    alertsDetail: 'Set alerts for low balances and daily spending.',
+    monitor: 'Service status',
+    monitorDetail: 'Check 24-hour availability and recent service history. The active view refreshes about once a minute.',
     title: 'Xiaoyang Desktop',
     subtitle: 'Bring balance alerts and setup tools to your desktop on Windows and macOS.',
     description: 'Xiaoyang stays nearby, alerts you when balance is low, and helps connect a site, choose a group, and verify your app configuration.',

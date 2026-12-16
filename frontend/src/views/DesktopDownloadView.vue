@@ -29,11 +29,11 @@
       class="mx-auto max-w-[1180px] text-slate-950 dark:text-white"
       :class="isAuthenticated ? 'py-2 sm:py-4' : 'px-4 py-10 sm:px-6 sm:py-14'"
     >
-      <section class="grid items-center gap-10 lg:grid-cols-[1fr_360px] lg:gap-16">
+      <section class="grid items-center gap-10 lg:grid-cols-[1fr_420px] lg:gap-16">
         <div>
           <div class="mb-5 inline-flex items-center gap-2 rounded-lg border border-primary-200 bg-primary-50 px-3 py-1.5 text-xs font-semibold text-primary-700 dark:border-primary-900/60 dark:bg-primary-950/40 dark:text-primary-300">
             <Icon name="download" size="sm" />
-            sub2api desktop
+            {{ nativeRelease ? 'Connect · 0.2.8' : 'sub2api desktop' }}
           </div>
           <h1
             class="max-w-2xl font-bold leading-tight text-slate-950 dark:text-white"
@@ -42,10 +42,10 @@
             {{ t('desktop.title') }}
           </h1>
           <p class="mt-5 max-w-2xl text-xl font-medium leading-8 text-slate-600 dark:text-dark-300">
-            {{ t('desktop.subtitle') }}
+            {{ t(nativeRelease ? 'desktop.connectSubtitle' : 'desktop.subtitle') }}
           </p>
           <p class="mt-3 max-w-2xl text-base leading-7 text-slate-500 dark:text-dark-400">
-            {{ t('desktop.description') }}
+            {{ t(nativeRelease ? 'desktop.connectDescription' : 'desktop.description') }}
           </p>
 
           <div class="mt-8 flex flex-wrap items-center gap-3">
@@ -61,11 +61,12 @@
 
           <p class="mt-5 flex max-w-xl items-start gap-2 text-xs leading-5 text-slate-500 dark:text-dark-400">
             <Icon name="infoCircle" size="sm" class="mt-0.5 shrink-0 text-slate-400" />
-            <span>{{ t('desktop.releaseNote') }}</span>
+            <span>{{ t(nativeRelease ? 'desktop.connectNote' : 'desktop.releaseNote') }}</span>
           </p>
         </div>
 
-        <div class="relative flex min-h-[300px] items-end justify-center overflow-hidden rounded-2xl border border-primary-100 bg-primary-50/70 px-8 pt-8 dark:border-primary-900/50 dark:bg-primary-950/30">
+        <img v-if="nativeRelease" :src="preview" :alt="t('desktop.preview')" class="w-full rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-dark-700" />
+        <div v-else class="relative flex min-h-[300px] items-end justify-center overflow-hidden rounded-2xl border border-primary-100 bg-primary-50/70 px-8 pt-8 dark:border-primary-900/50 dark:bg-primary-950/30">
           <div class="absolute left-6 top-6 h-2 w-2 rounded-full bg-primary-300 dark:bg-primary-700" aria-hidden="true"></div>
           <div class="absolute right-10 top-14 h-3 w-3 rounded-full bg-amber-300 dark:bg-amber-700" aria-hidden="true"></div>
           <img src="/illustrations/xiaoyang-desktop.png" alt="小羊咩咩" class="relative z-10 w-64 max-w-full object-contain drop-shadow-[0_18px_20px_rgba(15,23,42,0.12)]" />
@@ -78,7 +79,7 @@
           <h2 class="mt-2 text-2xl font-bold text-slate-950 dark:text-white">{{ t('desktop.latestRelease') }}</h2>
         </div>
 
-        <div class="mt-6 grid gap-3 md:grid-cols-3">
+        <div class="mt-6 grid gap-3" :class="downloadOptions.length === 2 ? 'md:grid-cols-2' : 'md:grid-cols-3'">
           <article
             v-for="option in downloadOptions"
             :key="option.key"
@@ -92,12 +93,14 @@
             </div>
             <h3 class="mt-5 text-base font-semibold text-slate-900 dark:text-white">{{ t(option.titleKey) }}</h3>
             <p class="mt-1 text-sm text-slate-500 dark:text-dark-400">{{ t(option.detailKey) }}</p>
+            <p v-if="option.notice" class="my-3 text-sm leading-6 text-amber-800 dark:text-amber-300">{{ t(option.notice) }}</p>
             <a :href="option.url" class="mt-auto inline-flex h-11 items-center gap-1.5 text-sm font-semibold text-primary-600 hover:text-primary-700 dark:text-primary-300 dark:hover:text-primary-200" :data-testid="`desktop-download-${option.key}`">
               <Icon name="download" size="sm" />
-              {{ t('desktop.latestRelease') }}
+              {{ option.notice ? t('desktop.downloadTest') : t('desktop.latestRelease') }}
             </a>
           </article>
         </div>
+        <a v-if="nativeRelease" :href="releaseBase + '/SHA256SUMS.txt'" class="mt-4 inline-flex text-sm text-primary-600 hover:underline dark:text-primary-300">SHA-256 · {{ t('desktop.checksums') }}</a>
       </section>
 
       <section class="mt-14 grid gap-3 border-t border-slate-200/80 pt-10 sm:grid-cols-2 lg:grid-cols-4 dark:border-dark-800">
@@ -124,6 +127,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore, useAuthStore } from '@/stores'
 import LocaleSwitcher from '@/components/common/LocaleSwitcher.vue'
 import Icon from '@/components/icons/Icon.vue'
+import preview from '@/assets/connect-028.webp'
 import { sanitizeUrl } from '@/utils/url'
 
 const AppLayout = defineAsyncComponent(() => import('@/components/layout/AppLayout.vue').then((module) => module.default))
@@ -138,8 +142,12 @@ const isAuthenticated = computed(() => authStore.isAuthenticated)
 const dashboardPath = computed(() => (authStore.isAdmin ? '/admin/dashboard' : '/dashboard'))
 const currentYear = new Date().getFullYear()
 
-function envUrl(name: string): string {
-  const value = import.meta.env[name]
+const releaseBase = 'https://downloads.xymm.win/xiaoyang/connect/0.2.8'
+const nativeRelease = ['xymm.win', 'ai.xymm.win'].includes(window.location.hostname)
+  && !import.meta.env.VITE_DESKTOP_WINDOWS_URL && !import.meta.env.VITE_DESKTOP_MAC_ARM_URL && !import.meta.env.VITE_DESKTOP_MAC_INTEL_URL
+
+function envUrl(name: string, filename = ''): string {
+  const value = import.meta.env[name] || (nativeRelease && filename ? releaseBase + '/' + filename : '')
   return typeof value === 'string' ? sanitizeUrl(value) : ''
 }
 
@@ -151,7 +159,8 @@ const downloadOptions = computed(() =>
       detailKey: 'desktop.windowsDetail',
       archKey: 'desktop.windowsArch',
       icon: 'terminal' as const,
-      url: envUrl('VITE_DESKTOP_WINDOWS_URL')
+      notice: nativeRelease ? 'desktop.windowsNotice' : '',
+      url: envUrl('VITE_DESKTOP_WINDOWS_URL', 'xiaoyang-connect-0.2.8-windows-x64-setup.exe')
     },
     {
       key: 'mac-arm',
@@ -159,7 +168,8 @@ const downloadOptions = computed(() =>
       detailKey: 'desktop.macArmDetail',
       archKey: 'desktop.macArmArch',
       icon: 'cpu' as const,
-      url: envUrl('VITE_DESKTOP_MAC_ARM_URL')
+      notice: nativeRelease ? 'desktop.macNotice' : '',
+      url: envUrl('VITE_DESKTOP_MAC_ARM_URL', 'xiaoyang-connect-0.2.8-arm64.dmg')
     },
     {
       key: 'mac-intel',
@@ -167,16 +177,17 @@ const downloadOptions = computed(() =>
       detailKey: 'desktop.macIntelDetail',
       archKey: 'desktop.macIntelArch',
       icon: 'server' as const,
+      notice: '',
       url: envUrl('VITE_DESKTOP_MAC_INTEL_URL')
     }
   ].filter((option) => option.url !== '')
 )
 
 const features = [
-  { icon: 'bell' as const, titleKey: 'desktop.features.balance', detailKey: 'desktop.features.balanceDetail' },
+  { icon: 'bell' as const, titleKey: 'desktop.features.balance', detailKey: nativeRelease ? 'desktop.alertsDetail' : 'desktop.features.balanceDetail' },
   { icon: 'sync' as const, titleKey: 'desktop.features.setup', detailKey: 'desktop.features.setupDetail' },
   { icon: 'shield' as const, titleKey: 'desktop.features.secure', detailKey: 'desktop.features.secureDetail' },
-  { icon: 'cloud' as const, titleKey: 'desktop.features.update', detailKey: 'desktop.features.updateDetail' }
+  { icon: 'cloud' as const, titleKey: nativeRelease ? 'desktop.monitor' : 'desktop.features.update', detailKey: nativeRelease ? 'desktop.monitorDetail' : 'desktop.features.updateDetail' }
 ]
 
 onMounted(() => {

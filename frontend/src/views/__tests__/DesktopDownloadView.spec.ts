@@ -33,6 +33,7 @@ vi.mock('@/components/icons/Icon.vue', () => ({
 
 describe('DesktopDownloadView', () => {
   beforeEach(() => {
+    vi.unstubAllGlobals()
     vi.unstubAllEnvs()
     mocks.appStore.fetchPublicSettings.mockReset()
     mocks.authStore.isAuthenticated = false
@@ -79,6 +80,19 @@ describe('DesktopDownloadView', () => {
     expect(wrapper.findAll('[data-testid^="desktop-download-"]').every(link => link.attributes('target') === undefined)).toBe(true)
     expect(wrapper.text()).toContain('desktop.macArmArch')
     expect(wrapper.html()).not.toContain('xymm.win')
+  })
+
+  it.each(['xymm.win', 'ai.xymm.win'])('publishes the two verified Connect assets on %s', (hostname) => {
+    vi.stubGlobal('location', new URL('https://' + hostname + '/desktop'))
+    const wrapper = mountView()
+    const base = 'https://downloads.xymm.win/xiaoyang/connect/0.2.8'
+    expect(wrapper.get('[data-testid="desktop-download-windows"]').attributes('href')).toBe(base + '/xiaoyang-connect-0.2.8-windows-x64-setup.exe')
+    expect(wrapper.get('[data-testid="desktop-download-mac-arm"]').attributes('href')).toBe(base + '/xiaoyang-connect-0.2.8-arm64.dmg')
+    expect(wrapper.find('[data-testid="desktop-download-mac-intel"]').exists()).toBe(false)
+    expect(wrapper.html()).toContain(base + '/SHA256SUMS.txt')
+    expect(wrapper.text()).toContain('desktop.windowsNotice')
+    expect(wrapper.text()).toContain('desktop.macNotice')
+    expect(wrapper.html()).not.toContain('/updates/')
   })
 
   it('keeps authenticated users inside the application layout', async () => {

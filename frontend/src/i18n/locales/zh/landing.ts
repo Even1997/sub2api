@@ -234,6 +234,17 @@ export default {
 
   // Desktop companion download page
   desktop: {
+    connectSubtitle: '用一个助手连接 Codex，随时查看余额和线路状态。',
+    connectDescription: '选择按量分组和 API Key，核对模型与推理强度，点击「一键配置」即可备份设置并启动 Codex。',
+    connectNote: '0.2.8 测试版 · 手动安装。更新前请先从系统托盘或菜单栏退出旧版助手。',
+    preview: '线路状态预览，使用示例数据',
+    downloadTest: '下载测试版',
+    checksums: '安装包校验值',
+    windowsNotice: '此版本未签名。360 曾隔离旧版 0.2.6，原因仍在核查。如遇安全告警，请停止安装并保留隔离。',
+    macNotice: '仅支持 Apple 芯片。此版本使用临时签名，未经 Apple 公证，系统可能阻止打开。',
+    alertsDetail: '可自定义余额与每日消费提醒。',
+    monitor: '线路监控',
+    monitorDetail: '查看近 24 小时可用率和分时状态，前台约每分钟同步。',
     title: '小羊咩咩桌面端',
     subtitle: '把余额提醒和站点配置带到桌面上。支持 Windows 与 macOS。',
     description: '小羊咩咩会常驻桌面，在余额低于阈值时提醒你，并可协助完成站点连接、分组选择和应用配置。',
