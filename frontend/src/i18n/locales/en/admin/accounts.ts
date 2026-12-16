@@ -1084,7 +1084,7 @@ export default {
             failed: 'Re-login failed'
           },
           retired: 'Account retired',
-          retiredDetail: 'The upstream account was deleted or deactivated. This is not an ordinary re-login failure.'
+          manualVerification: 'Use the authorization flow below to complete verification on OpenAI’s official page. Retrying in the background cannot complete this step.'
         },
         manualBps: {
           title: 'BPS account authorization',

@@ -53,7 +53,7 @@ class CodexDiagnosticTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '^invalid_protocol_diagnostic$'):
                 adapter.read_protocol_diagnostic(file, 7)
 
-    def run_worker(self, *, exit_code=1, diagnostic=True, payload=None):
+    def run_worker(self, *, exit_code=1, diagnostic=True, payload=None, setup_error=None):
         api = SimpleNamespace(config=SimpleNamespace(tosub2_root=Path('synthetic-runtime')),
                               progress=Mock(), credentials=Mock(return_value={'status': 'succeeded'}))
         claim = dict(task_id=7, account_id=42, oauth_profile='codex', credential_mode='password_totp',
@@ -69,11 +69,13 @@ class CodexDiagnosticTests(unittest.TestCase):
                 Path(command[command.index('--sub2api-out') + 1]).write_text(json.dumps(payload))
             return SimpleNamespace(returncode=exit_code, stdout='synthetic-private', stderr='synthetic-private')
         with patch.object(Path, 'is_file', return_value=True), patch.object(worker.shutil, 'which', return_value='node'), patch.object(
-            adapter, 'prepare_codex_runtime', return_value=Path('synthetic-runner.mjs')
-        ), patch.object(worker.subprocess, 'run', side_effect=run):
+            adapter, 'prepare_codex_runtime', return_value=Path('synthetic-runner.mjs'), side_effect=setup_error
+        ), patch.object(worker.subprocess, 'run', side_effect=run) as runner:
             try:
                 worker.process_password_claim(api, claim)
             except worker.WorkerError as exc:
+                if setup_error:
+                    runner.assert_not_called()
                 return api, str(exc)
         return api, None
 
@@ -87,9 +89,14 @@ class CodexDiagnosticTests(unittest.TestCase):
         self.assertNotIn('synthetic', error)
         api.credentials.assert_not_called()
 
-    def test_missing_side_channel_preserves_old_failure_and_complete_output_contract(self):
+    def test_unsupported_runtime_reports_an_actionable_failure_without_starting_the_runner(self):
+        api, error = self.run_worker(setup_error=ValueError('unsupported synthetic-private runtime'))
+        self.assertEqual(error, 'local_protocol_failed stage=starting reason=runtime_error elapsed_ms=0 exit=1')
+        api.credentials.assert_not_called()
+
+    def test_missing_side_channel_keeps_a_safe_exit_code_and_complete_output_contract(self):
         api, error = self.run_worker(diagnostic=False)
-        self.assertEqual(error, 'password/TOTP protocol failed (exit 1)')
+        self.assertRegex(error, r'^local_protocol_failed stage=starting reason=process_failed elapsed_ms=[0-9]+ exit=1$')
         api.credentials.assert_not_called()
         credentials = {k: 'synthetic-private' for k in ('access_token', 'refresh_token', 'id_token')}
         api, error = self.run_worker(exit_code=0, diagnostic=False, payload={'accounts': [{'credentials': credentials}]})

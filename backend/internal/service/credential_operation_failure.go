@@ -298,5 +298,9 @@ func reauthOperationFailure(record *OpenAIOAuthReauthTaskRecord, diagnostic *Rea
 			}
 		}
 	}
-	return credentialOperationFailure(code, stage, record.FinishedAt)
+	failure := credentialOperationFailure(code, stage, record.FinishedAt)
+	if diagnostic != nil && diagnostic.Engine == "" && diagnostic.Reason == "runtime_error" {
+		failure.Code, failure.Category, failure.Action = "runtime_error", "runtime_error", "check_worker"
+	}
+	return failure
 }

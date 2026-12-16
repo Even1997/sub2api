@@ -7,6 +7,7 @@ import type { AccountPerformance, PerformanceConfig, PerformanceEvent } from '@/
 import { apiClient, buildApiUrl } from '../client'
 import { ADMIN_UI_REQUEST_HEADER } from '../adminUIRequest'
 import type { CodexHarvestRuntime } from './codexHarvest'
+import type { TokenGuardV2Task } from './accountTokenGuardV2'
 import type {
   Account,
   AccountListItem,
@@ -475,7 +476,7 @@ export type OpenAIOAuthReauthTaskStatus =
   | 'succeeded'
   | 'failed'
 
-export interface OpenAIOAuthReauthTask {
+export interface OpenAIOAuthReauthTask extends Pick<TokenGuardV2Task, 'failure'> {
   id: number
   account_id: number
   status: OpenAIOAuthReauthTaskStatus | string

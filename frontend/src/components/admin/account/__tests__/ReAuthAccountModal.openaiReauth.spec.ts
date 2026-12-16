@@ -25,6 +25,15 @@ describe('ReAuthAccountModal OpenAI protocol re-login', () => {
     expect(source).toContain('onBeforeUnmount(stopOpenAIReauthPolling)')
   })
 
+  it('directs verification failures to the existing official authorization flow', () => {
+    const diagnostic = source.indexOf('<CredentialOperationFailure :failure="openaiReauthFailure"')
+    const guidance = source.indexOf("t('admin.accounts.openai.reauth.manualVerification')")
+    expect(diagnostic).toBeGreaterThan(-1)
+    expect(guidance).toBeGreaterThan(diagnostic)
+    expect(source.indexOf('<OAuthAuthorizationFlow')).toBeGreaterThan(guidance)
+    expect(source).not.toContain('openaiReauthErrorText')
+  })
+
   it('keeps the automatic flow protocol-only', () => {
     expect(source).not.toMatch(/Roxy|Selenium|Playwright|WebDriver/)
   })

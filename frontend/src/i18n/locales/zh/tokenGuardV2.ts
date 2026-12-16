@@ -31,6 +31,7 @@ export default {
     "timeout": "请求超时",
     "transport_error": "网络连接异常",
     "service_error": "上游服务异常",
+    "runtime_error": "重登 Worker 运行异常",
     "unknown": "未知异常，原因未确认"
   },
   "actions": {
@@ -41,6 +42,7 @@ export default {
     "complete_verification": "请人工完成官方验证，并检查 MFA / 验证码配置。",
     "review_authorization": "请人工检查官方授权或安全验证要求。",
     "check_service_later": "请检查网络或服务可用性，稍后按既有策略重试。",
+    "check_worker": "请检查重登 Worker 的运行环境和部署日志。",
     "review_diagnostics": "请查看本次安全阶段和短码，人工确认原因。"
   }
 },

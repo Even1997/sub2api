@@ -98,15 +98,20 @@ export function observeProtocolResponse(result, fallback = 'protocol_error') {
   }
 }
 
+const transportCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT',
+  'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET']);
+
 function reasonFor(error, stage) {
   try {
     if (reasons.has(error?.message)) return error.message;
     const text = typeof error?.message === 'string' ? error.message : '';
     if (text.startsWith('TOTP_REJECTED:')) return 'totp_rejected';
     if (text.startsWith('TOTP_FACTOR_') || text === 'TOTP_VERIFICATION_UNCONFIRMED') return 'interaction_required';
-    if (text.startsWith('PROXY_RISK_CONTROL: ')) return 'security_check';
+    if (text.startsWith('PROXY_RISK_CONTROL: ') ||
+        (stage === 'starting' && /^代理检测失败：HTTP [1-5][0-9]{2}，返回安全校验页面$/.test(text))) return 'security_check';
+    if (text.startsWith('PROXY_CONNECTION_RETRY: ')) return 'transport_error';
     if (/^(?:CODEX_AUTH_LOGIN_REQUIRED|SESSION_SELECTION_INVALID):/.test(text)) return 'session_unavailable';
-    if (['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT'].includes(error?.code) || ['fetch failed', 'timed out'].includes(text)) return 'transport_error';
+    if (transportCodes.has(error?.code) || transportCodes.has(error?.cause?.code) || ['fetch failed', 'timed out'].includes(text)) return 'transport_error';
     if (['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND', 'ENOENT'].includes(error?.code)) return 'runtime_error';
     if (stage === 'token_exchange') return 'token_exchange_failed';
   } catch { /* Even a hostile exception getter cannot enter the channel. */ }

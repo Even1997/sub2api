@@ -1171,7 +1171,7 @@ export default {
             failed: '重新登录失败'
           },
           retired: '账号已废',
-          retiredDetail: '上游返回该账号已被删除或停用，不再当作普通重登失败。'
+          manualVerification: '请使用下方的授权流程，在 OpenAI 官方页面完成验证。重复点后台重新登录无法完成这一步。'
         },
         manualBps: {
           title: 'BPS 账户授权',

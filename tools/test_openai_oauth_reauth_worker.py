@@ -164,7 +164,7 @@ class OpenAIOAuthReauthWorkerTest(unittest.TestCase):
                     "task_id": 7, "account_id": 42, "login_email": "demo@example.com",
                     "password": "synthetic-secret", "totp_secret": "synthetic-totp",
                 })
-        self.assertEqual(str(raised.exception), "password/TOTP protocol failed (exit 1)")
+        self.assertRegex(str(raised.exception), r"^local_protocol_failed stage=starting reason=process_failed elapsed_ms=[0-9]+ exit=1$")
         self.assertNotIn("OPENAI_REAUTH_WORKER_TOKEN", runner.call_args.kwargs["env"])
         self.assertEqual(runner.call_args.kwargs["env"]["CHATGPT_LOGIN_PASSWORD"], "synthetic-secret")
         self.assertNotIn("synthetic-secret", runner.call_args.args[0])

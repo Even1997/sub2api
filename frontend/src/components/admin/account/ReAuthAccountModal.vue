@@ -150,9 +150,13 @@
               {{ openaiReauthTaskLabel(openaiReauthStatus.task) }}
             </span>
           </div>
-          <p v-if="openaiReauthStatus?.task?.status === 'failed' && openaiReauthErrorText(openaiReauthStatus.task)" class="break-words text-xs text-red-600 dark:text-red-400">
-            {{ openaiReauthErrorText(openaiReauthStatus.task) }}
-          </p>
+          <template v-if="openaiReauthFailure">
+            <CredentialOperationFailure :failure="openaiReauthFailure" />
+            <p v-if="['security_check', 'mfa_required', 'phone_verification_required'].includes(openaiReauthFailure.code)"
+              class="text-xs text-gray-600 dark:text-gray-400">
+              {{ t('admin.accounts.openai.reauth.manualVerification') }}
+            </p>
+          </template>
 
           <div class="flex flex-wrap gap-2">
             <button
@@ -413,6 +417,8 @@ import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
 import { useClipboard } from '@/composables/useClipboard'
 import { extractExcelCallback } from '@/utils/excelCallback'
+import { taskOperationFailure } from '@/utils/credentialOperationFailure'
+import CredentialOperationFailure from '@/components/account/CredentialOperationFailure.vue'
 import type { Account } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -693,17 +699,17 @@ const startOpenAIReauth = async () => {
 }
 
 const openaiReauthRetired = (task: OpenAIOAuthReauthTask) =>
-  task.error === 'account_retired' || /(?:^|\s)reason=account_retired(?:\s|$)/.test(task.error || '')
+  taskOperationFailure(task)?.code === 'account_retired'
 
 const openaiReauthTaskLabel = (task: OpenAIOAuthReauthTask) =>
   task.status === 'failed' && openaiReauthRetired(task)
     ? t('admin.accounts.openai.reauth.retired')
     : t(`admin.accounts.openai.reauth.stages.${task.stage}`)
 
-const openaiReauthErrorText = (task: OpenAIOAuthReauthTask) => {
-  if (!task.error) return ''
-  return openaiReauthRetired(task) ? t('admin.accounts.openai.reauth.retiredDetail') : task.error
-}
+const openaiReauthFailure = computed(() => {
+  const task = openaiReauthStatus.value?.task
+  return task?.status === 'failed' ? taskOperationFailure(task) : undefined
+})
 
 // Watchers
 watch(

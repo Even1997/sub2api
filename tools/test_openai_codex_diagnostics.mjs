@@ -38,6 +38,29 @@ test('actual error envelopes classify only codes and full allowlisted messages',
   }
 });
 
+test('reports fixed preflight failures without exposing transport exceptions', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'preflight-diagnostic-test-'));
+  try {
+    const file = path.join(root, 'diagnostic.json');
+    const channel = createProtocolDiagnostics(file, 7);
+    for (const [error, expected] of [
+      [new Error('代理检测失败：HTTP 403，返回安全校验页面'), 'security_check'],
+      [new Error('代理检测失败：HTTP 403'), 'protocol_error'],
+      [new Error('PROXY_CONNECTION_RETRY: synthetic-private'), 'transport_error'],
+      [new Error('TLS client: synthetic-private', {cause: {code: 'ECONNRESET'}}), 'transport_error'],
+      [new Error('TLS client: synthetic-private', {cause: {code: 'unknown'}}), 'protocol_error'],
+    ]) {
+      channel.fail(error);
+      const raw = fs.readFileSync(file, 'utf8');
+      assert.equal(JSON.parse(raw).reason, expected);
+      assert.doesNotMatch(raw, /synthetic-private/);
+    }
+    channel.mark('web_login');
+    channel.fail(new Error('代理检测失败：HTTP 403，返回安全校验页面'));
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).reason, 'protocol_error');
+  } finally { fs.rmSync(root, {recursive: true, force: true}); }
+});
+
 test('callback requires the bound state, origin, single code and PKCE verifier', () => {
   const redirect = 'http://localhost:1455/auth/callback';
   const valid = {callbackUrl: redirect + '?code=synthetic-code&state=synthetic-state',

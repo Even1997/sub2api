@@ -1330,7 +1330,7 @@ def process_password_claim(api: WorkerAPI, claim: dict[str, Any]) -> None:
             try:
                 script = prepare_codex_runtime(root.resolve(), Path(temp_dir))
             except ValueError:
-                raise WorkerError("unsupported_codex_runtime_layout") from None
+                raise WorkerError(protocol_failure(None, 1, 0, "runtime_error")) from None
 
             def codex_diagnostic():
                 try:
@@ -1433,7 +1433,7 @@ def process_password_claim(api: WorkerAPI, claim: dict[str, Any]) -> None:
                                   (time.monotonic() - protocol_started) * 1000, "runtime_error")) from None
             raise WorkerError("password/TOTP protocol could not start") from None
         diagnostic = codex_diagnostic() if oauth_profile == "codex" else None
-        if oauth_profile == "codex" and diagnostic and (result.returncode != 0 or diagnostic["reason"] != "none"):
+        if oauth_profile == "codex" and (result.returncode != 0 or (diagnostic and diagnostic["reason"] != "none")):
             raise WorkerError(protocol_failure(diagnostic, result.returncode,
                               (time.monotonic() - protocol_started) * 1000))
         if oauth_profile == "excel" and callable(getattr(api, "private_protocol_diagnostics", None)):

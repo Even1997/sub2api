@@ -43,7 +43,7 @@ func TestCredentialOperationEnvelopeFixtures(t *testing.T) {
 }
 
 func TestCredentialOperationWorkerFailurePersistsThroughSafeDTO(t *testing.T) {
-	for _, code := range []string{"phone_verification_required", "account_deactivated", "account_deleted", "account_retired", "requires_relogin", "password_rejected", "mfa_required", "security_check", "authorization_denied", "rate_limited", "timeout", "transport_error", "service_error"} {
+	for _, code := range []string{"phone_verification_required", "account_deactivated", "account_deleted", "account_retired", "requires_relogin", "password_rejected", "mfa_required", "security_check", "authorization_denied", "rate_limited", "timeout", "transport_error", "service_error", "runtime_error"} {
 		t.Run(code, func(t *testing.T) {
 			svc, _, repo, updater, _, _ := newReauthTestService("acct-1")
 			ctx := context.Background()
@@ -61,6 +61,9 @@ func TestCredentialOperationWorkerFailurePersistsThroughSafeDTO(t *testing.T) {
 			require.Equal(t, "web_login", view.Failure.Stage)
 			require.Equal(t, &at, view.Failure.OccurredAt)
 			require.NotEmpty(t, view.Failure.Action)
+			if code == "runtime_error" {
+				require.Equal(t, "check_worker", view.Failure.Action)
+			}
 			require.False(t, updater.applied)
 			encoded, err := json.Marshal(view)
 			require.NoError(t, err)

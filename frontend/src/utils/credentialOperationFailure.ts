@@ -6,7 +6,7 @@ const actions: Record<string, string> = {
   requires_relogin: 'reauthorize', password_rejected: 'update_password', mfa_required: 'complete_verification',
   security_check: 'review_authorization', authorization_denied: 'review_authorization',
   rate_limited: 'check_service_later', timeout: 'check_service_later', transport_error: 'check_service_later',
-  service_error: 'check_service_later', unknown: 'review_diagnostics'
+  service_error: 'check_service_later', runtime_error: 'check_worker', unknown: 'review_diagnostics'
 }
 export const operationStages = new Set(['starting', 'web_login', 'password_accepted', 'mfa_challenge', 'mfa_accepted',
   'web_redirect', 'oauth_authorize', 'session_select', 'workspace_select', 'callback_validation',
@@ -22,11 +22,17 @@ export function safeOperationFailure(value?: Partial<CredentialOperationFailure>
     occurred_at: at && /^\d{4}-\d{2}-\d{2}T[\d:.+Z-]+$/.test(at) && Number.isFinite(Date.parse(at)) ? at : undefined }
 }
 
-export function taskOperationFailure(task?: TokenGuardV2Task): CredentialOperationFailure | undefined {
+export function taskOperationFailure(task?: Pick<TokenGuardV2Task, 'status' | 'failure' | 'error' | 'finished_at'>): CredentialOperationFailure | undefined {
   if (!task) return undefined
   if (task.failure) return safeOperationFailure(task.failure)
   if (task.status !== 'failed' && !task.error) return undefined
-  return safeOperationFailure({ code: task.error, occurred_at: task.finished_at })
+  // Older servers expose fixed codes or a bounded worker diagnostic instead of failure.
+  const match = task.error && task.error.length <= 256 && /^local_protocol_failed stage=([a-z_]+) reason=([a-z_]+) elapsed_ms=([0-9]{1,7}) exit=(-?[0-9]{1,3})$/.exec(task.error)
+  const diagnostic = match && operationStages.has(match[1]!) && Number(match[3]) <= 3600000 && Math.abs(Number(match[4])) <= 255 ? match : undefined
+  const reason = diagnostic?.[2] ?? task.error
+  const code = reason === 'interaction_required' || reason === 'totp_rejected' ? 'mfa_required'
+    : reason === 'session_unavailable' ? 'requires_relogin' : reason
+  return safeOperationFailure({ code, stage: diagnostic?.[1], occurred_at: task.finished_at })
 }
 
 export function probeOperationFailure(item: TokenGuardV2Account): CredentialOperationFailure | undefined {
@@ -40,7 +46,7 @@ const legacyReasons = new Set(['protocol_error', 'password_rejected', 'totp_reje
   'token_account_conflict', 'token_user_conflict', 'token_email_conflict', 'account_id_missing', 'account_id_mismatch',
   'user_id_missing', 'user_id_mismatch', 'email_missing', 'email_mismatch',
   'session_unavailable', 'workspace_mismatch', 'callback_missing', 'callback_invalid', 'callback_state_mismatch',
-  'pkce_invalid', 'token_exchange_failed', 'credentials_incomplete', 'transport_error', 'runtime_error', 'process_failed',
+  'pkce_invalid', 'token_exchange_failed', 'credentials_incomplete', 'transport_error', 'process_failed',
   'timeout', 'diagnostic_invalid', 'output_invalid', 'http_rejected', 'duplicate_field', 'invalid_json', 'unsupported_event',
   'missing_result', 'response_too_large', 'invalid_result', 'provider_failed', 'submission_failed', 'credentials_not_accepted'])
 export function safeDiagnosticToken(value: string): string {

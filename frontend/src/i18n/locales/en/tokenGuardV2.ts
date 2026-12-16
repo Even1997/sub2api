@@ -31,6 +31,7 @@ export default {
     "timeout": "Request timed out",
     "transport_error": "Network connection failed",
     "service_error": "Upstream service failed",
+    "runtime_error": "Re-login worker runtime failed",
     "unknown": "Unknown failure; cause unconfirmed"
   },
   "actions": {
@@ -41,6 +42,7 @@ export default {
     "complete_verification": "Complete official verification manually and check MFA / verification code settings.",
     "review_authorization": "Review official authorization or security verification requirements manually.",
     "check_service_later": "Check network or service availability; retry later under the existing policy.",
+    "check_worker": "Check the re-login worker runtime and deployment logs.",
     "review_diagnostics": "Review this operation’s safe stage and code to confirm the cause manually."
   }
 },
