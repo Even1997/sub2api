@@ -17,9 +17,8 @@ func NewCampaignHandler(db *sql.DB) *CampaignHandler {
 }
 
 func (h *CampaignHandler) SignupInvite(c *gin.Context) {
-	if code, err := c.Cookie("campaign_invite"); err == nil {
-		c.Request = c.Request.WithContext(h.service.WithSignupInvite(c.Request.Context(), code))
-	}
+	code, _ := c.Cookie("campaign_invite")
+	c.Request = c.Request.WithContext(h.service.WithSignupInvite(c.Request.Context(), code))
 	c.Next()
 }
 

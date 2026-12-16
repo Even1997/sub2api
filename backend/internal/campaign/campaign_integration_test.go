@@ -4,9 +4,11 @@ package campaign_test
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -19,8 +21,10 @@ import (
 	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
 	"github.com/Wei-Shaw/sub2api/internal/campaign"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
 	_ "github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
@@ -45,7 +49,7 @@ func TestCampaignLifecycle(t *testing.T) {
 		return n
 	}
 	create := func() int64 {
-		return id("INSERT INTO users(email,password_hash,balance) VALUES($1,'-',100) RETURNING id", fmt.Sprintf("ca-%d@test.invalid", time.Now().UnixNano()))
+		return id("INSERT INTO users(email,password_hash,balance) VALUES($1,'-',100) RETURNING id", "ca-"+rand.Text()+"@test.invalid")
 	}
 	owner := create()
 	t.Run("direct issue without a campaign", func(t *testing.T) {
@@ -81,7 +85,7 @@ func TestCampaignLifecycle(t *testing.T) {
 	var last int64
 	order := func(uid int64, amount int) int64 {
 		return id(`INSERT INTO payment_orders(user_id,amount,pay_amount,status,order_type,expires_at,paid_at,completed_at,out_trade_no)
- VALUES($1,100,$2,'COMPLETED','balance',now(),now(),now(),$3) RETURNING id`, uid, amount, fmt.Sprint(time.Now().UnixNano()))
+ VALUES($1,100,$2,'COMPLETED','balance',now(),now(),now(),$3) RETURNING id`, uid, amount, rand.Text())
 	}
 	t.Run("signup link and one card per first recharge", func(t *testing.T) {
 		a := campaign.Activity{Enabled: true, Rules: act.Rules}
@@ -102,9 +106,12 @@ func TestCampaignLifecycle(t *testing.T) {
 		require.NoError(t, settings.Set(ctx, service.SettingKeyRegistrationEnabled, "true"))
 		cfg := &config.Config{}
 		cfg.JWT.Secret = strings.Repeat("t", 32)
-		auth := service.NewAuthService(client, repository.NewUserRepository(client, db), nil, nil, cfg, service.NewSettingService(settings, cfg), nil, nil, nil, nil, nil, nil, nil)
+		require.NoError(t, settings.Set(ctx, service.SettingKeyAffiliateEnabled, "true"))
+		ss := service.NewSettingService(settings, cfg)
+		aff := service.NewAffiliateService(repository.NewAffiliateRepository(client, db), ss, nil, nil)
+		auth := service.NewAuthService(client, repository.NewUserRepository(client, db), nil, nil, cfg, ss, nil, nil, nil, nil, nil, aff, nil)
 		register := func(c context.Context) *service.User {
-			_, user, err := auth.Register(c, fmt.Sprintf("first%d@example.com", time.Now().UnixNano()), "test-only-password")
+			_, user, err := auth.Register(c, "first"+rand.Text()+"@example.com", "test-only-password")
 			require.NoError(t, err)
 			return user
 		}
@@ -139,6 +146,35 @@ func TestCampaignLifecycle(t *testing.T) {
 		order(first, 20)
 		require.Equal(t, int64(2), id("SELECT count(*) FROM model_cards WHERE code=$1", link))
 		require.Equal(t, int64(1), activeCards())
+		referrer := create()
+		profile, err := aff.EnsureUserAffiliate(ctx, referrer)
+		require.NoError(t, err)
+		referred := func(c context.Context, affCode string) int64 {
+			_, user, err := auth.RegisterWithVerification(c, "aff"+rand.Text()+"@example.com", "test-only-password", "", "", "", affCode)
+			require.NoError(t, err)
+			return user.ID
+		}
+		httpCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		httpCtx.Request = httptest.NewRequest("POST", "/api/v1/auth/register", nil)
+		handler.NewCampaignHandler(db).SignupInvite(httpCtx)
+		plain := httpCtx.Request.Context()
+		referred(plain, "invalid!")
+		require.Equal(t, int64(3), count())
+		viaAff := referred(plain, profile.AffCode)
+		require.Equal(t, int64(4), count(), "affiliate registration must bind before first payment")
+		campaign.BindSignup(plain, viaAff)
+		require.Equal(t, referrer, id("SELECT inviter_id FROM user_affiliates WHERE user_id=$1", viaAff))
+		require.Equal(t, int64(4), count())
+		affOrder := order(viaAff, 5)
+		order(viaAff, 10)
+		require.Equal(t, int64(1), id("SELECT count(*) FROM model_cards WHERE user_id=$1 AND campaign_id=$2 AND NOT revoked", referrer, event))
+		_, err = db.Exec("UPDATE payment_orders SET status='REFUNDED',refund_amount=amount WHERE id=$1", affOrder)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), id("SELECT count(*) FROM model_cards WHERE user_id=$1 AND campaign_id=$2 AND revoked", referrer, event))
+		both := referred(signup, profile.AffCode)
+		require.Equal(t, referrer, id("SELECT inviter_id FROM user_affiliates WHERE user_id=$1", both))
+		require.Equal(t, owner, id("SELECT c.owner_id FROM campaign_members m JOIN campaign_codes c USING(code) WHERE m.user_id=$1", both))
+		require.Equal(t, int64(2), id("SELECT aff_count FROM user_affiliates WHERE user_id=$1", referrer))
 		paused := create()
 		campaign.BindSignup(signup, paused)
 		a.ID, a.Version, a.Enabled = event, 1, false
@@ -146,12 +182,19 @@ func TestCampaignLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		order(paused, 20)
 		campaign.BindSignup(signup, create())
-		require.Equal(t, int64(4), count())
+		referred(plain, profile.AffCode)
+		require.Equal(t, int64(6), count())
 		a.Version, a.Enabled = 2, true
 		_, err = svc.Save(ctx, a)
 		require.NoError(t, err)
 		order(paused, 20)
 		require.Equal(t, int64(1), activeCards())
+
+		latest, err := svc.Save(ctx, campaign.Activity{Enabled: true, Rules: a.Rules})
+		require.NoError(t, err)
+		fresh := referred(plain, profile.AffCode)
+		require.Equal(t, latest, id("SELECT campaign_id FROM campaign_members WHERE user_id=$1", fresh))
+		require.Equal(t, int64(6), count())
 	})
 
 	for i := 1; i <= 6; i++ {

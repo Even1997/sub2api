@@ -191,18 +191,22 @@ func openCampaign(ctx context.Context, tx *sql.Tx, id int64) error {
 }
 
 func (s *Service) Code(ctx context.Context, uid, cid int64) (string, error) {
-	code := "AC-" + strings.ToUpper(rand.Text()[:10])
+	var code string
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		if err := openCampaign(ctx, tx, cid); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO campaign_codes(campaign_id,owner_id,code) VALUES($1,$2,$3)
- ON CONFLICT(campaign_id,owner_id) DO NOTHING`, cid, uid, code); err != nil {
-			return err
-		}
-		return tx.QueryRowContext(ctx, `SELECT code FROM campaign_codes WHERE campaign_id=$1 AND owner_id=$2`, cid, uid).Scan(&code)
+		return ensureCode(ctx, tx, uid, cid, &code)
 	})
 	return code, err
+}
+
+func ensureCode(ctx context.Context, tx *sql.Tx, uid, cid int64, code *string) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO campaign_codes(campaign_id,owner_id,code) VALUES($1,$2,$3)
+ ON CONFLICT(campaign_id,owner_id) DO NOTHING`, cid, uid, "AC-"+strings.ToUpper(rand.Text()[:10])); err != nil {
+		return err
+	}
+	return tx.QueryRowContext(ctx, "SELECT code FROM campaign_codes WHERE campaign_id=$1 AND owner_id=$2", cid, uid).Scan(code)
 }
 
 type signupInvite struct {
@@ -213,7 +217,7 @@ type signupInvite struct {
 var inviteCode = regexp.MustCompile(`^AC-[A-Z2-7]{10}$`)
 
 func (s *Service) WithSignupInvite(ctx context.Context, code string) context.Context {
-	if !inviteCode.MatchString(code) {
+	if code != "" && !inviteCode.MatchString(code) {
 		return ctx
 	}
 	return context.WithValue(ctx, signupInvite{}, signupInvite{s, code})
@@ -238,7 +242,21 @@ func (s *Service) Bind(ctx context.Context, uid, cid int64, code string) error {
 func (s *Service) bind(ctx context.Context, uid, cid int64, code string, signup bool) error {
 	code = strings.ToUpper(strings.TrimSpace(code))
 	return s.write(ctx, func(tx *sql.Tx) error {
-		if signup {
+		if signup && code == "" {
+			// An explicit campaign link takes precedence over a stored referral.
+			var inviter int64
+			err := tx.QueryRowContext(ctx, `SELECT a.id,f.inviter_id FROM user_affiliates f
+ JOIN users i ON i.id=f.inviter_id CROSS JOIN model_campaigns a
+ WHERE f.user_id=$1 AND i.deleted_at IS NULL AND i.status='active'
+ AND (a.rules->>'first_recharge')::boolean AND `+openPeriod+`
+ ORDER BY a.id DESC LIMIT 1 FOR SHARE OF a`, uid).Scan(&cid, &inviter)
+			if err != nil {
+				return err
+			}
+			if err := ensureCode(ctx, tx, inviter, cid, &code); err != nil {
+				return err
+			}
+		} else if signup {
 			if err := tx.QueryRowContext(ctx, "SELECT campaign_id FROM campaign_codes WHERE code=$1", code).Scan(&cid); err != nil {
 				return err
 			}
