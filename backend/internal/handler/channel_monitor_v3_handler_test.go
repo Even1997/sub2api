@@ -251,14 +251,26 @@ func TestDesktopMonitorV3UsesDeviceScopeAndLegacyStatuses(t *testing.T) {
 		require.Equal(t, http.StatusOK, recorder.Code)
 		var envelope struct {
 			Data struct {
-				Mode  string
-				Items []map[string]any
+				Mode    string
+				History map[string]any
+				Items   []map[string]any
 			}
 		}
 		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &envelope))
 		require.Equal(t, "v3", envelope.Data.Mode)
+		require.Equal(t, float64(5), envelope.Data.History["interval_minutes"])
+		require.Positive(t, envelope.Data.History["start"])
+		require.Equal(t, "private, no-store", recorder.Header().Get("Cache-Control"))
 		require.Len(t, envelope.Data.Items, 1)
 		item := envelope.Data.Items[0]
+		require.Equal(t, 0.15, item["multiplier"])
+		slots := item["slots"].([]any)
+		require.Len(t, slots, 30)
+		require.Equal(t, "empty", slots[0])
+		require.Contains(t, slots, "down")
+		for _, slot := range slots {
+			require.Contains(t, []any{"empty", "down"}, slot)
+		}
 		require.Equal(t, "Mine", item["name"])
 		require.Equal(t, "failed", item["primary_status"])
 		require.NotContains(t, item, "requests")
@@ -279,6 +291,8 @@ func TestDesktopMonitorV3FeaturedAndAvailability(t *testing.T) {
 	items := desktopMonitorItems(page)
 	require.Len(t, items, 2)
 	require.Equal(t, "a · b", items[0]["primary_model"])
+	require.Equal(t, true, items[0]["featured"])
+	require.Equal(t, false, items[1]["featured"])
 	require.Equal(t, &rate, items[0]["availability"])
 	require.Nil(t, items[0]["availability_7d"])
 	require.Equal(t, "Other", items[1]["name"])

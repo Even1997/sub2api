@@ -80,7 +80,15 @@ func (h *ChannelMonitorV3Handler) DesktopList(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, gin.H{"mode": "v3", "availability_range": page.AvailabilityRange, "items": desktopMonitorItems(page)})
+	history := gin.H{"start": page.Window.Start.Unix(), "interval_minutes": page.IntervalMinutes}
+	if page.DataThrough != nil {
+		history["through"] = page.DataThrough.Unix()
+	}
+	c.Header("Cache-Control", "private, no-store")
+	response.Success(c, gin.H{
+		"mode": "v3", "availability_range": page.AvailabilityRange,
+		"history": history, "items": desktopMonitorItems(page),
+	})
 }
 
 func desktopMonitorItems(page *service.ChannelMonitorV3Status) []gin.H {
@@ -107,6 +115,18 @@ func desktopMonitorItems(page *service.ChannelMonitorV3Status) []gin.H {
 		if page.AvailabilityRange == "7d" {
 			item["availability_7d"] = line.Availability
 		}
+		// Keep empty slots aligned without sending per-slot diagnostics or volumes.
+		slots := make([]string, len(line.Cells))
+		for i, cell := range line.Cells {
+			if cell == nil {
+				slots[i] = "empty"
+			} else {
+				slots[i] = cell.Status
+			}
+		}
+		item["slots"] = slots
+		item["multiplier"] = line.Multiplier
+		item["featured"] = page.Featured != nil && line.ID == page.Featured.ID
 		items = append(items, item)
 	}
 	if page.Featured != nil {
