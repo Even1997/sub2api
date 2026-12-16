@@ -357,7 +357,7 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 	previous := gjson.GetBytes(source, "previous_response_id").String()
 	projected := false
 	if proof, ok := req.Context().Value(openAIWSPlaintextProjectionKey{}).(*openAIWSPlaintextProjection); ok {
-		if proof == nil || mode != "http_bridge" || !account.IsOpenAIApiKey() || proof.accountID != account.ID ||
+		if proof == nil || mode != "http_bridge" || !openAIWSPlaintextBridgeAccount(account) || proof.accountID != account.ID ||
 			proof.anchor.response == "" || proof.anchor != r.completedBridge || proof.anchor != openAIWSBridgeAnchor(r.request, account, previous) ||
 			r.request.owner != nil || len(r.request.items) != 0 || r.request.preservesHistory() ||
 			proof.previous != previous || r.request.previousResponseID != previous ||
@@ -374,7 +374,17 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 		if _, reason := inspectOpenAIWSCompletedTools(proof.history); reason != "" {
 			return openAIRecoveryDiagnosticError("owner_conflict", reason, r.request)
 		}
-		for _, item := range gjson.GetBytes(proof.history, "input").Array() {
+		history := parseRawJSONView(proof.history).Get("input").Array()
+		if account.IsOpenAIOAuth() {
+			// Earlier client-supplied pairs are already part of the same accepted
+			// input. Only calls after that prefix must have been issued here.
+			n, verified := req.Context().Value(openAIWSOAuthPriorInputKey{}).(int)
+			if !verified || n < 0 || n > len(history) {
+				return openAIWSWireRefusal(ctx, "ws_projection_integrity", source, payload)
+			}
+			history = history[n:]
+		}
+		for _, item := range history {
 			kind := item.Get("type").String()
 			if kind != "function_call" && kind != "custom_tool_call" {
 				continue

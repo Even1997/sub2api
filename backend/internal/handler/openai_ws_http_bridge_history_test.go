@@ -30,18 +30,16 @@ const issue999Second = `{"type":"message","id":"msg_fixture_2","role":"assistant
 const issue999Result = `{"type":"function_call_output","call_id":"call_fixture_1","output":"synthetic result"}`
 const issue999Tools = `[{"type":"function","name":"fixture_lookup","parameters":{"type":"object","properties":{},"additionalProperties":false},"strict":true}]`
 
-func issue999OAuthHarness(t *testing.T, upstreamURL string, headers http.Header, legacy bool, threshold int64) *openAIWSPassthroughHandlerHarness {
+func issue999OAuthHarness(t *testing.T, upstreamURL string, headers http.Header, threshold int64) *openAIWSPassthroughHandlerHarness {
 	t.Helper()
 	return newOpenAIWSPassthroughHandlerHarnessWithKey(t, upstreamURL, headers,
-		map[string]string{service.SettingKeyCyberSessionBlockEnabled: "false", service.SettingKeyOpenAI400OmitEncryptedHistoryEnabled: "false", service.SettingKeyOpenAI409OmitEncryptedHistoryEnabled: "false"}, nil,
+		map[string]string{service.SettingKeyCyberSessionBlockEnabled: "false", service.SettingKeyOpenAI400OmitEncryptedHistoryEnabled: "false", service.SettingKeyOpenAI409OmitEncryptedHistoryEnabled: "true"}, nil,
 		func(k *service.APIKey) { k.AllowLongContext = true },
 		func(a *service.Account, cfg *config.Config, transport *service.HTTPUpstream, _ *service.AccountRepository) {
 			a.Type = service.AccountTypeOAuth
 			a.Credentials = map[string]any{"access_token": "fixture-token", "chatgpt_account_id": "fixture-account"}
 			a.Extra["openai_oauth_responses_websockets_v2_enabled"] = true
 			a.Extra["openai_oauth_responses_websockets_v2_mode"] = service.OpenAIWSIngressModeCtxPool
-			cfg.Gateway.OpenAILegacyCompatibilityMode = legacy
-			cfg.Gateway.DisableEncryptedAgentOwnerBinding = true
 			cfg.Gateway.OpenAIWS.OAuthEnabled = true
 			cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
 			cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes = threshold
@@ -70,12 +68,12 @@ func issue999ReadCompleted(t *testing.T, ctx context.Context, conn *ws.Conn, id 
 
 func TestIssue999HTTPBridgeAssistantHistory(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		full, legacy bool
-		size         int
+		name string
+		full bool
+		size int
 	}{
-		{"empty_terminal", false, true, 24 << 20},
-		{"full_terminal", true, true, 24 << 20},
+		{"empty_terminal", false, 24 << 20},
+		{"full_terminal", true, 24 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -109,11 +107,7 @@ func TestIssue999HTTPBridgeAssistantHistory(t *testing.T) {
 				fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture_%d\",\"status\":\"completed\",\"output\":%s,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n", n, output)
 			}))
 			defer upstream.Close()
-			threshold := int64(128)
-			if tc.legacy {
-				threshold = 15 << 20
-			}
-			h := issue999OAuthHarness(t, upstream.URL, http.Header{"Session-Id": {"issue999-session"}, "Thread-Id": {"issue999-thread"}}, tc.legacy, threshold)
+			h := issue999OAuthHarness(t, upstream.URL, http.Header{"Session-Id": {"issue999-session"}, "Thread-Id": {"issue999-thread"}}, 15<<20)
 			defer h.clientConn.CloseNow()
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 			defer cancel()
@@ -180,7 +174,7 @@ func TestIssue999HTTPBridgeRejectsForeignContinuation(t *testing.T) {
 				fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture_1\",\"status\":\"completed\",\"output\":[%s]}}\n\n", issue999Message)
 			}))
 			defer upstream.Close()
-			h := issue999OAuthHarness(t, upstream.URL, nil, true, 1)
+			h := issue999OAuthHarness(t, upstream.URL, nil, 1)
 			defer h.clientConn.CloseNow()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()

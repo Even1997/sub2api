@@ -3,6 +3,11 @@ package service
 // Minted only by the HTTP bridge from its reconstructed current-turn input,
 // before request builders. It is neither a retry grant nor portable ownership.
 type openAIWSPlaintextProjectionKey struct{}
+
+// The previous accepted input ends before the assistant's delivered output.
+// Only the live OAuth bridge can establish this boundary for its next turn.
+type openAIWSOAuthPriorInputKey struct{}
+
 type openAIWSPlaintextProjection struct {
 	anchor                                       openAIWSBridgeResponseAnchor
 	accountID                                    int64

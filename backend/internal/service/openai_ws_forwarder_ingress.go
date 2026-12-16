@@ -1383,6 +1383,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		bridgeAccountFailoverInputExists := false
 		preserveOAuthOutput := account.IsOpenAIOAuth() && openAIWSPlaintextBridgeAccount(account) && !smartStateful
 		bridgeResponseID := ""
+		acceptedInputCount := -1
 		bridgeIdentity := openAIWSBridgeFrameIdentity(c, firstPayload.clientPayloadRaw)
 		for turn := 1; ; turn++ {
 			if turn > 1 && hooks != nil {
@@ -1426,7 +1427,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					currentBridgePayload.payloadBytes = len(strippedPayload)
 				}
 				if bridgeReplayInputExists {
-					bridgeReplayInput, _ = stripOpenAIInvalidEncryptedContentFromReplayItems(bridgeReplayInput, invalidDigests)
+					var removed int
+					bridgeReplayInput, removed = stripOpenAIInvalidEncryptedContentFromReplayItems(bridgeReplayInput, invalidDigests)
+					if removed > 0 {
+						acceptedInputCount = -1
+					}
 				}
 				if bridgeAccountFailoverInputExists {
 					bridgeAccountFailoverInput, _ = stripOpenAIInvalidEncryptedContentFromReplayItems(bridgeAccountFailoverInput, invalidDigests)
@@ -1528,6 +1533,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			bridgeCtx := context.WithValue(ctx, openAIWSAgentSourceKey{}, currentBridgePayload.clientPayloadRaw)
+			// Replay sanitization can remove a call whose result never arrived.
+			// Authorize the projection only if the entire delivered prefix survived.
+			if preserveOAuthOutput && currentBridgePayload.previousResponseID != "" && acceptedInputCount >= 0 &&
+				bridgeReplayInputExists && openAIWSRawItemsHasPrefix(turnReplayInput, bridgeReplayInput) {
+				bridgeCtx = context.WithValue(bridgeCtx, openAIWSOAuthPriorInputKey{}, acceptedInputCount)
+			}
 			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(
 				context.WithValue(bridgeCtx, openAIWSQueueArrivalKey{}, turnArrivedAt),
 				c,
@@ -1614,8 +1625,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			if preserveOAuthOutput {
 				bridgeResponseID = ""
+				acceptedInputCount = -1
 				if result.wsReplayInputExists {
 					bridgeResponseID = strings.TrimSpace(result.RequestID)
+					if _, reason := inspectOpenAIWSCompletedTools(bridgePayloadRaw); reason == "" {
+						acceptedInputCount = len(turnReplayInput)
+					}
 				} else {
 					bridgeReplayInput, bridgeAccountFailoverInput = nil, nil
 					bridgeReplayInputExists, bridgeAccountFailoverInputExists = false, false

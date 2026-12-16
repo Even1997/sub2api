@@ -592,13 +592,15 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	// store=false cannot carry a provider-side response pointer over HTTP.
 	// The ingress has reconstructed this same bridge's history; retain an immutable
 	// proof before request construction, rather than trusting final wire bytes.
-	if account.IsOpenAIApiKey() && s.settingService != nil && s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
+	_, oauthReplay := ctx.Value(openAIWSOAuthPriorInputKey{}).(int)
+	if (account.IsOpenAIApiKey() || oauthReplay) && openAIWSPlaintextBridgeAccount(account) &&
+		s.settingService != nil && s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
 		source, _ := ctx.Value(openAIWSAgentSourceKey{}).([]byte)
 		previous := gjson.GetBytes(source, "previous_response_id").String()
 		// The ingress has already stripped invalid item IDs. Derive that one
 		// permitted normalization from the original frame, never from final wire.
 		normalizedSource, _, normalizationErr := sanitizeOpenAIResponsesInputItemIDs(source)
-		originalInput, historyInput := gjson.GetBytes(source, "input"), gjson.GetBytes(payload, "input")
+		originalInput, historyInput := parseRawJSONView(source).Get("input"), parseRawJSONView(payload).Get("input")
 		if previous != "" && gjson.GetBytes(payload, "previous_response_id").String() == previous &&
 			gjson.GetBytes(source, "store").Type == gjson.False && !gjson.GetBytes(body, "previous_response_id").Exists() &&
 			len(openAIAgentRecoveryItemDigests(source)) == 0 && len(openAIAgentRecoveryItemDigests(payload)) == 0 &&
