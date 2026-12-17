@@ -425,6 +425,7 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 
 // ResponsesContentPart is a typed content part in a Responses message.
 type ResponsesContentPart struct {
+	AudioURL              string          `json:"audio_url,omitempty"`
 	PromptCacheBreakpoint json.RawMessage `json:"prompt_cache_breakpoint,omitempty"`
 	Type                  string          `json:"type"` // "input_text" | "output_text" | "refusal" | "input_image" | "input_file"
 	Text                  string          `json:"text,omitempty"`
@@ -861,8 +862,15 @@ type ChatMessage struct {
 	FunctionCall *ChatFunctionCall `json:"function_call,omitempty"`
 }
 
+// ChatInputAudio carries a base64 recording, not a data URL.
+type ChatInputAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format"`
+}
+
 // ChatContentPart is a typed content part in a multi-modal message.
 type ChatContentPart struct {
+	InputAudio            *ChatInputAudio `json:"input_audio,omitempty"`
 	PromptCacheBreakpoint json.RawMessage `json:"prompt_cache_breakpoint,omitempty"`
 	Type                  string          `json:"type"` // "text" | "image_url" | "file"
 	Text                  string          `json:"text,omitempty"`

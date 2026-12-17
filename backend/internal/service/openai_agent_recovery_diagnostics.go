@@ -148,13 +148,15 @@ func inspectOpenAIWSCompletedToolsFallback(body []byte) (openAIRecoveryToolCount
 	d := openAIRecoveryToolCounts{observed: true}
 	calls, results := map[string]string{}, map[string]string{}
 	for _, item := range parseRawJSONView(body).Get("input").Array() {
-		kind, id := item.Get("type").String(), item.Get("call_id").String()
+		kind := item.Get("type").String()
 		switch kind {
 		case "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output":
-			if id == "" || item.Get("call_id").Type != gjson.String {
+			callID := item.Get("call_id")
+			id := callID.String()
+			if id == "" || callID.Type != gjson.String {
 				d.invalid++
 			}
-			if item.Get("status").Exists() && item.Get("status").String() != "completed" {
+			if status := item.Get("status"); status.Exists() && status.String() != "completed" {
 				d.incomplete++
 			}
 			if strings.HasSuffix(kind, "_output") {
@@ -162,7 +164,7 @@ func inspectOpenAIWSCompletedToolsFallback(body []byte) (openAIRecoveryToolCount
 				if results[id] != "" {
 					d.duplicate++
 				}
-				if !item.Get("output").Exists() || item.Get("output").Type == gjson.Null {
+				if output := item.Get("output"); !output.Exists() || output.Type == gjson.Null {
 					d.invalid++
 				}
 				results[id] = kind

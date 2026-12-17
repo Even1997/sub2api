@@ -22,6 +22,47 @@ import (
 	"go.uber.org/zap"
 )
 
+// Check the request, not the mapped model. A chat-only account can hide the
+// original model's requirements behind an alias. Never inspect tool schemas
+// or strings containing serialized JSON as if they were media parts.
+func responsesNativeMedia(tools []apicompat.ResponsesTool, input json.RawMessage) string {
+	for _, tool := range tools {
+		if tool.Type == "video_read" {
+			return "video input"
+		}
+	}
+	items := parseRawJSONView(input)
+	if !items.IsArray() {
+		return ""
+	}
+	var feature string
+	visit := func(part gjson.Result) {
+		typ := part.Get("type").String()
+		switch {
+		case isCodexVideoCallItemType(typ), typ == "input_video_reference":
+			feature = "video input"
+		case typ == "input_audio", typ == "content_part_buffer_reference":
+			feature = "audio input"
+		}
+	}
+	items.ForEach(func(_, item gjson.Result) bool {
+		visit(item)
+		for _, key := range []string{"content", "output"} {
+			parts := item.Get(key)
+			if parts.IsObject() {
+				visit(parts)
+			} else if parts.IsArray() {
+				parts.ForEach(func(_, part gjson.Result) bool { visit(part); return feature == "" })
+			}
+			if feature != "" {
+				return false
+			}
+		}
+		return true
+	})
+	return feature
+}
+
 // forwardResponsesViaRawChatCompletions serves /v1/responses clients through an
 // upstream that only supports /v1/chat/completions.
 func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
@@ -52,6 +93,11 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	if err != nil {
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, fmt.Errorf("resolve responses tools: %w", err)
+	}
+	if feature := responsesNativeMedia(effectiveTools, responsesReq.Input); feature != "" {
+		err := fmt.Errorf("%s requires native Responses; this account only supports Chat Completions", feature)
+		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
 	}
 	customTools := apicompat.CustomToolNames(effectiveTools)
 	functionTools := apicompat.FunctionToolNames(effectiveTools)

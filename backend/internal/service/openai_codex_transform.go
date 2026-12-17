@@ -1590,6 +1590,10 @@ func filterCodexInput(input []any, preserveReferences bool) []any {
 }
 
 func normalizeCodexFilterCallID(itemType, id string, preserve bool) string {
+	// Video calls and their references use the opaque ID returned by the model.
+	if isCodexVideoCallItemType(itemType) {
+		return id
+	}
 	if preserve && len(id) <= codexCallIDMaxLength {
 		return id
 	}
@@ -1751,7 +1755,7 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 			copied = true
 		}
 
-		if isCodexToolCallItemType(typ) {
+		if isCodexToolCallItemType(typ) && !isCodexVideoCallItemType(typ) {
 			callID, ok := m["call_id"].(string)
 			if !ok || strings.TrimSpace(callID) == "" {
 				if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
@@ -1802,24 +1806,6 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		filtered = append(filtered, newItem)
 	}
 	return filtered
-}
-
-func isCodexToolCallItemType(typ string) bool {
-	switch typ {
-	case "function_call",
-		"tool_call",
-		"local_shell_call",
-		"tool_search_call",
-		"custom_tool_call",
-		"mcp_tool_call",
-		"function_call_output",
-		"mcp_tool_call_output",
-		"custom_tool_call_output",
-		"tool_search_output":
-		return true
-	default:
-		return false
-	}
 }
 
 // isCodexToolCallInputType 仅匹配 call-input 类型（不含 output），这些类型的

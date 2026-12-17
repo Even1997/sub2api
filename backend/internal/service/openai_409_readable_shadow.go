@@ -564,7 +564,10 @@ func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
 	}
 	var originalItems []gjson.Result
 	if hasAgentMessage && hasIndependentIntent {
-		originalItems = parseRawJSONView(clean).Get("input").Array()
+		originalItems = items
+		if removed {
+			originalItems = parseRawJSONView(clean).Get("input").Array()
+		}
 	}
 	if omitted, changed := omitOpenAIHistoricalCiphertext(clean); changed {
 		clean = omitted

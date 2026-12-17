@@ -3258,7 +3258,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	defer func() {
 		_ = wsConn.CloseNow()
 	}()
-	wsConn.SetReadLimit(service.ResolveOpenAIWSClientReadLimitBytes(h.cfg))
+	clientReadLimit := service.ResolveOpenAIWSClientReadLimitBytes(h.cfg)
+	wsConn.SetReadLimit(clientReadLimit)
+	ctx = service.WithOpenAIWSAudio(ctx, clientReadLimit)
+	audioCtx := ctx
+	c.Request = c.Request.WithContext(ctx)
 
 	firstMessageTimeout := service.ResolveOpenAIWSClientFirstMessageTimeout(h.cfg)
 	msgType, firstMessage, firstFrameArrivedAt, err := service.ReadOpenAIWSClientMessageWithArrival(
@@ -4186,6 +4190,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return nil
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
+				service.FinishOpenAIWSAudioTurn(audioCtx)
 				service.BeginAccountSlotReservation(ctx, account, c)(turnErr, result != nil && result.SucceededForScheduling())
 				turnStart := getTurnStart(turn)
 				// Each ingress samples its own forward boundary. Callback cleanup is

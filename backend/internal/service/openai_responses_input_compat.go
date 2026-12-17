@@ -103,6 +103,13 @@ func openAIResponsesMayNeedOrphanCleanupWithTypes(body []byte, outputTypes []str
 	return !jsonfast.Valid(body)
 }
 
+// The WS bridge may still need to join a video result to the preceding turn.
+// Keep it intact until replay, even when this input contains only the result.
+func openAIResponsesOrphanCleanupCandidate(typ string) bool {
+	typ = strings.TrimSpace(typ)
+	return isCodexToolCallOutputItemType(typ) && !isCodexVideoCallItemType(typ)
+}
+
 // sanitizeOpenAIResponsesOrphanToolOutputs removes tool-output items that have
 // no matching call or item reference anywhere in the current input. Named
 // function outputs without a call ID are standalone inputs, not orphan results.
@@ -125,7 +132,8 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 			}
 			continue
 		}
-		if !isCodexToolCallContextItemType(itemType) {
+		// A video call cannot supply context for an unrelated function output.
+		if !isCodexToolCallContextItemType(itemType) || isCodexVideoCallItemType(itemType) {
 			continue
 		}
 		if id := firstNonEmptyString(item["call_id"], item["id"]); id != "" {
@@ -141,7 +149,7 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 			continue
 		}
 		itemType := firstNonEmptyString(item["type"])
-		if !isCodexToolCallOutputItemType(itemType) {
+		if !openAIResponsesOrphanCleanupCandidate(itemType) {
 			continue
 		}
 
