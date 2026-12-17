@@ -19,6 +19,7 @@ import (
 )
 
 type videoTaskRepoStub struct {
+	locked           bool
 	created          []service.VideoTask
 	filter           service.VideoTaskFilter
 	owner            int64
@@ -45,7 +46,7 @@ func (r *videoTaskRepoStub) Get(_ context.Context, owner int64, id string) (*ser
 }
 
 func (r *videoTaskRepoStub) BeginRefresh(context.Context, int64, string) (bool, error) {
-	return true, nil
+	return !r.locked, nil
 }
 func (r *videoTaskRepoStub) SaveReceipt(context.Context, int64, string, *service.VideoTaskReceipt, string) error {
 	return nil
@@ -93,6 +94,35 @@ func TestVideoTaskListUsesSessionOwnerAndExplicitUTC(t *testing.T) {
 	}
 	for _, field := range []string{"user_id", "account_id", "group_id", "upstream_task_id", "key", "url"} {
 		require.False(t, gjson.Get(body, "data.items.0."+field).Exists(), field)
+	}
+}
+
+func TestVideoTaskRefreshOnlyRequeriesWhenClaimed(t *testing.T) {
+	const id = "1489f9a5-08cb-408e-9549-5ca9a0842ee0"
+	for _, path := range []string{"/video-tasks", "/video-tasks/" + id} {
+		for _, locked := range []bool{true, false} {
+			repo := &videoTaskRepoStub{locked: locked, task: &service.VideoTask{ID: id, UserID: 42, Status: "submitted"}}
+			reader := &videoTaskReaderStub{}
+			h := &VideoTaskHandler{repo: repo, reader: reader}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest("GET", path+"?refresh=1", nil)
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 42})
+			if path == "/video-tasks" {
+				h.List(c)
+			} else {
+				c.AddParam("id", id)
+				h.Get(c)
+			}
+			require.Equal(t, 200, w.Code)
+			if locked {
+				require.Equal(t, 1, repo.calls)
+				require.Zero(t, reader.calls)
+			} else {
+				require.Equal(t, 2, repo.calls)
+				require.Equal(t, 1, reader.calls)
+			}
+		}
 	}
 }
 
@@ -152,10 +182,11 @@ func TestVideoTaskCaptureRedactsBeforeTruncatingAndSurvivesDisconnect(t *testing
 				&service.APIKey{ID: 17, UserID: 42, Key: "short-key"},
 				&service.Account{ID: 9, Credentials: map[string]any{"api_key": "upstream-secret"}},
 				"video-fixture", "fixture-model", "2026-12-01T10:00:00Z",
-				service.GrokMediaRequestInfo{Prompt: prefix + " " + strings.Repeat("private prompt ", 20)})
+				service.GrokMediaRequestInfo{Size: prefix, Resolution: "720p", Prompt: prefix + " " + strings.Repeat("private prompt ", 20)})
 			require.Len(t, repo.created, 1)
 			require.NoError(t, repo.createContextErr, "accepted job history must survive the caller's disconnect")
 			task := repo.created[0]
+			require.Equal(t, "720p", *task.RequestedResolution)
 			require.NotNil(t, task.PromptSummary)
 			require.NotContains(t, *task.PromptSummary, prefix)
 			require.NotContains(t, *task.PromptSummary, "signature")

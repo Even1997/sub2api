@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -48,30 +49,7 @@ func (h *VideoTaskHandler) List(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Video task history unavailable; retry reading later")
 		return
 	}
-	if c.Query("refresh") == "1" && h.reader != nil {
-		candidates := append([]service.VideoTask(nil), items...)
-		sort.SliceStable(candidates, func(i, j int) bool {
-			if candidates[i].RefreshedAt == nil {
-				return candidates[j].RefreshedAt != nil
-			}
-			return candidates[j].RefreshedAt != nil && candidates[i].RefreshedAt.Before(*candidates[j].RefreshedAt)
-		})
-		var wg sync.WaitGroup
-		count := 0
-		for i := range candidates {
-			if service.VideoTaskTerminal(candidates[i].Status) {
-				continue
-			}
-			if count == 4 {
-				break
-			}
-			count++
-			task := candidates[i]
-			child := c.Copy()
-			wg.Add(1)
-			go func() { defer wg.Done(); h.refresh(child, &task) }()
-		}
-		wg.Wait()
+	if c.Query("refresh") == "1" && h.reader != nil && h.refreshPending(c, items) {
 		readCtx, readCancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer readCancel()
 		items, total, err = h.repo.List(readCtx, f)
@@ -111,8 +89,7 @@ func (h *VideoTaskHandler) Get(c *gin.Context) {
 		response.NotFound(c, "Video task not found")
 		return
 	}
-	if c.Query("refresh") == "1" && h.reader != nil {
-		h.refresh(c, task)
+	if c.Query("refresh") == "1" && h.reader != nil && h.refresh(c, task) {
 		readCtx, readCancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer readCancel()
 		task, err = h.repo.Get(readCtx, subject.UserID, id)
@@ -124,12 +101,39 @@ func (h *VideoTaskHandler) Get(c *gin.Context) {
 	response.Success(c, task)
 }
 
-func (h *VideoTaskHandler) refresh(c *gin.Context, task *service.VideoTask) {
+// Re-query only if at least one refresh ran: the new status can change
+// filter membership, pagination and the cost joined from usage logs.
+func (h *VideoTaskHandler) refreshPending(c *gin.Context, items []service.VideoTask) bool {
+	var pending []*service.VideoTask
+	for i := range items {
+		if !service.VideoTaskTerminal(items[i].Status) {
+			pending = append(pending, &items[i])
+		}
+	}
+	sort.SliceStable(pending, func(i, j int) bool {
+		a, b := pending[i].RefreshedAt, pending[j].RefreshedAt
+		return b != nil && (a == nil || a.Before(*b))
+	})
+	var refreshed atomic.Bool
+	var wg sync.WaitGroup
+	for _, task := range pending[:min(4, len(pending))] {
+		child := c.Copy()
+		wg.Go(func() {
+			if h.refresh(child, task) {
+				refreshed.Store(true)
+			}
+		})
+	}
+	wg.Wait()
+	return refreshed.Load()
+}
+
+func (h *VideoTaskHandler) refresh(c *gin.Context, task *service.VideoTask) bool {
 	child, cancel := videoTaskReadContext(c, 8*time.Second)
 	defer cancel()
 	claimed, err := h.repo.BeginRefresh(child.Request.Context(), task.UserID, task.ID)
 	if err != nil || !claimed {
-		return
+		return false
 	}
 	receipt, err := h.reader.Receipt(child, task)
 	code := ""
@@ -142,6 +146,7 @@ func (h *VideoTaskHandler) refresh(c *gin.Context, task *service.VideoTask) {
 	writeCtx, writeCancel := context.WithTimeout(c.Request.Context(), time.Second)
 	defer writeCancel()
 	_ = h.repo.SaveReceipt(writeCtx, task.UserID, task.ID, receipt, code)
+	return true
 }
 
 func (h *VideoTaskHandler) Keys(c *gin.Context) {
@@ -202,7 +207,11 @@ func (h *VideoTaskHandler) Content(c *gin.Context) {
 		response.Error(c, 502, "Video media is not ready, has expired, or could not be read; retry reading later")
 		return
 	}
-	c.Header("Content-Disposition", `inline; filename="video-`+id+`.mp4"`)
+	ext := ".mp4"
+	if kind == "video/webm" {
+		ext = ".webm"
+	}
+	c.Header("Content-Disposition", `inline; filename="video-`+id+ext+`"`)
 	c.Data(http.StatusOK, kind, body)
 }
 

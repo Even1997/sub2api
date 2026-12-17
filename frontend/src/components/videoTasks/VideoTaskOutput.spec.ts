@@ -25,6 +25,17 @@ describe('per-output media', () => {
     expect(wrapper.find('video').exists()).toBe(false)
     wrapper.unmount()
   })
+  it('keeps playback intact when polling replaces metadata for the same output', async () => {
+    const wrapper = mount(VideoTaskOutput, { props: { taskId: 'task-one', output: { id: 'a', availability: 'unverified' }, index: 0, visible: true } })
+    await flushPromises()
+    await wrapper.setProps({ output: { id: 'a', availability: 'unverified' } })
+    expect(videoTasksAPI.media).toHaveBeenCalledTimes(1)
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled()
+    await wrapper.setProps({ output: { id: 'b', availability: 'unverified' } })
+    expect(videoTasksAPI.media).toHaveBeenCalledTimes(2)
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
   it('cancels pending media when hidden and ignores a late response', async () => {
     let finish!: (blob: Blob) => void
     vi.mocked(videoTasksAPI.media).mockImplementation(() => new Promise(resolve => { finish = resolve }))

@@ -17,6 +17,7 @@ beforeEach(() => {
   vi.useFakeTimers()
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
   vi.mocked(videoTasksAPI.list).mockReset().mockResolvedValue(page('a'))
+  vi.mocked(videoTasksAPI.get).mockReset().mockResolvedValue(row('a'))
   vi.mocked(videoTasksAPI.keys).mockReset().mockResolvedValue([])
 })
 afterEach(() => { wrapper?.unmount(); vi.useRealTimers(); vi.restoreAllMocks() })
@@ -48,6 +49,40 @@ describe('video task reads', () => {
     expect(videoTasksAPI.list).toHaveBeenCalledTimes(before)
     wrapper!.unmount(); wrapper = undefined
     expect(vi.getTimerCount()).toBe(0)
+  })
+  it('reuses a refreshed list row and stops polling when the selected task completes', async () => {
+    install(); await flushPromises()
+    await vm.open(vm.items.value[0]!)
+    vi.mocked(videoTasksAPI.list).mockResolvedValue(page('a', 'completed'))
+    await vi.advanceTimersByTimeAsync(10_000); await flushPromises()
+    expect(vm.selected.value?.status).toBe('completed')
+    expect(videoTasksAPI.get).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(videoTasksAPI.list).toHaveBeenCalledTimes(2)
+  })
+  it('keeps following a pending detail skipped by the batch and updates its list row', async () => {
+    install(); await flushPromises()
+    await vm.open(vm.items.value[0]!)
+    vi.mocked(videoTasksAPI.get).mockResolvedValue(row('a', 'completed'))
+    await vi.advanceTimersByTimeAsync(10_000); await flushPromises()
+    expect(vm.items.value[0]?.status).toBe('completed')
+    expect(vm.selected.value?.status).toBe('completed')
+    expect(videoTasksAPI.get).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(videoTasksAPI.list).toHaveBeenCalledTimes(2)
+  })
+  it('does not regress a manual completion if an older list finishes later', async () => {
+    install(); await flushPromises()
+    await vm.open(vm.items.value[0]!)
+    let resolve!: (value: ReturnType<typeof page>) => void
+    vi.mocked(videoTasksAPI.list).mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    const list = vm.refresh()
+    vi.mocked(videoTasksAPI.get).mockResolvedValue(row('a', 'completed'))
+    await vm.retryDetail()
+    resolve(page('a'))
+    await list
+    expect(vm.items.value[0]?.status).toBe('completed')
+    expect(vm.selected.value?.status).toBe('completed')
   })
   it('bounds automatic polling and permits a deliberate manual refresh', async () => {
     install(); await flushPromises()

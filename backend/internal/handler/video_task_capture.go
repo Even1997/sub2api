@@ -2,7 +2,6 @@ package handler
 
 import (
 	"context"
-	"regexp"
 	"strings"
 	"time"
 
@@ -13,8 +12,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
-
-var videoTaskPromptURL = regexp.MustCompile(`(?i)(?:https?://|data:)[^\s<>"']+`)
 
 // Capture only the accepted request's metadata, never the body or upstream
 // receipt. A history outage must not turn an accepted paid POST into a retry.
@@ -28,26 +25,21 @@ func (h *OpenAIGatewayHandler) rememberVideoTask(c *gin.Context, endpoint servic
 	if err != nil {
 		created = time.Now()
 	}
+	prompt := info.Prompt
 	for _, secret := range []string{key.Key, account.GetCredential("api_key"), account.GetCredential("access_token")} {
 		if secret != "" {
 			model = strings.ReplaceAll(model, secret, "[redacted]")
+			prompt = strings.ReplaceAll(prompt, secret, "[redacted]")
 		}
 	}
 	model = service.VideoTaskPublicText(model)
 	task := service.VideoTask{ID: uuid.NewString(), TaskID: taskID, UserID: key.UserID, APIKeyID: key.ID,
 		AccountID: account.ID, GroupID: key.GroupID, Platform: account.Platform, Model: model, Protocol: string(endpoint), Endpoint: GetInboundEndpoint(c),
 		Status: "submitted", CreatedAt: created.UTC()}
-	prompt := info.Prompt
-	for _, secret := range []string{key.Key, account.GetCredential("api_key"), account.GetCredential("access_token")} {
-		if secret != "" {
-			prompt = strings.ReplaceAll(prompt, secret, "[redacted]")
-		}
-	}
-	prompt = videoTaskPromptURL.ReplaceAllString(prompt, "[link removed]")
-	if preview := securityaudit.BuildPromptPreview(strings.ReplaceAll(prompt, "\x00", ""), securityaudit.DefaultPromptPreviewMaxRunes); preview != "" {
+	if preview := securityaudit.BuildPromptPreview(service.VideoTaskPublicText(prompt), securityaudit.DefaultPromptPreviewMaxRunes); preview != "" {
 		task.PromptSummary = &preview
 	}
-	if resolution := firstNonEmptyString(info.Size, info.Resolution); resolution != "" {
+	if resolution := service.VideoTaskResolution(info.Size, info.Resolution); resolution != "" {
 		task.RequestedResolution = &resolution
 	}
 	if info.DurationSeconds > 0 {

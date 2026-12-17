@@ -14,7 +14,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { videoTasksAPI, type VideoOutput } from '@/api/videoTasks'
 
@@ -43,10 +43,9 @@ async function load() {
   } catch { if (!request.signal.aborted && current === generation) error.value = true }
   finally { if (current === generation) loading.value = false }
 }
-watch(() => [props.taskId, props.output.id, props.visible], () => {
-  release()
+watch([() => props.taskId, () => props.output.id, () => props.visible], () => {
   if (props.visible && props.index === 0) void load()
-})
-onMounted(() => { if (props.visible && props.index === 0) void load() })
+  else release()
+}, { immediate: true })
 onUnmounted(release)
 </script>

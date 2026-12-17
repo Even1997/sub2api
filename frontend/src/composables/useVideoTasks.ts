@@ -4,6 +4,12 @@ import { videoTasksAPI, type VideoTask, type VideoTaskFilters, type VideoTaskQue
 export const isVideoTaskTerminal = (status: string) => ['completed', 'failed', 'cancelled'].includes(status)
 const emptyFilters = (): VideoTaskFilters => ({ task_id: '', model: '', status: '', api_key_id: '', created_after: '', created_before: '' })
 
+// A list read and a manual detail refresh can finish in either order.
+function isOlder(task: VideoTask, current: VideoTask) {
+  if (isVideoTaskTerminal(current.status) && !isVideoTaskTerminal(task.status)) return true
+  return !!current.refreshed_at && (!task.refreshed_at || Date.parse(task.refreshed_at) < Date.parse(current.refreshed_at))
+}
+
 export function useVideoTasks() {
   const filters = reactive(emptyFilters())
   const items = ref<VideoTask[]>([])
@@ -35,7 +41,13 @@ export function useVideoTasks() {
     detailError.value = false
     try {
       const task = await videoTasksAPI.get(id, refresh, controller.signal)
-      if (!disposed && !controller.signal.aborted && current === detailGeneration && selected.value?.id === id) selected.value = task
+      if (disposed || controller.signal.aborted || current !== detailGeneration || selected.value?.id !== id) return
+      if (isOlder(task, selected.value)) return
+      selected.value = task
+      const index = items.value.findIndex(row => row.id === id)
+      if (index < 0) return
+      if (applied.status && task.status !== applied.status) await load()
+      else items.value[index] = task
     } catch {
       if (!controller.signal.aborted && current === detailGeneration) detailError.value = true
     } finally {
@@ -57,7 +69,21 @@ export function useVideoTasks() {
       const lastPage = Math.max(1, result.pages)
       if (page.value > lastPage) { page.value = lastPage; await load(automatic); return }
       items.value = result.items; total.value = result.total
-      if (selected.value) await readDetail(!isVideoTaskTerminal(selected.value.status))
+      const detail = selected.value
+      if (!detail) return
+      const index = items.value.findIndex(row => row.id === detail.id)
+      const row = items.value[index]
+      if (row && isOlder(row, detail)) {
+        items.value[index] = detail
+        return
+      }
+      // The list includes the complete DTO but refreshes at most four tasks.
+      if (row && (isVideoTaskTerminal(row.status) || row.refreshed_at !== detail.refreshed_at)) {
+        selected.value = row
+        detailError.value = false
+      } else if (!detailLoading.value && !isVideoTaskTerminal(detail.status)) {
+        await readDetail(true)
+      }
     } catch {
       if (!controller.signal.aborted && current === generation) error.value = true
     } finally {
