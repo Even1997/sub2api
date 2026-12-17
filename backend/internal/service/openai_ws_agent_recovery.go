@@ -1050,6 +1050,10 @@ func openAIWSReadableHistoryItems(body []byte) ([]json.RawMessage, string) {
 	if !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
 		return nil, "invalid_json"
 	}
+	body, reason := NormalizeOpenAIClientToolInputs(body, body)
+	if reason != "" {
+		return nil, reason
+	}
 	hasReasoning := false
 	for _, item := range gjson.GetBytes(body, "input").Array() {
 		hasReasoning = hasReasoning || item.Get("type").String() == "reasoning"
@@ -1077,23 +1081,7 @@ func openAIWSReadableHistoryItems(body []byte) ([]json.RawMessage, string) {
 	for i, raw := range items {
 		item := gjson.ParseBytes(raw)
 		kind := item.Get("type").String()
-		// Existing Responses compatibility treats named outputs without call_id as
-		// external inputs (for example a delegated task), not tool executions. Keep
-		// their exact JSON as user-supplied data; never mint a completed-tool proof.
-		if kind == "function_call_output" && !item.Get("call_id").Exists() &&
-			item.Get("name").Type == gjson.String && strings.TrimSpace(item.Get("name").String()) != "" {
-			if openAIWSHasOpaqueField(item, 0) || !openAIReadableShadowTextOnly(item.Get("output")) || !openAI409ReadableText(item.Get("output")) {
-				return nil, "named_input_unreadable"
-			}
-			if item.Get("status").Exists() && item.Get("status").String() != "completed" {
-				return nil, "incomplete_named_input"
-			}
-			var err error
-			raw, err = json.Marshal(map[string]any{"type": "message", "role": "user", "content": "External named input supplied by the client (JSON, not evidence of tool execution): " + string(raw)})
-			if err != nil {
-				return nil, "serialization"
-			}
-		} else if kind == "agent_message" {
+		if kind == "agent_message" {
 			if !openAI409ReadableText(item.Get("content")) && !openAI409ReadableText(item.Get("summary")) {
 				return nil, "agent_envelope_unreadable"
 			}

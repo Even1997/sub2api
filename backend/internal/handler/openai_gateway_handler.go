@@ -880,6 +880,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	bindOpenAIPriorityObservation(c, apiKey.GroupID, reqModel, body)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
 
+	// Preserve the original ownership and session checks. Audit exactly the
+	// client context that will be forwarded and used to prepare replay.
+	body, inputFailure := service.NormalizeOpenAIClientToolInputs(body, sessionHashBody)
+	if inputFailure != "" {
+		reqLog.Warn("openai.request_validation_failed",
+			zap.String("reason", "function_call_output_missing_call_id"),
+			zap.String("detail", inputFailure))
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", functionCallOutputIdentityError)
+		return
+	}
+
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, body); decision != nil && !decision.AllowNextStage {
 		h.openAISecurityAuditError(c, decision)
 		return
@@ -2364,6 +2375,8 @@ func normalizeOpenAICustomToolResults(body []byte) ([]byte, error) {
 	return repaired.Bytes(), nil
 }
 
+const functionCallOutputIdentityError = "function_call_output requires call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2"
+
 func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger) bool {
 	if !bytes.Contains(body, []byte("function_call_output")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
 		return true
@@ -2386,7 +2399,7 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 		reqLog.Warn("openai.request_validation_failed",
 			zap.String("reason", "function_call_output_missing_call_id"),
 		)
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2")
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", functionCallOutputIdentityError)
 		return false
 	}
 	if validation.HasItemReferenceForAllCallIDs {
@@ -2483,24 +2496,18 @@ func codexInputHasBootstrapCandidate(body []byte, _ bool, delegation bool) bool 
 	return found
 }
 
-func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]any) bool, allowHistoricalContext bool) ([]byte, bool) {
+func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(gjson.Result) bool, allowHistoricalContext bool) ([]byte, bool) {
 	if !hasUniqueJSONMembers(body) {
 		return body, false
 	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	var request map[string]any
-	if err := decoder.Decode(&request); err != nil {
-		return body, false
-	}
-	if previousResponseID, exists := request["previous_response_id"]; exists {
-		value, ok := previousResponseID.(string)
-		if !ok || (!allowHistoricalContext && strings.TrimSpace(value) != "") {
+	request := rawJSONView(body)
+	if previous := request.Get("previous_response_id"); previous.Exists() {
+		if previous.Type != gjson.String || (!allowHistoricalContext && strings.TrimSpace(previous.Str) != "") {
 			return body, false
 		}
 	}
-	input, ok := request["input"].([]any)
-	if !ok {
+	input := request.Get("input")
+	if !input.IsArray() {
 		return body, false
 	}
 
@@ -2508,62 +2515,48 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 	// so classify by the wire type shape instead of maintaining an incomplete
 	// allowlist. Delegation may coexist with historical anchors only when their
 	// IDs make them unambiguous; automation retains the bootstrap-only boundary.
-	for _, raw := range input {
-		item, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		typ := stringField(item, "type")
+	var normalized bytes.Buffer
+	start := 0
+	for _, item := range input.Array() {
+		typ := item.Get("type").Str
 		if isCandidate(item) {
-			callIDValue, exists := item["call_id"]
-			callID, isString := callIDValue.(string)
-			if exists && (!isString || strings.TrimSpace(callID) != "") {
+			if !service.IsOpenAIStandaloneClientContext(item) {
 				return body, false
 			}
+			message, err := json.Marshal(map[string]any{
+				"type": "message",
+				"role": "user",
+				"content": []map[string]string{{
+					"type": "input_text",
+					"text": item.Get("output").Str,
+				}},
+			})
+			if err != nil {
+				return body, false
+			}
+			normalized.Write(body[start:item.Index])
+			normalized.Write(message)
+			start = item.Index + len(item.Raw)
 			continue
 		}
 		if typ == "item_reference" {
-			if allowHistoricalContext && strings.TrimSpace(stringField(item, "id")) != "" {
+			if allowHistoricalContext && strings.TrimSpace(item.Get("id").Str) != "" {
 				continue
 			}
 			return body, false
 		}
 		if strings.HasSuffix(typ, "_call") || isResponsesCallOutputType(typ) {
-			if allowHistoricalContext && strings.TrimSpace(stringField(item, "call_id")) != "" {
+			if allowHistoricalContext && strings.TrimSpace(item.Get("call_id").Str) != "" {
 				continue
 			}
 			return body, false
 		}
 	}
-
-	changed := false
-	for i, raw := range input {
-		item, ok := raw.(map[string]any)
-		if !ok || !isCandidate(item) {
-			continue
-		}
-		output, ok := item["output"].(string)
-		if !ok {
-			continue
-		}
-		input[i] = map[string]any{
-			"type": "message",
-			"role": "user",
-			"content": []any{map[string]any{
-				"type": "input_text",
-				"text": output,
-			}},
-		}
-		changed = true
-	}
-	if !changed {
+	if start == 0 {
 		return body, false
 	}
-	normalized, err := json.Marshal(request)
-	if err != nil {
-		return body, false
-	}
-	return normalized, true
+	normalized.Write(body[start:])
+	return normalized.Bytes(), true
 }
 
 func hasUniqueJSONMembers(body []byte) bool {
@@ -2574,28 +2567,19 @@ func isResponsesCallOutputType(typ string) bool {
 	return strings.HasSuffix(typ, "_call_output") || typ == "tool_search_output"
 }
 
-func isCodexDelegationCandidate(item map[string]any) bool {
-	if stringField(item, "type") != "function_call_output" ||
-		!isCodexDelegationTool(stringField(item, "namespace"), stringField(item, "name")) {
-		return false
-	}
-	output, ok := item["output"].(string)
-	return ok && validCodexDelegationEnvelope(output)
+func isCodexDelegationCandidate(item gjson.Result) bool {
+	return item.Get("type").Str == "function_call_output" &&
+		isCodexDelegationTool(item.Get("namespace").Str, item.Get("name").Str) &&
+		validCodexDelegationEnvelope(item.Get("output").Str)
 }
 
-func isCodexAutomationCandidate(item map[string]any) bool {
-	if stringField(item, "type") != "function_call_output" ||
-		stringField(item, "namespace") != "codex_app" ||
-		stringField(item, "name") != "automation_update" {
+func isCodexAutomationCandidate(item gjson.Result) bool {
+	if item.Get("type").Str != "function_call_output" ||
+		item.Get("namespace").Str != "codex_app" || item.Get("name").Str != "automation_update" {
 		return false
 	}
-	output, ok := item["output"].(string)
-	return ok && (validCodexAutomationBootstrap(output) || validCodexAutomationHeartbeat(output))
-}
-
-func stringField(item map[string]any, key string) string {
-	value, _ := item[key].(string)
-	return value
+	output := item.Get("output").Str
+	return validCodexAutomationBootstrap(output) || validCodexAutomationHeartbeat(output)
 }
 
 func isCodexDelegationTool(namespace, name string) bool {

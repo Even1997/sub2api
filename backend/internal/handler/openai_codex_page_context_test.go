@@ -68,7 +68,7 @@ func TestOpenAIResponsesCodexPageContextReachesUpstream(t *testing.T) {
 				w := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(w)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(
-					fmt.Sprintf(`{"model":%q,"stream":%t,"input":[%s,%s,{"role":"user","content":"hello"}]}`, model, stream, codexPageContextInput, codexDesktopTextContextInput)))
+					fmt.Sprintf(`{"model":%q,"stream":%t,"input":[%s,%s,{"type":"function_call_output","namespace":"agent","name":"new_desktop_context","output":"client context"},{"role":"user","content":"hello"}]}`, model, stream, codexPageContextInput, codexDesktopTextContextInput)))
 				c.Request.Header.Set("Content-Type", "application/json")
 				groupID := int64(3132)
 				c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
@@ -86,10 +86,57 @@ func TestOpenAIResponsesCodexPageContextReachesUpstream(t *testing.T) {
 				require.Equal(t, "<external_codex_apps_selected_page_part_1_of_1>\nCompanion Page snapshot part 1 of 1:\n{\"page_id\":null,\"document_view\":null}\n</external_codex_apps_selected_page_part_1_of_1>", gjson.GetBytes(upstream.body, "input.1.content.0.text").String())
 				require.Equal(t, "<external_terminal_info>terminal fixture</external_terminal_info>", gjson.GetBytes(upstream.body, "input.2.content.0.text").String())
 				require.Equal(t, `<external_browser_tabs><in-app-browser-context source="ambient-ui-state">tabs</in-app-browser-context></external_browser_tabs>`, gjson.GetBytes(upstream.body, "input.3.content.0.text").String())
+				require.Equal(t, "user", gjson.GetBytes(upstream.body, "input.4.role").String())
+				require.Contains(t, gjson.GetBytes(upstream.body, "input.4.content").String(), "client context")
+				require.Contains(t, gjson.GetBytes(upstream.body, "input.4.content").String(), "not evidence of tool execution")
+				require.Contains(t, gjson.GetBytes(upstream.body, "input.5.content").String(), "hello")
 				require.False(t, gjson.GetBytes(upstream.body, `input.#(type=="function_call_output")`).Exists())
 				require.Contains(t, w.Body.String(), "resp_page_context")
 			})
 		}
+	}
+}
+
+func TestOpenAIResponsesClientToolInputs(t *testing.T) {
+	const task = `{"role":"user","content":"continue the task"}`
+	const anonymous = `{"type":"function_call_output","output":"client fixture"}`
+	const page = `{"type":"function_call_output","namespace":"agent","name":"terminal_info","output":"client fixture"`
+	const call = `{"type":"function_call","name":"lookup","call_id":"fc_test","arguments":"{}"}`
+	const alias = `{"type":"function_call_output","tool_call_id":"fc_test","output":"client fixture"}`
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"anonymous with task", anonymous + "," + task, "Unverified client context"},
+		{"blank IDs with task", `{"type":"function_call_output","call_id":"","tool_call_id":" ","output":"client fixture"},` + task, "Unverified client context"},
+		{"matching alias", call + "," + alias, "fc_test"},
+		{"no original task", page + "}," + anonymous, ""},
+		{"pending page", page + `,"status":"in_progress"}`, ""},
+		{"encrypted page", page + `,"meta":{"encrypted_content":"private"}}`, ""},
+		{"delegation with unrelated alias", `{"type":"function_call_output","namespace":"codex_app","name":"create_thread","output":"` + delegationEnvelope + `","tool_call_id":"unknown"}`, ""},
+		{"incomplete automation", `{"type":"function_call_output","namespace":"codex_app","name":"automation_update","status":"in_progress","output":` + mustJSON(t, codexAutomationBootstrap("project-review", "never", automationBootstrapPrompt)) + "}", ""},
+		{"ambiguous result", call + "," + call + "," + alias, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &codexPageContextUpstream{}
+			h := newOpenAIResponsesFailoverTestHandler(t, upstream)
+			c, w := newAstraProFailoverContext(t, `{"model":"gpt-6-astra","input":[`+tc.input+`]}`)
+			h.Responses(c)
+			if tc.want == "" {
+				require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+				require.Empty(t, upstream.body)
+				require.NotContains(t, w.Body.String(), "client fixture")
+				return
+			}
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Contains(t, string(upstream.body), "client fixture")
+			if tc.want == "fc_test" {
+				require.Equal(t, tc.want, gjson.GetBytes(upstream.body, "input.1.call_id").Str)
+				require.False(t, gjson.GetBytes(upstream.body, "input.1.tool_call_id").Exists())
+			} else {
+				require.Contains(t, gjson.GetBytes(upstream.body, "input.0.content").Str, tc.want)
+				require.Contains(t, gjson.GetBytes(upstream.body, "input.1.content").Str, "continue the task")
+			}
+		})
 	}
 }
 

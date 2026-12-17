@@ -16,6 +16,7 @@ func TestOpenAIWSHistoryReadableShapes(t *testing.T) {
 		{"readable_agent", `{"type":"agent_message","content":[{"type":"input_text","text":"fixture readable delegation 中文"}],"encrypted_content":"fixture-opaque-history"}`, "fixture readable delegation 中文"},
 		{"summary_agent", `{"type":"agent_message","summary":[{"type":"summary_text","text":"fixture retained task"}],"encrypted_content":"fixture-opaque-history"}`, "fixture retained task"},
 		{"named_task", `{"type":"function_call_output","name":"task","output":"fixture delegated task 中文 9007199254740993"}`, "fixture delegated task 中文 9007199254740993"},
+		{"unverified_context", `{"type":"function_call_output","output":"fixture client context"}`, "Unverified client context"},
 		{"compaction", `{"type":"compaction","summary":"fixture readable progress","encrypted_content":"fixture-opaque-history"}`, "fixture readable progress"},
 		{"compaction_summary", `{"type":"compaction_summary","content":[{"type":"summary_text","text":"fixture summary"}],"encrypted_content":"fixture-opaque-history"}`, "fixture summary"},
 		{"item_reference", `{"type":"item_reference","id":"fixture-private-reference"}`, openAIHistoricalCiphertextOmitted},

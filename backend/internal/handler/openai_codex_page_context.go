@@ -8,6 +8,7 @@ import (
 	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -137,11 +138,8 @@ func isCodexDesktopContext(item gjson.Result) bool {
 	if item.Get("type").String() != "function_call_output" || item.Get("namespace").String() != "agent" {
 		return false
 	}
-	for _, field := range []string{"call_id", "tool_call_id"} {
-		id := item.Get(field)
-		if id.Exists() && (id.Type != gjson.String || strings.TrimSpace(id.String()) != "") {
-			return false
-		}
+	if !service.IsOpenAIStandaloneClientContext(item) {
+		return false
 	}
 	output := item.Get("output")
 	if output.Type != gjson.String {
