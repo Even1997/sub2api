@@ -754,8 +754,8 @@ func (s *OpsAlertEvaluatorService) maybeSendAlertEmail(ctx context.Context, runt
 				continue
 			}
 		}
-		subject := fmt.Sprintf("[Ops Alert][%s] %s", strings.TrimSpace(rule.Severity), strings.TrimSpace(rule.Name))
-		body := buildOpsAlertEmailBody(rule, event)
+		subject := fmt.Sprintf("[Ops Alert][%s] %s", variables["severity"], variables["rule_name"])
+		body := buildOpsAlertEmailBody(variables)
 		if summary != "" {
 			body = summary + body
 		}
@@ -812,22 +812,14 @@ func opsAlertEmailVariables(rule *OpsAlertRule, event *OpsAlertEvent) map[string
 			variables["alert_description"] = strings.TrimSpace(event.Description)
 		}
 	}
+	for _, field := range []string{"rule_name", "severity", "metric_type", "operator", "alert_status"} {
+		variables[field] = opsAlertSafeText(variables[field], 80)
+	}
+	variables["alert_description"] = opsAlertSafeText(variables["alert_description"], 320)
 	return variables
 }
 
-func buildOpsAlertEmailBody(rule *OpsAlertRule, event *OpsAlertEvent) string {
-	if rule == nil || event == nil {
-		return ""
-	}
-	metric := strings.TrimSpace(rule.MetricType)
-	value := "-"
-	threshold := fmt.Sprintf("%.2f", rule.Threshold)
-	if event.MetricValue != nil {
-		value = fmt.Sprintf("%.2f", *event.MetricValue)
-	}
-	if event.ThresholdValue != nil {
-		threshold = fmt.Sprintf("%.2f", *event.ThresholdValue)
-	}
+func buildOpsAlertEmailBody(v map[string]string) string {
 	return fmt.Sprintf(`
 <h2>Ops Alert</h2>
 <p><b>Rule</b>: %s</p>
@@ -837,14 +829,14 @@ func buildOpsAlertEmailBody(rule *OpsAlertRule, event *OpsAlertEvent) string {
 <p><b>Fired at</b>: %s</p>
 <p><b>Description</b>: %s</p>
 `,
-		htmlEscape(rule.Name),
-		htmlEscape(rule.Severity),
-		htmlEscape(event.Status),
-		htmlEscape(metric),
-		htmlEscape(rule.Operator),
-		htmlEscape(fmt.Sprintf("%s (threshold %s)", value, threshold)),
-		event.FiredAt.Format(time.RFC3339),
-		htmlEscape(event.Description),
+		htmlEscape(v["rule_name"]),
+		htmlEscape(v["severity"]),
+		htmlEscape(v["alert_status"]),
+		htmlEscape(v["metric_type"]),
+		htmlEscape(v["operator"]),
+		htmlEscape(fmt.Sprintf("%s (threshold %s)", v["metric_value"], v["threshold_value"])),
+		htmlEscape(v["triggered_at"]),
+		htmlEscape(v["alert_description"]),
 	)
 }
 

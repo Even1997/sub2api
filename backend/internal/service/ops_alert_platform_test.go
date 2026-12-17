@@ -52,3 +52,20 @@ func TestOpsAlertPlatformUncertainResults(t *testing.T) {
 	require.NotContains(t, body, "<script>")
 	require.Contains(t, body, "&lt;script&gt;")
 }
+
+func TestOpsAlertRedactsDeliveryMetadata(t *testing.T) {
+	rule := &OpsAlertRule{Name: "provider\r\nuser@example.test key=demo api_key=sk-testprovider123456789", MetricType: "error_rate", Operator: ">", Threshold: 20}
+	event := &OpsAlertEvent{Description: "<group> 192.168.2.7 https://private.test/path?session=x Bearer abcdefghi Cookie: private=secret"}
+	variables := opsAlertEmailVariables(rule, event)
+	result := opsAlertPlatformResult{available: true, rows: []OpsAlertPlatformStats{{Platform: "tenant@example.test", Failed: 7}}}
+	head, table := result.summary(rule, OpsDashboardFilter{}, "zh")
+	body := buildOpsAlertEmailBody(variables)
+	require.Contains(t, body, "&lt;group&gt;")
+	require.Contains(t, table, "流式请求的结束事件")
+	require.NotContains(t, variables["rule_name"], "\n")
+	for _, secret := range []string{"@example.test", "192.168.", "private.test", "abcdefghi", "private=secret", "sk-testprovider"} {
+		require.NotContains(t, body+head+table+variables["rule_name"]+variables["alert_description"], secret)
+	}
+	require.Equal(t, "a b", opsAlertSafeText(" a\r\n b ", 80))
+	require.Equal(t, "中文…", opsAlertSafeText("中文标题", 2))
+}
