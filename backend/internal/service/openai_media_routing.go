@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
+
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -121,7 +123,7 @@ func openAIMediaRouteExcluded(ctx context.Context) bool {
 }
 
 func openAIMediaRequirements(body []byte) openAIMediaCapability {
-	if !bytes.Contains(body, []byte("video_")) && !bytes.Contains(body, []byte("input_audio")) && !bytes.Contains(body, []byte(`\u`)) {
+	if !bytes.Contains(body, []byte("video_")) && !bytes.Contains(body, []byte("input_audio")) && !jsonfast.HasASCIIIdentUnicodeEscape(body) {
 		return 0
 	}
 	root := parseRawJSONView(body)

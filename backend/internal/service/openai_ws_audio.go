@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonfast"
+
 	coderws "github.com/coder/websocket"
 	"github.com/tidwall/gjson"
 )
@@ -100,7 +102,7 @@ func (b *wsAudioBuffers) process(body []byte, now int64) ([]byte, map[string]any
 		return nil, ack, err
 	}
 	var size int
-	if bytes.Contains(body, []byte("content_part_buffer_reference")) || bytes.Contains(body, []byte(`\u`)) {
+	if bytes.Contains(body, []byte("content_part_buffer_reference")) || jsonfast.HasASCIIIdentUnicodeEscape(body) {
 		var err error
 		body, size, err = b.expand(body, root)
 		if err != nil {

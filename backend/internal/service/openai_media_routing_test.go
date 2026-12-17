@@ -24,6 +24,7 @@ func TestOpenAIMediaCapabilityIsolation(t *testing.T) {
 	video := input(`{"type":"input_video_reference","execution":"client","video_id":"clip"}`)
 	audio := input(`{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}`)
 	hosted := input(`{"type":"input_video_reference","execution":"server","file_id":"file-a"}`)
+	require.Equal(t, mediaAudio, openAIMediaRequirements(input(`{"type":"input\u005faudio","audio_url":"data:audio/wav;base64,AA=="}`)))
 	key := mediaCacheKey(account, "gpt-6.3-astra", mediaClientVideo)
 	s.mediaCapabilities.remember(account, "gpt-6.3-astra", mediaClientVideo)
 	route := s.WithOpenAIMediaRequest(ctx, video)
