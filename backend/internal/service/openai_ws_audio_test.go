@@ -63,6 +63,40 @@ func TestOpenAIWSAudio(t *testing.T) {
 	require.Equal(t, "content_part_buffer.deleted", ack["type"])
 }
 
+func TestOpenAIWSAudioLimitIncludesTrailingFields(t *testing.T) {
+	turn := strings.Replace(audioTurn, `"demo"}]}]}`, `"demo"}]}],"instructions":"keep the tail"}`, 1)
+	b := &wsAudioBuffers{limit: 2048}
+	for _, frame := range []string{audioCreate, audioAppend} {
+		_, _, err := b.process([]byte(frame), 1)
+		require.NoError(t, err)
+	}
+	const ref = `{"type":"content_part_buffer_reference","buffer_id":"demo"}`
+	const inline = `{"type":"input_audio","audio_url":"data:audio/pcm;base64,AQI=","format":{"type":"audio/pcm","sample_rate":16000}}`
+	want := strings.Replace(turn, ref, inline, 1)
+	b.limit = int64(len(want) - 1)
+	_, _, err := b.process([]byte(turn), 1)
+	require.Error(t, err)
+	b.limit++
+	got, _, err := b.process([]byte(turn), 1)
+	require.NoError(t, err)
+	require.Equal(t, want, string(got))
+}
+
+func TestOpenAIWSAudioPipelinedAfterText(t *testing.T) {
+	ctx := WithOpenAIWSAudio(t.Context(), 2048)
+	b := ctx.Value(wsAudioContextKey{}).(*wsAudioBuffers)
+	const text = `{"type":"response.create","model":"gpt-6.3-astra","input":"hello"}`
+	for _, frame := range []string{text, audioCreate, audioAppend, audioTurn, text, audioCreate, audioAppend, audioTurn} {
+		_, _, err := b.process([]byte(frame), 1)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 4, b.total)
+	for _, remaining := range []int{4, 2, 2, 0} {
+		FinishOpenAIWSAudioTurn(ctx)
+		require.Equal(t, remaining, b.total)
+	}
+}
+
 func TestOpenAIWSAudioBeforeFirstAndFollowingTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

@@ -4192,7 +4192,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return nil
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
-				service.FinishOpenAIWSAudioTurn(audioCtx)
+				// An unsuccessful attempt can be replayed on the same downstream turn.
+				if turnErr == nil {
+					service.FinishOpenAIWSAudioTurn(audioCtx)
+				}
 				service.BeginAccountSlotReservation(ctx, account, c)(turnErr, result != nil && result.SucceededForScheduling())
 				turnStart := getTurnStart(turn)
 				// Each ingress samples its own forward boundary. Callback cleanup is

@@ -28,13 +28,18 @@ type wsAudioClip struct {
 	expires int64
 }
 type wsAudioContextKey struct{}
+type wsAudioTurn struct {
+	sequence uint64
+	size     int
+}
 type wsAudioBuffers struct {
 	limit int64
 	clips map[wsAudioKey]*wsAudioClip
 	// Only the reader touches clips. The handler signals completed turns.
-	mu       sync.Mutex
-	inflight []int
-	total    int
+	mu             sync.Mutex
+	read, finished uint64
+	inflight       []wsAudioTurn
+	total          int
 }
 
 func WithOpenAIWSAudio(ctx context.Context, limit int64) context.Context {
@@ -45,8 +50,12 @@ func FinishOpenAIWSAudioTurn(ctx context.Context) {
 	if b, _ := ctx.Value(wsAudioContextKey{}).(*wsAudioBuffers); b != nil {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if len(b.inflight) > 0 {
-			b.total -= b.inflight[0]
+		if b.finished == b.read {
+			return
+		}
+		b.finished++
+		if len(b.inflight) > 0 && b.inflight[0].sequence == b.finished {
+			b.total -= b.inflight[0].size
 			b.inflight = b.inflight[1:]
 		}
 	}
@@ -109,10 +118,11 @@ func (b *wsAudioBuffers) process(body []byte, now int64) ([]byte, map[string]any
 			return nil, nil, err
 		}
 	}
-	// Keep non-audio turns in order when a client pipelines frames. No
-	// per-turn growth for connections which never use the buffer protocol.
-	if size > 0 || len(b.inflight) > 0 {
-		b.inflight = append(b.inflight, size)
+	// Text may already be in flight when the first buffered turn arrives.
+	// Count every turn, but store only the bounded audio entries.
+	b.read++
+	if size > 0 {
+		b.inflight = append(b.inflight, wsAudioTurn{sequence: b.read, size: size})
 	}
 	return body, nil, nil
 }
@@ -234,36 +244,37 @@ func (b *wsAudioBuffers) expand(body []byte, root gjson.Result) ([]byte, int, er
 	if (lane.Exists() && lane.Type != gjson.String) || root.Get("type").Str != "response.create" || !openAIEncryptedJSONUnambiguous(body) {
 		return nil, 0, errors.New("invalid buffered response.create")
 	}
-	n := 0
-	for _, size := range b.inflight {
-		if size != 0 {
-			n++
-		}
-	}
-	if n >= 16 {
+	if len(b.inflight) >= 16 {
 		return nil, 0, errors.New("too many in-flight audio turns")
 	}
-	var out []byte
+	const start = `{"type":"input_audio","audio_url":"`
+	const format = `","format":`
+	// Include the wrapper, format and unmodified tail before encoding any clip.
+	length, pos := len(body), 0
+	for _, e := range edits {
+		clip := b.clips[e.key]
+		if e.start < pos || e.end > len(body) {
+			return nil, 0, errors.New("invalid audio buffer reference offset")
+		}
+		length += len(start) + len(clip.prefix()) + base64.StdEncoding.EncodedLen(len(clip.data)) + len(format) + len(clip.format) + 1 - (e.end - e.start)
+		pos = e.end
+	}
+	if int64(length) > b.limit {
+		return nil, 0, errors.New("expanded request exceeds websocket limit")
+	}
+	out := make([]byte, 0, length)
 	pos, size := 0, 0
 	for _, e := range edits {
 		clip := b.clips[e.key]
-		if e.start < pos || e.end > len(body) || int64(len(out)+e.start-pos+base64.StdEncoding.EncodedLen(len(clip.data))) > b.limit {
-			return nil, 0, errors.New("expanded request exceeds websocket limit")
-		}
 		out = append(out, body[pos:e.start]...)
-		out = append(out, `{"type":"input_audio","audio_url":"`...)
+		out = append(out, start...)
 		out = append(out, clip.prefix()...)
 		out = base64.StdEncoding.AppendEncode(out, clip.data)
-		out = append(out, `","format":`...)
+		out = append(out, format...)
 		out = append(out, clip.format...)
 		out = append(out, '}')
 		size += len(clip.data)
 		pos = e.end
-	}
-	if int64(len(out)+len(body)-pos) > b.limit {
-		return nil, 0, errors.New("expanded request exceeds websocket limit")
-	}
-	for _, e := range edits {
 		delete(b.clips, e.key)
 	}
 	return append(out, body[pos:]...), size, nil

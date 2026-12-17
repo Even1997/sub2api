@@ -155,23 +155,34 @@ func openAIMediaRequirements(body []byte) openAIMediaCapability {
 }
 
 func mediaRejection(status int, payload []byte, required openAIMediaCapability) openAIMediaCapability {
-	if status != http.StatusBadRequest || required == 0 || !gjson.ValidBytes(payload) || !openAIEncryptedJSONUnambiguous(payload) {
+	if status != http.StatusBadRequest || required == 0 || !openAIEncryptedJSONUnambiguous(payload) {
 		return 0
 	}
 	// A terminal rejection may already contain chargeable work or output.
-	for _, path := range []string{"usage", "response.usage", "output", "response.output"} {
-		if field := gjson.GetBytes(payload, path); field.Exists() && field.Type != gjson.Null && (!field.IsArray() || len(field.Array()) != 0) {
+	for _, path := range []string{"usage", "response.usage", "output", "response.output", "choices", "response.choices"} {
+		if field := gjson.GetBytes(payload, path); field.Exists() && field.Type != gjson.Null && (!field.IsArray() || field.Get("0").Exists()) {
 			return 0
 		}
 	}
-	for _, path := range []string{"error.status", "error.status_code", "response.error.status", "response.error.status_code"} {
-		if field := gjson.GetBytes(payload, path); field.Exists() && field.Int() != http.StatusBadRequest {
+	for _, path := range []string{"status_code", "response.status_code", "error.status", "error.status_code", "response.error.status", "response.error.status_code"} {
+		if field := gjson.GetBytes(payload, path); field.Exists() && field.String() != "400" {
 			return 0
 		}
 	}
-	e := gjson.GetBytes(payload, "error")
-	if !e.IsObject() {
-		e = gjson.GetBytes(payload, "response.error")
+	for _, path := range []string{"status", "response.status"} {
+		if field := gjson.GetBytes(payload, path); field.Exists() && field.Str != "failed" && field.Str != "error" && field.String() != "400" {
+			return 0
+		}
+	}
+	e, nested := gjson.GetBytes(payload, "error"), gjson.GetBytes(payload, "response.error")
+	if e.Type != gjson.Null && nested.Type != gjson.Null {
+		return 0
+	}
+	if e.Type == gjson.Null {
+		e = nested
+	}
+	if e.Type != gjson.Null && !e.IsObject() {
+		return 0
 	}
 	switch e.Get("code").Str {
 	case "", "invalid_request_error", "unsupported_value", "unsupported_tool", "unsupported_tool_type", "unsupported_content_type":
@@ -272,9 +283,12 @@ func openAIMediaInitialInputCanReplay(ctx context.Context, payload []byte) bool 
 			return false
 		}
 	}
-	input := root.Get("input")
+	input, messages := root.Get("input"), root.Get("messages")
+	if input.Exists() && messages.Exists() {
+		return false // Mixed dialects can hide a tool result in the other history.
+	}
 	if !input.Exists() {
-		input = root.Get("messages")
+		input = messages
 	}
 	if input.Type == gjson.String {
 		return true

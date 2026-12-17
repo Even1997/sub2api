@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,6 +58,26 @@ func TestOpenAIMediaRejectionRequiresProviderAndMatchingRequest(t *testing.T) {
 		body, err := json.Marshal(map[string]any{"error": map[string]string{"message": tc.message, "type": "invalid_request_error"}})
 		require.NoError(t, err)
 		require.Equal(t, tc.want, mediaRejection(tc.status, body, tc.required), tc.message)
+	}
+}
+
+func TestOpenAIMediaRejectsAmbiguousReplayAndConflictingErrors(t *testing.T) {
+	s := &OpenAIGatewayService{}
+	a := &Account{ID: 41, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	const input = `"input":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}]}]`
+	const rejection = `{"type":"invalid_request_error","message":"Unsupported content type: input_audio"}`
+	mixed := []byte(`{` + input + `,"messages":[{"role":"tool","tool_call_id":"old","content":"result"}]}`)
+	ctx := s.WithOpenAIMediaRequest(t.Context(), mixed)
+	failure := s.observeMediaEvent(ctx, nil, a, "model", nil, []byte(`{"type":"error","error":`+rejection+`}`), true)
+	require.NotNil(t, failure)
+	assert.False(t, failure.ShouldRetryNextAccount())
+	for _, extra := range []string{
+		`"status_code":429`, `"status":503`, `"response":{"status_code":429}`,
+		`"response":{"error":{"type":"rate_limit_error"}}`,
+		`"response":{"status":"completed"}`,
+		`"choices":[{"message":{"content":"already delivered"}}]`,
+	} {
+		assert.Zero(t, mediaRejection(400, []byte(`{"error":`+rejection+`,`+extra+`}`), mediaAudio), extra)
 	}
 }
 
