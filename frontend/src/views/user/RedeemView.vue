@@ -1,5 +1,5 @@
 <template>
-  <AppLayout>
+  <AppLayout billing-nav>
     <div class="mx-auto max-w-2xl space-y-6">
       <!-- Current Balance Card -->
       <div class="card overflow-hidden">

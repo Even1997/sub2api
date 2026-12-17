@@ -1,5 +1,5 @@
 <template>
-  <AppLayout>
+  <AppLayout billing-nav>
     <div class="space-y-4">
       <!-- Filters -->
       <div class="card p-4">

@@ -280,6 +280,14 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/billing',
+    redirect: ({ query, hash }) => {
+      const { tab, ...rest } = query
+      const path = tab === 'redeem' ? '/redeem' : tab === 'bills' ? '/bills' : '/orders'
+      return { path, query: rest, hash }
+    }
+  },
+  {
     path: '/redeem',
     name: 'Redeem',
     component: () => import('@/views/user/RedeemView.vue'),
@@ -1153,6 +1161,10 @@ router.beforeEach(async (to, _from, next) => {
     appStore.publicSettingsLoaded &&
     appStore.cachedPublicSettings?.payment_enabled === false
   ) {
+    if (to.redirectedFrom?.path === '/billing' && !authStore.isSimpleMode) {
+      next({ path: '/redeem', query: to.query, hash: to.hash })
+      return
+    }
     next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
     return
   }

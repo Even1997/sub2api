@@ -1,5 +1,5 @@
 <template>
-  <AppLayout>
+  <AppLayout billing-nav>
     <div class="bill-page">
       <div class="bill-toolbar">
         <h1>{{ t('bills.title') }}</h1>

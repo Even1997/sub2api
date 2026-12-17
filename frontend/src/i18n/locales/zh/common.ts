@@ -233,6 +233,7 @@ export default {
     recharge: '充值',
     subscribe: '订阅',
     docs: '文档',
+    billing: '订单、兑换与账单',
     myOrders: '我的订单',
     orderManagement: '订单管理',
     paymentDashboard: '支付概览',
