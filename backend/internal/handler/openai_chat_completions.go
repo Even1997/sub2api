@@ -179,7 +179,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	// 分组利润控制：chat completions 文本入口请求级装门并固定 pricingAt。
 	ccPricingCtx := service.WithCodexQuotaOverdraftScheduling(c.Request.Context())
 	ccPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(ccPricingCtx, apiKey.GroupID)
-	c.Request = c.Request.WithContext(ccPricingCtx)
+	c.Request = c.Request.WithContext(h.gatewayService.WithOpenAIMediaRequest(ccPricingCtx, body))
 
 	for {
 		if failoverClientGone(c) {

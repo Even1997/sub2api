@@ -418,9 +418,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if resp.StatusCode >= 400 {
 			// Peek only to identify an invalid task. Restore the body so the existing
 			// passthrough error handling sees the same response after recovery fails.
-			probeBody := s.readUpstreamErrorBody(resp)
-			_ = resp.Body.Close()
-			resp.Body = io.NopCloser(bytes.NewReader(probeBody))
+			probeBody, _, complete := s.readOpenAIUpstreamErrorWithCompleteness(resp)
+			if complete && !account.IsCopilotSDKEnabled() {
+				if failure := s.observeMediaRejection(ctx, c, account, body, resp.StatusCode, resp.Header, probeBody, true); failure != nil {
+					return nil, failure
+				}
+			}
 			if account.IsCopilotSDKEnabled() {
 				// In particular, 409 means a lost/foreign pending SDK turn, not a
 				// reason to fail over or rewrite fields and retry the request.
@@ -2614,6 +2617,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 						// The stream cannot be replayed after semantic output. Preserve the
 						// terminal event, while making the upstream failure queryable.
 						s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
+					}
+				}
+				if eventType == "response.failed" && !outputStarted && !semanticOutputSeen && !cyberHit && !openAIUsageHasTokens(usage) && usage.ImageCacheReadTokens == 0 {
+					if failure := s.observeMediaEvent(ctx, c, account, mappedModel, resp.Header, dataBytes, true); failure != nil {
+						return resultWithUsage(), failure
 					}
 				}
 				if !outputStarted {

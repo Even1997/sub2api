@@ -2807,7 +2807,11 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
 	if len(platformOverride) > 0 {
 		platform = platformOverride[0]
 	}
-	return s.selectAccountWithScheduler(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, "", requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+	selection, decision, err := s.selectAccountWithScheduler(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, "", requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+	if errors.Is(err, ErrNoAvailableAccounts) && openAIMediaRouteExcluded(ctx) {
+		err = fmt.Errorf("%w: %w", err, ErrOpenAIMediaUnavailable)
+	}
+	return selection, decision, err
 }
 
 func (s *OpenAIGatewayService) SelectAccountWithSchedulerForImages(
@@ -3176,7 +3180,7 @@ func accountSupportsOpenAICapabilities(ctx context.Context, account *Account, re
 }
 
 func accountSupportsOpenAICapabilitiesForRequest(ctx context.Context, account *Account, requestedModel string, requiredCapability OpenAIEndpointCapability, requiredImageCapability OpenAIImagesCapability) bool {
-	if openAIImageRequestRejection(ctx, account, requestedModel) != "" {
+	if !mediaRouteAllows(ctx, account, requestedModel) || openAIImageRequestRejection(ctx, account, requestedModel) != "" {
 		return false
 	}
 	// A managed parent is routed by its selected connection; legacy BPS
@@ -3247,6 +3251,10 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 }
 
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Account, model string, success bool, firstTokenMs *int, observedErr ...error) bool {
+	var mediaErr *UpstreamFailoverError
+	if len(observedErr) > 0 && errors.As(observedErr[0], &mediaErr) && mediaErr.Reason == OpenAIMediaUnsupportedReason {
+		return false
+	}
 	if account == nil {
 		return false
 	}

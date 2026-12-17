@@ -741,6 +741,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 						s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
 					}
 				}
+				if eventType == "response.failed" && !outputStarted && !responsesSemanticOutputSeen && !cyberHit && !openAIUsageHasTokens(usage) && usage.ImageCacheReadTokens == 0 {
+					if failure := s.observeMediaEvent(ctx, c, account, mappedModel, resp.Header, dataBytes, true); failure != nil {
+						sawFailedEvent = true
+						streamEarlyErr = failure
+						return
+					}
+				}
 				if !outputStarted {
 					shouldFailover := false
 					if !cyberHit {

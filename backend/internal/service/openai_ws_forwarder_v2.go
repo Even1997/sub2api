@@ -965,6 +965,12 @@ readLoop:
 				// account failover for a request the provider already received.
 				flushBufferedStreamEvents("error_event")
 			}
+			if !wroteDownstream && imageCounter.Count() == 0 && len(bufferedStreamEvents) == 0 && wsHeaders.Get(openAIWSTurnStateHeader) == "" && !openAIUsageHasTokens(usage) && usage.ImageCacheReadTokens == 0 {
+				if failure := s.observeMediaEvent(ctx, c, account, mappedModel, nil, message, true); failure != nil && failure.ShouldRetryNextAccount() {
+					lease.MarkBroken()
+					return nil, failure
+				}
+			}
 			eventCtx := openAIWSForwardStreamPhaseContext(openAI429LeaseObservation(ctx, lease), wsOutputStarted, message)
 			s.handleOpenAIWSErrorEventTransientFailure(eventCtx, account, mappedModel, lease.HandshakeHeaders(), message)
 			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)

@@ -69,6 +69,11 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 	if fallback.ModelNotFound || fallback.Code != "" {
 		return fallback
 	}
+	if errors.Is(err, service.ErrOpenAIMediaUnavailable) {
+		fallback.Code = "media_route_unavailable"
+		fallback.Message = "No eligible account supports the requested media"
+		return fallback
+	}
 	match := selectionModelRateLimitedPattern.FindStringSubmatch(strings.ToLower(err.Error()))
 	if len(match) != 2 {
 		return fallback

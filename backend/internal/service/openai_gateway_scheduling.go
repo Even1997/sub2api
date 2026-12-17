@@ -422,6 +422,9 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 	if account.Platform != platform || !account.IsOpenAICompatible() {
 		return "platform_mismatch"
 	}
+	if !mediaRouteAllows(ctx, account, requestedModel) {
+		return string(OpenAIMediaUnsupportedReason)
+	}
 	if reason := openAIImageRequestRejection(ctx, account, requestedModel); reason != "" {
 		return reason
 	}

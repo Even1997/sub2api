@@ -2094,6 +2094,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			if eventType == "error" || eventType == "response.failed" {
 				markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
+				if !wroteDownstream && turn == 1 && !smartStrict && wsHeaders.Get(openAIWSTurnStateHeader) == "" && !openAIUsageHasTokens(&usage) && usage.ImageCacheReadTokens == 0 {
+					if failure := s.observeMediaEvent(ctx, c, account, mappedModel, nil, upstreamMessage, true); failure != nil && failure.ShouldRetryNextAccount() {
+						lease.MarkBroken()
+						return nil, failure
+					}
+				}
 			}
 			if eventType == "response.failed" && isOpenAIInvalidEncryptedContentSSE(upstreamMessage, eventType) {
 				s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(c, payload, "ingress_ws_invalid_encrypted_lineage_mark", account.ID, turn, upstreamMessage)

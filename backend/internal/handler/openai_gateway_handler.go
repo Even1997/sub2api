@@ -888,6 +888,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 使用 IsExplicitImageGenerationIntent 排除被动 image_gen namespace 声明。
 	// Codex 在所有请求中被动声明 image_gen namespace，宽泛检测会导致禁了生图的
 	// 分组中所有 Codex 请求被 403（#4447），并误占生图并发槽位。
+	c.Request = c.Request.WithContext(h.gatewayService.WithOpenAIMediaRequest(c.Request.Context(), body))
 	imageIntent := service.IsExplicitImageGenerationIntent("/v1/responses", reqModel, body)
 	if imageIntent {
 		c.Request = c.Request.WithContext(service.WithOpenAIImageGenerationRequest(c.Request.Context(), reqModel, body))
@@ -3450,7 +3451,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.ImageGenerationPermissionMessage())
 		return
 	}
-	ctx = c.Request.Context()
+	ctx = h.gatewayService.WithOpenAIMediaRequest(c.Request.Context(), firstMessage)
+	c.Request = c.Request.WithContext(ctx)
 	if imageIntent {
 		ctx = service.WithOpenAIImageGenerationRequest(ctx, reqModel, firstMessage)
 		c.Request = c.Request.WithContext(ctx)
@@ -4440,6 +4442,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					return
 				}
 				requiredCapability = service.OpenAIEndpointCapabilityChatCompletions
+				ctx = h.gatewayService.WithOpenAIMediaRequest(ctx, clean)
 				if imageIntent {
 					requiredCapability = service.OpenAIEndpointCapabilityResponses
 					ctx = service.WithOpenAIImageGenerationRequest(ctx, currentModel, clean)
@@ -4837,6 +4840,11 @@ func (h *OpenAIGatewayHandler) parkOpenAICapacityShedAccount(ctx context.Context
 }
 
 func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	if failoverErr != nil && failoverErr.Reason == service.OpenAIMediaUnsupportedReason {
+		service.SetOpsUpstreamError(c, failoverErr.StatusCode, failoverErr.ClientMessage, "")
+		h.handleStreamingAwareErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", string(failoverErr.Reason), failoverErr.ClientMessage, streamStarted, false)
+		return
+	}
 	if failoverErr == nil {
 		h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, streamStarted)
 		return

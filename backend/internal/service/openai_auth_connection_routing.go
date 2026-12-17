@@ -136,6 +136,13 @@ func (s *OpenAIGatewayService) prepareAuthConnection(ctx context.Context, c *gin
 		if pinned != "" && candidate.ID != pinned {
 			continue
 		}
+		if route, _ := ctx.Value(mediaRouteKey{}).(*mediaRoute); route != nil {
+			view := *account
+			view.AuthConnectionID = candidate.ID
+			if !route.allows(&view, model) {
+				continue
+			}
+		}
 		if candidate.Supports(capability) && (chosen == nil || candidate.Preferred) {
 			chosen = candidate
 		}
