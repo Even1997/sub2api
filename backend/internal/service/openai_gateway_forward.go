@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -158,7 +159,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		requesttiming.Outcome(ctx, outcome, disconnected)
 	}()
 	defer requesttiming.Observe(ctx, "forward_attempt")()
-	latest, admissionErr := s.admitOpenAITurn(ctx, c, account, extractOpenAICodexTicketModel(body), body)
+	// Staged files are owned by the bridge, not the ordinary Files account.
+	// Apply account admission here and check the actual per-turn payload below.
+	var latest *Account
+	if openaivideo.File(ctx) != nil {
+		latest, admissionErr = s.admitOpenAITurn(ctx, c, account, extractOpenAICodexTicketModel(body))
+	} else {
+		latest, admissionErr = s.admitOpenAITurn(ctx, c, account, extractOpenAICodexTicketModel(body), body)
+	}
 	if admissionErr != nil {
 		if errors.Is(admissionErr, errExcelOAuthRouteUnavailable) {
 			return nil, writeExcelOAuthRouteError(c)
@@ -186,6 +194,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
 			return nil, err
 		}
+	}
+	if openaivideo.File(ctx) != nil {
+		return s.forwardOpenAICodexVideoRead(ctx, c, account, body)
 	}
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
@@ -1798,6 +1809,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				var recoveryErr *OpenAIAgentRecoveryError
 				clientDisconnected = !errors.As(err, &recoveryErr)
 			} else if err != nil {
+				if metered, ok := err.(*openAIBufferedAudioFailure); ok {
+					return metered.result(c, resp, originalModel, upstreamModel, billingModel, serviceTier, reasoningEffort, startTime), err
+				}
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,

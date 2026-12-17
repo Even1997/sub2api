@@ -3,6 +3,8 @@ package routes
 import (
 	"errors"
 	"net/http"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -370,6 +372,12 @@ func RegisterGatewayRoutes(
 
 		// xAI Voice APIs (Grok platform only): HTTP TTS/STT + Realtime WS.
 		// Not part of the creation-center product surface — gateway relay only.
+		gateway.POST("/files", h.OpenAIGateway.MediaFiles)
+		gateway.GET("/files", h.OpenAIGateway.MediaFiles)
+		gateway.GET("/files/:file_id", h.OpenAIGateway.MediaFiles)
+		gateway.GET("/files/:file_id/content", h.OpenAIGateway.MediaFiles)
+		gateway.DELETE("/files/:file_id", h.OpenAIGateway.MediaFiles)
+
 		voiceHandler := func(endpoint string) gin.HandlerFunc {
 			return func(c *gin.Context) {
 				if getGroupPlatform(c) != service.PlatformGrok {
@@ -685,7 +693,8 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 			c.Next()
 			return
 		}
-		if c.Request == nil || c.Request.Method == http.MethodGet {
+		if c.Request == nil || c.Request.Method == http.MethodGet || middleware.IsMediaFileUpload(c) ||
+			(c.Request.Method == http.MethodDelete && c.FullPath() == "/v1/files/:file_id" && strings.HasPrefix(c.Param("file_id"), "file-cvx-")) {
 			c.Next()
 			return
 		}
@@ -724,6 +733,10 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 			if decision.OAuthAmbiguous() {
 				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": decision.AmbiguousMessage()}})
+				return
+			}
+			if openaivideo.HasBridgeFileReference(body) && (!decision.Matched || decision.TargetPlatform != service.PlatformOpenAI) {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "Staged video requires an unambiguous OpenAI model route"}})
 				return
 			}
 			if decision.Matched {

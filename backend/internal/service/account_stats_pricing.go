@@ -79,16 +79,20 @@ func tryModelFilePricing(billingService *BillingService, model string, tokens Us
 	if len(reasoningEfforts) > 0 {
 		reasoningEffort = reasoningEfforts[0]
 	}
-	breakdown, err := billingService.CalculateCostUnified(CostInput{
-		Ctx:             context.Background(),
+	return modelFileStatsCost(billingService, CostInput{
 		Model:           model,
 		Tokens:          tokens,
-		RateMultiplier:  1,
 		ServiceTier:     normalizeBillingServiceTier(serviceTier),
 		ReasoningEffort: reasoningEffort,
 		PricingAt:       pricingAt,
-		Resolver:        NewModelPricingResolver(nil, billingService),
 	})
+}
+
+func modelFileStatsCost(bs *BillingService, input CostInput) *float64 {
+	input.Ctx = context.Background()
+	input.RateMultiplier = 1
+	input.Resolver = NewModelPricingResolver(nil, bs)
+	breakdown, err := bs.CalculateCostUnified(input)
 	if err != nil || breakdown == nil || breakdown.TotalCost <= 0 {
 		return nil
 	}
@@ -287,4 +291,123 @@ func applyAccountStatsCost(
 	usageLog.AccountStatsCost = resolveAccountStatsCost(
 		ctx, cs, bs, accountID, groupID, model, tokens, requestCount, totalCost, serviceTier, pricingAt, reasoningEffort,
 	)
+}
+
+// applyAccountStatsCostWithTurns evaluates account stats cost per turn when a
+// single downstream request executed multiple internal turns (such as server-side
+// video_read), preventing aggregate token counts from crossing long-context tiers
+// while still charging per-request rules and ApplyPricingToAccountStats once.
+func applyAccountStatsCostWithTurns(
+	ctx context.Context,
+	usageLog *UsageLog,
+	cs *ChannelService, bs *BillingService,
+	accountID int64, groupID int64,
+	upstreamModel, requestedModel string,
+	tokens UsageTokens,
+	turnUsages []OpenAIUsage,
+	totalCost float64,
+	pricingAt time.Time,
+	longContextGate *bool, modelExempt bool,
+) {
+	if usageLog == nil {
+		return
+	}
+	if len(turnUsages) == 0 && longContextGate == nil && !modelExempt {
+		applyAccountStatsCost(
+			ctx, usageLog, cs, bs, accountID, groupID, upstreamModel, requestedModel,
+			tokens, totalCost, pricingAt,
+		)
+		return
+	}
+	model := upstreamModel
+	if model == "" {
+		model = requestedModel
+	}
+	if cs == nil || model == "" {
+		return
+	}
+	channel, err := cs.GetChannelForGroup(ctx, groupID)
+	if err != nil || channel == nil {
+		return
+	}
+	requestCount := 1
+	if usageLog.ImageCount > 0 {
+		requestCount = usageLog.ImageCount
+	}
+	serviceTier := ""
+	reasoningEffort := ""
+	if usageLog.ServiceTier != nil {
+		serviceTier = *usageLog.ServiceTier
+	}
+	if usageLog.ReasoningEffort != nil {
+		reasoningEffort = *usageLog.ReasoningEffort
+	}
+	platform := cs.GetGroupPlatform(ctx, groupID)
+
+	// Keep the single-turn rule order. Only token rules accumulate by turn.
+	modelLower := strings.ToLower(model)
+	for _, rule := range channel.AccountStatsPricingRules {
+		if !matchAccountStatsRule(&rule, accountID, groupID) {
+			continue
+		}
+		pricing := findPricingForModel(rule.Pricing, platform, modelLower)
+		if pricing == nil {
+			continue
+		}
+		var cost *float64
+		if len(turnUsages) == 0 || pricing.BillingMode == BillingModePerRequest || pricing.BillingMode == BillingModeImage || pricing.BillingMode == BillingModeVideo {
+			cost = calculateStatsCost(pricing, tokens, requestCount)
+		} else {
+			var sum float64
+			for _, turn := range turnUsages {
+				if c := calculateTokenStatsCost(pricing, turn.billingUsageTokens()); c != nil {
+					sum += *c
+				}
+			}
+			if sum > 0 {
+				cost = &sum
+			}
+		}
+		if cost != nil {
+			*cost *= maxReasoningEffortBillingMultiplier(model, reasoningEffort, nil)
+			usageLog.AccountStatsCost = cost
+			return
+		}
+		break
+	}
+
+	if channel.ApplyPricingToAccountStats {
+		if totalCost > 0 {
+			cost := totalCost
+			usageLog.AccountStatsCost = &cost
+		}
+		return
+	}
+
+	if bs == nil {
+		return
+	}
+	quote := func(t UsageTokens, tier string, exempt bool) *float64 {
+		// No group price participates in account cost. An explicit false
+		// must override the model file's default ladder as well.
+		return modelFileStatsCost(bs, CostInput{
+			Model: model, Tokens: t, ServiceTier: normalizeBillingServiceTier(tier),
+			PricingAt: pricingAt, ReasoningEffort: reasoningEffort,
+			LongContextBillingEnabled:      longContextGate,
+			DisableModelLongContextPricing: exempt || (longContextGate != nil && !*longContextGate),
+		})
+	}
+	if len(turnUsages) == 0 {
+		usageLog.AccountStatsCost = quote(tokens, serviceTier, modelExempt)
+		return
+	}
+	var sum float64
+	for _, turn := range turnUsages {
+		if c := quote(turn.billingUsageTokens(), resolveTurnBillingServiceTier(turn, serviceTier), turn.modelLongContextExempt); c != nil {
+			sum += *c
+		}
+	}
+	if sum > 0 {
+		usageLog.AccountStatsCost = &sum
+	}
 }

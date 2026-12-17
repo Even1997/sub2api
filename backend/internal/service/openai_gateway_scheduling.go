@@ -480,6 +480,14 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 		}
 		return "capability_mismatch"
 	}
+	if requiredCapability == OpenAIEndpointCapabilityCodexVideoRead {
+		if reason := openAIVideoReadAccountBridgeVetoReason(ctx, nil, nil, account); reason != "" {
+			return reason
+		}
+		if isOpenAIVideoReadModelUnsupportedForAccount(ctx, nil, nil, account, requestedModel) {
+			return "video_read_spark_unsupported"
+		}
+	}
 	if requireCompact && openAICompactSupportTier(account) == 0 {
 		return "compact_unsupported"
 	}
@@ -939,6 +947,9 @@ func resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel string) strin
 }
 
 func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, error) {
+	if requiredCapability == OpenAIEndpointCapabilityCodexVideoRead {
+		ctx = s.withOpenAIVideoSchedulingChannelContext(ctx, groupID)
+	}
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	routingGroup := openAIAccountRoutingGroup(ctx, groupID)
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
@@ -990,6 +1001,9 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.C
 // tryStickySessionHit attempts to get account from sticky session.
 // Returns account if hit and usable; clears session and returns nil if account is unavailable.
 func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID *int64, platform string, sessionHash, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability, routingGroup *Group) *Account {
+	if requiredCapability == OpenAIEndpointCapabilityCodexVideoRead {
+		ctx = s.withOpenAIVideoSchedulingChannelContext(ctx, groupID)
+	}
 	if sessionHash == "" {
 		return nil
 	}
@@ -1227,6 +1241,9 @@ func (s *OpenAIGatewayService) SelectAccountWithLoadAwareness(ctx context.Contex
 }
 
 func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, useUpstreamTokenCost bool, stickyBindingAllowed ...func(*Account) bool) (*AccountSelectionResult, error) {
+	if requiredCapability == OpenAIEndpointCapabilityCodexVideoRead {
+		ctx = s.withOpenAIVideoSchedulingChannelContext(ctx, groupID)
+	}
 	SetAccountSlotReservationSession(ctx, sessionHash)
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	routingGroup := openAIAccountRoutingGroup(ctx, groupID)
@@ -1785,6 +1802,9 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDB(ctx context.Co
 }
 
 func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBBeforeProfit(ctx context.Context, account *Account, groupID *int64, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) *Account {
+	if requiredCapability == OpenAIEndpointCapabilityCodexVideoRead {
+		ctx = s.withOpenAIVideoSchedulingChannelContext(ctx, groupID)
+	}
 	if account == nil {
 		return nil
 	}

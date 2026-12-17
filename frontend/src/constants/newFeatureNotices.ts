@@ -4,6 +4,8 @@
  * browser; use a new ID to announce the feature again in a later release.
  */
 export const NEW_FEATURE_NOTICES = {
+  codexVideoReadBridge: 'codex-video-read-bridge-v1',
+  codexVideoReadAudio: 'codex-video-read-audio-v1',
   batchUpstreamWhitelist: 'account-batch-upstream-whitelist-v1',
   persistentProbe: 'iq-persistent-probe-v1',
   pelicanQuestionBankEditor: 'pelican-question-bank-editor',

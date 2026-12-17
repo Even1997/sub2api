@@ -13,7 +13,8 @@ import (
 // RequestCapture runs after authentication and before model/body rewriting.
 func RequestCapture(manager *requestcapture.Manager) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if manager == nil {
+		// File transfers can contain the original media in either direction.
+		if manager == nil || c.FullPath() == "/v1/files" || strings.HasPrefix(c.FullPath(), "/v1/files/") {
 			c.Next()
 			return
 		}

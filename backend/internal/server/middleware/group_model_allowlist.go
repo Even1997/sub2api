@@ -51,7 +51,7 @@ func GroupModelAllowlist() gin.HandlerFunc {
 			return
 		}
 
-		if isResponsesWebSocketRoute(c) {
+		if isResponsesWebSocketRoute(c) || IsMediaFileUpload(c) {
 			// Responses WS 长连接由 ResponsesWebSocket 校验首帧与每个 response.create。
 			c.Next()
 			return
@@ -184,4 +184,17 @@ func groupModelAllowlistErrorWriter(c *gin.Context) GatewayErrorWriter {
 	default:
 		return OpenAIErrorWriter
 	}
+}
+
+// IsMediaFileUpload has no model field. Its own bounded multipart parsers
+// reject duplicate fields and anything other than file and purpose.
+func IsMediaFileUpload(c *gin.Context) bool {
+	return c != nil && c.Request != nil && c.Request.Method == http.MethodPost && c.FullPath() == "/v1/files"
+}
+
+// IsExplicitVideoUpload is scoped to the streaming MP4 store. Only its
+// strict multipart parser may consume the body before its upload deadline.
+func IsExplicitVideoUpload(c *gin.Context) bool {
+	return IsMediaFileUpload(c) &&
+		strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Sub2API-Video-Backend")), "codex")
 }

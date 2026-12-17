@@ -23,6 +23,8 @@ describe('NewFeatureBadge', () => {
 
 
   it.each([
+    ['Codex video reads', NEW_FEATURE_NOTICES.codexVideoReadBridge],
+    ['Codex video audio', NEW_FEATURE_NOTICES.codexVideoReadAudio],
     ['user live load', NEW_FEATURE_NOTICES.userLiveLoad],
     ['Free UltraFast', NEW_FEATURE_NOTICES.groupFreeUltrafast],
     ['BPS account search', NEW_FEATURE_NOTICES.bpsAccountSearch],

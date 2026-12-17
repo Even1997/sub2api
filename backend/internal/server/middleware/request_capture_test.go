@@ -62,6 +62,19 @@ func TestRequestCaptureMiddlewarePreservesCompressedInputAndRouting(t *testing.T
 		c.Next()
 	})
 	r.Use(RequestCapture(m))
+	// A running capture for the same group must not receive file transfers.
+	for _, route := range []struct{ method, pattern, path string }{
+		{"POST", "/v1/files", "/v1/files"},
+		{"GET", "/v1/files/:file_id/content", "/v1/files/file-demo/content"},
+	} {
+		r.Handle(route.method, route.pattern, func(c *gin.Context) {
+			require.Nil(t, requestcapture.FromContext(c.Request.Context()))
+			c.String(200, "media")
+		})
+		reply := httptest.NewRecorder()
+		r.ServeHTTP(reply, httptest.NewRequest(route.method, route.path, bytes.NewBufferString("media")))
+		require.Equal(t, 200, reply.Code)
+	}
 	input := []byte(`{"model":"original","api_key":"SECRET"}`)
 	r.POST("/responses", func(c *gin.Context) {
 		body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)

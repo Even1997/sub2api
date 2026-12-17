@@ -613,6 +613,7 @@
       :selected-platforms="selPlatforms"
       :selected-types="selTypes"
       :target="bulkEditTarget ?? undefined"
+      :direct-video-eligible="bulkDirectVideoOAuth"
       :proxies="proxies"
       :groups="groups"
       @close="showBulkEdit = false"
@@ -659,6 +660,7 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'
+import { isDirectVideoOAuth } from '@/utils/codexVideoRead'
 import { CreateAccountModal, EditAccountModal, BulkEditAccountModal, SyncFromCrsModal, TempUnschedStatusModal } from '@/components/account'
 import AccountTableActions from '@/components/admin/account/AccountTableActions.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
@@ -1566,6 +1568,7 @@ const {
 
 const selectingAllResults = ref(false)
 const selectedAllResultIDs = ref<Set<number> | null>(null)
+const allResultsDirectVideoOAuth = ref(false)
 const selectionRequestVersion = ref(0)
 const allResultsSelected = computed(() => {
   const snapshot = selectedAllResultIDs.value
@@ -1577,6 +1580,7 @@ const clearSelection = () => {
   selectionRequestVersion.value++
   selectingAllResults.value = false
   selectedAllResultIDs.value = null
+  allResultsDirectVideoOAuth.value = false
   clearSelectedIds()
 }
 
@@ -2761,14 +2765,17 @@ const handleSelectAllResults = async () => {
   const filters = buildBulkEditFilterSnapshot()
   selectingAllResults.value = true
   try {
-    const ids = await fetchAllAccountIds(
-      (page, pageSize, requestFilters) => adminAPI.accounts.list(page, pageSize, requestFilters),
-      filters
-    )
+    let directOAuth = true
+    const ids = await fetchAllAccountIds(async (page, pageSize, requestFilters) => {
+      const result = await adminAPI.accounts.list(page, pageSize, requestFilters)
+      directOAuth = directOAuth && result.items.every(isDirectVideoOAuth)
+      return result
+    }, filters)
     if (requestVersion !== selectionRequestVersion.value) return
 
     setSelectedIds(ids)
     selectedAllResultIDs.value = new Set(ids)
+    allResultsDirectVideoOAuth.value = directOAuth
   } catch (error) {
     if (requestVersion !== selectionRequestVersion.value) return
     console.error('Failed to select all account results:', error)
@@ -2786,7 +2793,12 @@ const collectSelectionMetadata = (rows: Account[]) => {
   return { selectedPlatforms, selectedTypes }
 }
 
+const bulkDirectVideoOAuth = ref(false)
 const openBulkEditSelected = () => {
+  const rows = accounts.value.filter(row => isSelected(row.id))
+  // A partial page cannot establish the identity of every selected account.
+  const covered = rows.length === selIds.value.length || (allResultsSelected.value && allResultsDirectVideoOAuth.value)
+  bulkDirectVideoOAuth.value = covered && rows.every(isDirectVideoOAuth)
   bulkEditFromFilters.value = false
   bulkEditTarget.value = {
     mode: 'selected',
@@ -2851,6 +2863,7 @@ const openBulkEditFiltered = async () => {
       appStore.showError(t('admin.accounts.bulkEdit.noSelection'))
       return
     }
+    bulkDirectVideoOAuth.value = rows.length === accountIds.length && rows.every(isDirectVideoOAuth)
     const { selectedPlatforms, selectedTypes } = collectSelectionMetadata(rows)
     bulkEditTarget.value = {
       mode: 'selected',
