@@ -29,6 +29,9 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 	account *Account,
 	body []byte,
 ) (slotResult *ForwardResult, slotErr error) {
+	if account.UsesGeminiUpstreamBridge() {
+		return s.forwardGeminiCompatible(ctx, c, account, body, APIProtocolChatCompletions)
+	}
 	finishReservation := BeginAccountSlotReservation(ctx, account, c)
 	defer func() { finishReservation(slotErr, slotResult != nil) }()
 	if err := CheckUpstreamModeration(ctx, c, account); err != nil {

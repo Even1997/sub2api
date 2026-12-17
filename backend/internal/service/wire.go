@@ -1106,6 +1106,7 @@ func ProvideGeminiMessagesCompatService(
 	cfg *config.Config,
 	billingCacheService *BillingCacheService,
 	settingService *SettingService,
+	openAI *OpenAIGatewayService,
 ) *GeminiMessagesCompatService {
 	svc := NewGeminiMessagesCompatService(
 		accountRepo,
@@ -1120,6 +1121,7 @@ func ProvideGeminiMessagesCompatService(
 	)
 	svc.SetBillingCacheService(billingCacheService)
 	svc.settingService = settingService
+	svc.upstreamBridge = openAI
 	return svc
 }
 

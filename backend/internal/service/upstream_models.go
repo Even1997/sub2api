@@ -703,6 +703,8 @@ func upstreamModelRegistryBaseURL(account *Account) string {
 		return ""
 	}
 	switch {
+	case account.UsesGeminiUpstreamBridge():
+		return account.geminiProtocolBaseURL(account.resolveGeminiUpstreamProtocol(APIProtocolGemini))
 	case account.IsOpenAI() || account.IsMultiProtocolAPIKey():
 		return account.GetOpenAIFormatBaseURL()
 	case account.IsGrok():
@@ -1027,6 +1029,16 @@ func listVertexGeminiPublisherModels(location string, fetchPage func(page int, l
 }
 
 func (s *AccountTestService) buildUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
+	if account.UsesGeminiUpstreamBridge() {
+		if err := ValidateGeminiUpstreamProtocol(account.Platform, account.Type, account.Credentials); err != nil {
+			return nil, err
+		}
+		protocol := account.resolveGeminiUpstreamProtocol(APIProtocolGemini)
+		account = account.geminiTransportView(protocol)
+		if protocol == APIProtocolAnthropic {
+			return s.buildAnthropicUpstreamModelsRequest(ctx, account)
+		}
+	}
 	switch {
 	case account.Platform == PlatformAntigravity:
 		return s.buildAntigravityAPIKeyModelsRequest(ctx, account)

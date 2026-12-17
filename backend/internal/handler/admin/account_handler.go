@@ -3572,6 +3572,8 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 // POST /api/v1/admin/accounts/models/sync-upstream-preview
 func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 	var req struct {
+		APIProtocol  string            `json:"api_protocol"`
+		APIBaseURLs  map[string]any    `json:"api_base_urls"`
 		Platform     string            `json:"platform" binding:"required"`
 		Type         string            `json:"type" binding:"required"`
 		BaseURL      string            `json:"base_url"`
@@ -3601,6 +3603,15 @@ func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 	if h.accountTestService == nil {
 		response.InternalError(c, "Account test service is not configured")
 		return
+	}
+
+	if req.Platform == service.PlatformGemini {
+		tempAccount.Credentials["api_protocol"] = req.APIProtocol
+		tempAccount.Credentials["api_base_urls"] = req.APIBaseURLs
+		if err := service.ValidateGeminiUpstreamProtocol(req.Platform, req.Type, tempAccount.Credentials); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 
 	// Preview uses the draft connection without creating or updating an account.

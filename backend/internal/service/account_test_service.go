@@ -436,6 +436,16 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		return nil
 	}
 
+	if account.UsesGeminiUpstreamBridge() {
+		if err := ValidateGeminiUpstreamProtocol(account.Platform, account.Type, account.Credentials); err != nil {
+			return s.sendErrorAndEnd(c, err.Error())
+		}
+		account = account.geminiTransportView(account.resolveGeminiUpstreamProtocol(APIProtocolGemini))
+		if modelID == "" {
+			modelID = "gemini-2.5-flash"
+		}
+	}
+
 	// Route to platform-specific test method
 	// 按入站协议分流的多协议供应商（国产厂商等）：按账号协议选测试路径。
 	if account.RoutesProtocolByInbound() {

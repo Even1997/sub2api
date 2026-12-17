@@ -906,6 +906,8 @@ export async function syncUpstreamModels(
 }
 
 export interface SyncUpstreamPreviewParams {
+  api_protocol?: string
+  api_base_urls?: Record<string, string>
   platform: string
   type: string
   base_url?: string

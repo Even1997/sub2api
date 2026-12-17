@@ -916,10 +916,11 @@ type ChatFunction struct {
 // ChatToolCall represents a tool call made by the assistant.
 // Index is only populated in streaming chunks (omitted in non-streaming responses).
 type ChatToolCall struct {
-	Index    *int             `json:"index,omitempty"`
-	ID       string           `json:"id,omitempty"`
-	Type     string           `json:"type,omitempty"` // "function"
-	Function ChatFunctionCall `json:"function"`
+	ExtraContent json.RawMessage  `json:"extra_content,omitempty"`
+	Index        *int             `json:"index,omitempty"`
+	ID           string           `json:"id,omitempty"`
+	Type         string           `json:"type,omitempty"` // "function"
+	Function     ChatFunctionCall `json:"function"`
 }
 
 // ChatFunctionCall contains the function name and arguments.

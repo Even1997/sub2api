@@ -193,6 +193,8 @@ watch(
     () => props.syncCredentials?.platform,
     () => props.syncCredentials?.type,
     () => props.syncCredentials?.base_url,
+    () => props.syncCredentials?.api_protocol,
+    () => JSON.stringify(props.syncCredentials?.api_base_urls),
     () => props.syncCredentials?.api_key,
     () => props.syncCredentials?.proxy_id
   ],

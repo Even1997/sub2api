@@ -380,6 +380,9 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 	if err != nil {
 		return nil, fmt.Errorf("normalize duplicate account extra: %w", err)
 	}
+	if err := ValidateGeminiUpstreamProtocol(input.Platform, input.Type, input.Credentials); err != nil {
+		return nil, err
+	}
 	if err := ValidateModelMappingMode(input.Credentials); err != nil {
 		return nil, err
 	}
@@ -858,6 +861,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			return nil, err
 		}
 		// Strip SSO/password residue that must never sit next to OAuth tokens.
+		if err := ValidateGeminiUpstreamProtocol(account.Platform, account.Type, account.Credentials); err != nil {
+			return nil, err
+		}
 		account.Credentials = SanitizeStoredCredentials(account.Platform, account.Credentials)
 	}
 	// Extra 使用 map：需要区分“未提供(nil)”与“显式清空({})”。
@@ -1389,6 +1395,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 				merged.Credentials = make(map[string]any)
 			}
 			maps.Copy(merged.Credentials, input.Credentials)
+			if err := ValidateGeminiUpstreamProtocol(merged.Platform, merged.Type, merged.Credentials); err != nil {
+				return nil, err
+			}
 			merged.Extra = maps.Clone(account.Extra)
 			if merged.Extra == nil {
 				merged.Extra = make(map[string]any)

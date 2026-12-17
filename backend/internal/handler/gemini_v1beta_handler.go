@@ -832,6 +832,11 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			return
 		}
 
+		// A compatible endpoint estimates token count locally; no supplier call to bill.
+		if action == "countTokens" && account.UsesGeminiUpstreamBridge() && result != nil && result.RequestID == "" {
+			return
+		}
+
 		// 捕获请求信息（用于异步记录，避免在 goroutine 中访问 gin.Context）
 		userAgent := c.GetHeader("User-Agent")
 		clientIP := ip.GetClientIP(c)

@@ -58,6 +58,7 @@ const (
 const geminiDummyThoughtSignature = "skip_thought_signature_validator"
 
 type GeminiMessagesCompatService struct {
+	upstreamBridge            *OpenAIGatewayService
 	settingService            *SettingService
 	accountRepo               AccountRepository
 	groupRepo                 GroupRepository
@@ -690,6 +691,9 @@ func (s *GeminiMessagesCompatService) SelectAccountForAIStudioEndpoints(ctx cont
 }
 
 func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (slotResult *ForwardResult, slotErr error) {
+	if account.UsesGeminiUpstreamBridge() {
+		return s.forwardGeminiCompatible(ctx, c, account, body, APIProtocolAnthropic)
+	}
 	finishReservation := BeginAccountSlotReservation(ctx, account, c)
 	defer func() { finishReservation(slotErr, slotResult != nil) }()
 
@@ -1281,6 +1285,9 @@ func isGeminiSignatureRelatedError(respBody []byte) bool {
 }
 
 func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.Context, account *Account, originalModel string, action string, stream bool, body []byte) (slotResult *ForwardResult, slotErr error) {
+	if account.UsesGeminiUpstreamBridge() {
+		return s.forwardGeminiNativeViaCompatible(ctx, c, account, originalModel, action, stream, body)
+	}
 	finishReservation := BeginAccountSlotReservation(ctx, account, c)
 	defer func() { finishReservation(slotErr, slotResult != nil) }()
 	if err := CheckUpstreamModeration(ctx, c, account); err != nil {
