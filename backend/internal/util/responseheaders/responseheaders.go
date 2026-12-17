@@ -111,8 +111,33 @@ func FilterHeaders(src http.Header, filter *CompiledHeaderFilter) http.Header {
 }
 
 func WriteFilteredHeaders(dst http.Header, src http.Header, filter *CompiledHeaderFilter) {
-	filtered := FilterHeaders(src, filter)
+	WriteAttemptHeaders(dst, FilterHeaders(src, filter))
+}
+
+// WriteAttemptHeaders commits a filtered upstream attempt. The gateway may
+// already vary by Origin; retain those cache dimensions across retries.
+func WriteAttemptHeaders(dst, filtered http.Header) {
 	for key, values := range filtered {
+		if strings.EqualFold(key, "Vary") {
+			seen := make(map[string]bool)
+			for _, line := range dst.Values("Vary") {
+				for _, v := range strings.Split(line, ",") {
+					seen[strings.ToLower(strings.TrimSpace(v))] = true
+				}
+			}
+			for _, line := range values {
+				for _, v := range strings.Split(line, ",") {
+					v = strings.TrimSpace(v)
+					k := strings.ToLower(v)
+					if v != "" && !seen[k] {
+						dst.Add("Vary", v)
+						seen[k] = true
+					}
+				}
+			}
+			continue
+		}
+		dst.Del(key)
 		for _, value := range values {
 			dst.Add(key, value)
 		}

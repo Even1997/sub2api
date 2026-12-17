@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -95,8 +96,14 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 
 	if resp.StatusCode >= http.StatusBadRequest {
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) ||
-			isOpenAIAlphaSearchEndpointUnsupported(account, resp.StatusCode) {
+		failover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody)
+		unsupported := isOpenAIAlphaSearchEndpointUnsupported(account, resp.StatusCode)
+		// Explicit lack of standalone search says nothing about Responses health.
+		// Do not classify an arbitrary 5xx, an echoed query or an access failure here.
+		if (unsupported || (failover && account.Type == AccountTypeAPIKey && resp.StatusCode >= 500 && resp.StatusCode < 600 && openAIAlphaSearchUnsupportedMessage.MatchString(upstreamMessage))) && !isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMessage, respBody) {
+			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseHeaders: resp.Header.Clone(), ResponseBody: respBody, SuppressScheduleFailure: true, Reason: OpenAIAlphaSearchRejectedReason}
+		}
+		if failover || unsupported {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			// alpha/search 是独立的工具端点，单次 401 不能证明账号的模型调用
 			// 凭据全局失效。若沿用通用 401 逻辑，PAT 会因没有 refresh_token
@@ -535,6 +542,16 @@ func (s *OpenAIGatewayService) ensureOpenAIAlphaSearchAuthMetadata(ctx context.C
 	}
 	return nil
 }
+
+const OpenAIAlphaSearchRejectedReason GatewayFailureReason = "alpha_search_unsupported"
+
+const alphaSearchEndpointPathPattern = `["']?/?(?:v1/)?alpha/search["']?`
+
+var openAIAlphaSearchUnsupportedMessage = regexp.MustCompile(
+	`(?i)^(?:[\w -]+ )?(?:does not support|doesn't support|not supported|unsupported)[\s:]+(?:(?:the |this )?(?:endpoint|route|path|post)[\s:]+)?` +
+		alphaSearchEndpointPathPattern + `(?:$|[\s(,!?]|\.(?:\s|$))|` +
+		`^(?:(?:the |this )?(?:requested )?(?:endpoint|route|path|post)[\s:]+)?` + alphaSearchEndpointPathPattern +
+		`(?: endpoint)?[\s:]+(?:is )?(?:not supported|unsupported|not implemented)(?:$|[.,(!]|\s+\(|\s+(?:by|on|for)\b)`)
 
 // isOpenAIAlphaSearchEndpointUnsupported 识别「API key 上游没有实现
 // /v1/alpha/search 端点」的响应。404/405 不在通用 failover 状态集里（模型

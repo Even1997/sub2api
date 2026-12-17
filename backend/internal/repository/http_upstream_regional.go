@@ -77,14 +77,19 @@ func (t *regionalUpstreamTransport) RoundTrip(req *http.Request) (*http.Response
 			zap.Int64("response_header_ms", time.Since(start).Milliseconds()))
 	}
 	if err != nil {
-		t.service.recordOpenAIHTTP2Failure(t.profile, entry.protocolMode, entry.proxyKey, err)
+		if req.Context().Err() == nil {
+			t.service.recordOpenAIHTTP2Failure(t.profile, entry.protocolMode, entry.proxyKey, err)
+		}
 		finished()
 		if region != "" {
 			return nil, upstreamroute.TransportError(err)
 		}
 		return nil, err
 	}
-	t.service.recordOpenAIHTTP2Success(t.profile, entry.protocolMode, entry.proxyKey)
+	t.service.trackOpenAIHTTP2ReadFailures(resp, req, t.profile, entry)
+	if resp.Body == nil {
+		resp.Body = http.NoBody
+	}
 	resp.Body = wrapTrackedBody(resp.Body, finished)
 	return resp, nil
 }

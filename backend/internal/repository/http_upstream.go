@@ -292,14 +292,16 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 	}
 	resp, err := servertiming.Do(client, req)
 	if err != nil {
-		s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, entry.proxyKey, err)
+		if req.Context().Err() == nil {
+			s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, entry.proxyKey, err)
+		}
 		s.recordBPSHTTP2Failure(req.Context(), entry.proxyKey, bpsTrace, err)
 		// 请求失败，立即减少计数
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
 		return nil, err
 	}
-	s.recordOpenAIHTTP2Success(profile, entry.protocolMode, entry.proxyKey)
+	s.trackOpenAIHTTP2ReadFailures(resp, req, profile, entry)
 
 	// 如果上游返回了压缩内容，解压后再交给业务层
 	decompressResponseBody(resp)
@@ -382,12 +384,16 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	client = httpClientWithUpstreamPolicies(client, s.wrapUpstreamRequestCompression)
 	resp, err := servertiming.Do(client, req)
 	if err != nil {
+		if req.Context().Err() == nil {
+			s.recordOpenAIHTTP2Failure(upstreamProfile, entry.protocolMode, entry.proxyKey, err)
+		}
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
 		slog.Debug("tls_fingerprint_request_failed", "account_id", accountID, "error", err)
 		return nil, err
 	}
 
+	s.trackOpenAIHTTP2ReadFailures(resp, req, upstreamProfile, entry)
 	decompressResponseBody(resp)
 
 	resp.Body = wrapTrackedBody(resp.Body, func() {
@@ -1275,6 +1281,58 @@ func isHTTPProxyKey(proxyKey string) bool {
 	return strings.HasPrefix(proxyKey, "http://") || strings.HasPrefix(proxyKey, "https://")
 }
 
+func (s *httpUpstreamService) trackOpenAIHTTP2ReadFailures(resp *http.Response, req *http.Request, profile service.HTTPUpstreamProfile, entry *upstreamClientEntry) {
+	if s == nil || resp == nil || req == nil || entry == nil ||
+		profile != service.HTTPUpstreamProfileOpenAI || entry.protocolMode != upstreamProtocolModeOpenAIH2 || !isHTTPProxyKey(entry.proxyKey) {
+		return
+	}
+	if resp.Body == nil || resp.Body == http.NoBody || req.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
+		if req.Context().Err() == nil {
+			s.recordOpenAIHTTP2Success(profile, entry.protocolMode, entry.proxyKey)
+		}
+		return
+	}
+
+	ctx := req.Context()
+	resp.Body = &openAIHTTP2FeedbackBody{ReadCloser: resp.Body, onReadDone: func(err error) {
+		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, io.EOF) {
+			s.recordOpenAIHTTP2Success(profile, entry.protocolMode, entry.proxyKey)
+		} else {
+			s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, entry.proxyKey, err)
+		}
+	}}
+}
+
+type openAIHTTP2FeedbackBody struct {
+	io.ReadCloser
+	once       sync.Once
+	onReadDone func(error)
+}
+
+func (b *openAIHTTP2FeedbackBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		// Only a complete body is success. Headers, partial reads and errors
+		// must preserve the window for subsequent H2 compatibility failures.
+		b.once.Do(func() {
+			if b.onReadDone != nil {
+				b.onReadDone(err)
+			}
+		})
+	}
+	return n, err
+}
+
+func (b *openAIHTTP2FeedbackBody) Close() error {
+	// Close can unblock an active Read. An abandoned body is neither success
+	// nor a proxy failure, regardless of the error that Read then returns.
+	b.once.Do(func() {})
+	return b.ReadCloser.Close()
+}
+
 func isOpenAIHTTP2CompatibilityError(err error) bool {
 	if err == nil {
 		return false
@@ -1289,6 +1347,7 @@ func isOpenAIHTTP2CompatibilityError(err error) bool {
 	markers := []string{
 		"alpn",
 		"no application protocol",
+		"http2: client connection lost",
 		"protocol error",
 		"stream error",
 		"goaway",
@@ -1345,7 +1404,11 @@ func (s *httpUpstreamService) recordOpenAIHTTP2Failure(profile service.HTTPUpstr
 		return
 	}
 	state := s.getOrCreateOpenAIHTTP2FallbackState(proxyKey)
-	activated, until := state.recordFailure(time.Now(), settings.fallbackErrorThreshold, settings.fallbackWindow, settings.fallbackTTL)
+	threshold := settings.fallbackErrorThreshold
+	if strings.Contains(strings.ToLower(err.Error()), "http2: client connection lost") {
+		threshold = 1
+	}
+	activated, until := state.recordFailure(time.Now(), threshold, settings.fallbackWindow, settings.fallbackTTL)
 	if activated {
 		slog.Warn("openai_http2_proxy_fallback_activated",
 			"proxy", safeUpstreamPoolID(proxyKey),
