@@ -331,6 +331,19 @@ func TestGatewayRoutesOpenAIAndQwenCanonicalVideosAreAllowed(t *testing.T) {
 	}
 }
 
+func TestOpenAIVideoCreationAliasesKeepNativeAdaptersSeparate(t *testing.T) {
+	for _, platform := range []string{service.PlatformOpenAI, service.PlatformQwen} {
+		router := newGatewayRoutesTestRouter(platform)
+		for _, path := range []string{"/videos/generations", "/v1/videos/generations"} {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"video3.0","prompt":"waves"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, platform == service.PlatformQwen, w.Code == http.StatusNotFound, "%s %s %s", platform, path, w.Body.String())
+		}
+	}
+}
+
 func TestGatewayRoutesOpenAIGrokOnlyVideoPathsRemainRejected(t *testing.T) {
 	router := newGatewayRoutesTestRouter(service.PlatformOpenAI)
 
@@ -339,8 +352,6 @@ func TestGatewayRoutesOpenAIGrokOnlyVideoPathsRemainRejected(t *testing.T) {
 		path   string
 		body   string
 	}{
-		{http.MethodPost, "/v1/videos/generations", `{"model":"video3.0","prompt":"waves"}`},
-		{http.MethodPost, "/videos/generations", `{"model":"video3.0","prompt":"waves"}`},
 		{http.MethodPost, "/v1/videos/edits", `{"model":"grok-imagine-video","prompt":"waves","video":{"url":"https://example.com/in.mp4"}}`},
 		{http.MethodPost, "/videos/edits", `{"model":"grok-imagine-video","prompt":"waves","video":{"url":"https://example.com/in.mp4"}}`},
 		{http.MethodPost, "/v1/videos/extensions", `{"model":"grok-imagine-video","prompt":"waves","video":{"url":"https://example.com/in.mp4"}}`},

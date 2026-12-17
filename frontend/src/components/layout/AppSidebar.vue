@@ -430,6 +430,7 @@ function buildSelfNavItems(withDashboard: boolean): NavItem[] {
   }
   items.push(
     { path: '/desktop', label: t('nav.desktop'), icon: DownloadIcon, featureFlag: flagDesktop },
+    ...(!authStore.isObserver && !isAdmin.value ? [{ path: '/video-tasks', label: t('videoTasks.title'), icon: BatchImageIcon }] : []),
     { path: '/batch-image', label: t('nav.batchImage'), icon: BatchImageIcon, hideInSimpleMode: true, featureFlag: flagBatchImageAccess },
     { path: '/usage', label: t('nav.usage'), icon: ChartIcon, hideInSimpleMode: !authStore.isObserver },
     { path: '/available-channels', label: t('nav.availableChannels'), icon: ChannelIcon, hideInSimpleMode: true, featureFlag: flagAvailableChannels },

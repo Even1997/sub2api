@@ -65,22 +65,26 @@ func (e GrokMediaEndpoint) IsGenerationRequest() bool {
 }
 
 type GrokMediaRequestInfo struct {
-	Model                 string
-	Prompt                string
-	N                     int
-	Size                  string
-	SizeTier              string
-	AspectRatio           string
-	ImageResolution       string
-	Resolution            string
-	DurationSeconds       int
-	WanReservationSeconds int
-	InputImageURLs        []string
-	sourceCount           int   // Includes JSON file IDs; excludes the optional mask.
-	uploadPositions       []int // Source positions in mixed URL/file multipart requests.
-	MaskImageURL          string
-	Uploads               []OpenAIImagesUpload
-	MaskUpload            *OpenAIImagesUpload
+	Model           string
+	Prompt          string
+	N               int
+	Size            string
+	SizeTier        string
+	AspectRatio     string
+	ImageResolution string
+	// Retain both fields for the compatible Seedance adapter before xAI normalization.
+	rawResolution, rawResolutionName string
+	rawDuration, rawSeconds          string
+	OpenAIVideoBaseCost              *float64
+	Resolution                       string
+	DurationSeconds                  int
+	WanReservationSeconds            int
+	InputImageURLs                   []string
+	sourceCount                      int   // Includes JSON file IDs; excludes the optional mask.
+	uploadPositions                  []int // Source positions in mixed URL/file multipart requests.
+	MaskImageURL                     string
+	Uploads                          []OpenAIImagesUpload
+	MaskUpload                       *OpenAIImagesUpload
 }
 
 func (r GrokMediaRequestInfo) ModerationBody() []byte {
@@ -161,11 +165,15 @@ func parseGrokMediaJSONRequest(body []byte, info *GrokMediaRequestInfo) {
 	info.Prompt = strings.TrimSpace(gjson.GetBytes(body, "prompt").String())
 	info.Size = strings.TrimSpace(gjson.GetBytes(body, "size").String())
 	info.AspectRatio = strings.TrimSpace(gjson.GetBytes(body, "aspect_ratio").String())
-	resolution := strings.TrimSpace(gjson.GetBytes(body, "resolution").String())
+	info.rawResolution = strings.TrimSpace(gjson.GetBytes(body, "resolution").String())
+	info.rawResolutionName = strings.TrimSpace(gjson.GetBytes(body, "resolution_name").String())
+	resolution := info.rawResolution
 	if resolution == "" {
-		resolution = strings.TrimSpace(gjson.GetBytes(body, "resolution_name").String())
+		resolution = info.rawResolutionName
 	}
 	assignGrokMediaResolution(resolution, info)
+	info.rawDuration = gjson.GetBytes(body, "duration").String()
+	info.rawSeconds = gjson.GetBytes(body, "seconds").String()
 	if duration := gjson.GetBytes(body, "duration"); duration.Exists() && duration.Type == gjson.Number {
 		info.DurationSeconds = int(duration.Int())
 	} else if seconds := gjson.GetBytes(body, "seconds"); seconds.Exists() && seconds.Type == gjson.Number {
@@ -291,8 +299,18 @@ func parseGrokMediaMultipartRequest(contentType string, body []byte, info *GrokM
 		case "aspect_ratio":
 			info.AspectRatio = value
 		case "resolution", "resolution_name":
+			if name == "resolution" {
+				info.rawResolution = value
+			} else {
+				info.rawResolutionName = value
+			}
 			assignGrokMediaResolution(value, info)
 		case "duration", "seconds":
+			if name == "seconds" {
+				info.rawSeconds = value
+			} else {
+				info.rawDuration = value
+			}
 			if duration, err := strconv.Atoi(value); err == nil {
 				info.DurationSeconds = duration
 			}
@@ -421,9 +439,10 @@ func (s *OpenAIGatewayService) SelectMediaVideoRequestAccount(
 // first observes a completed video URL. Status may omit model/duration; we fall
 // back to this snapshot, then defaults.
 type GrokVideoPendingBilling struct {
-	BillingRequestID string   `json:"billing_request_id,omitempty"`
-	WanUnitPrice     *float64 `json:"wan_unit_price,omitempty"`
-	UpstreamTaskID   string   `json:"upstream_task_id,omitempty"`
+	BillingRequestID    string   `json:"billing_request_id,omitempty"`
+	OpenAIVideoBaseCost *float64 `json:"openai_video_base_cost,omitempty"`
+	WanUnitPrice        *float64 `json:"wan_unit_price,omitempty"`
+	UpstreamTaskID      string   `json:"upstream_task_id,omitempty"`
 	// H3 prices requested seconds at submission; later edits cannot reprice a task.
 	MiniMaxH3BaseCost    *float64 `json:"minimax_h3_base_cost,omitempty"`
 	Model                string   `json:"model"`

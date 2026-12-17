@@ -157,7 +157,7 @@ func ProvideGatewayHandler(
 
 func ProvideOpenAIGatewayHandler(
 	gatewayService *service.OpenAIGatewayService,
-	videoTaskRepo service.VideoTaskRepository,
+	videoTaskRepo service.VideoTaskStore,
 	pluginManager *service.PluginManager,
 	concurrencyService *service.ConcurrencyService,
 	billingCacheService *service.BillingCacheService,
@@ -178,6 +178,7 @@ func ProvideOpenAIGatewayHandler(
 	h.compositeResolver = compositeResolver
 	h.securityAuditCoordinator = coordinator
 	h.grokMediaEligibilityProber = grokQuotaService
+	h.videoTasks = videoTaskRepo
 	return h
 }
 
@@ -230,6 +231,7 @@ func ProvideHandlers(
 	apiKeyHandler *APIKeyHandler,
 	apiKeyPackageHandler *APIKeyPackageHandler,
 	usageHandler *UsageHandler,
+	videoTaskHandler *VideoTaskHandler,
 	monthlyBillHandler *MonthlyBillHandler,
 	redeemHandler *RedeemHandler,
 	subscriptionHandler *SubscriptionHandler,
@@ -264,6 +266,7 @@ func ProvideHandlers(
 		APIKey:           apiKeyHandler,
 		APIKeyPackage:    apiKeyPackageHandler,
 		Usage:            usageHandler,
+		VideoTask:        videoTaskHandler,
 		MonthlyBill:      monthlyBillHandler,
 		Redeem:           redeemHandler,
 		Subscription:     subscriptionHandler,
@@ -299,6 +302,7 @@ var ProviderSet = wire.NewSet(
 	NewAPIKeyHandler,
 	NewAPIKeyPackageHandler,
 	NewUsageHandler,
+	ProvideVideoTaskHandler,
 	NewMonthlyBillHandler,
 	NewRedeemHandler,
 	NewSubscriptionHandler,

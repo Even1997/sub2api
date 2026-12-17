@@ -35,6 +35,7 @@ import dashboard from './dashboard'
 import channelMonitorV2 from './channelMonitorV2'
 import channelMonitorV3 from './channelMonitorV3'
 import supportTickets from './supportTickets'
+import videoTasks from './videoTasks'
 import batchImage from './batchImage'
 import keyPackages from './keyPackages'
 import admin from './admin'
@@ -83,6 +84,7 @@ export default {
   ...channelMonitorV2,
   ...channelMonitorV3,
   ...supportTickets,
+  videoTasks,
   ...batchImage,
   ...keyPackages,
   admin,

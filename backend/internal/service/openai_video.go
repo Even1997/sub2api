@@ -28,7 +28,7 @@ func buildOpenAIVideoURL(base string, endpoint GrokMediaEndpoint, requestID stri
 		return videosURL
 	case GrokMediaEndpointVideoStatus, GrokMediaEndpointVideoContent:
 		requestID = strings.Trim(requestID, "/")
-		if requestID == "" {
+		if requestID == "" || requestID == "." || requestID == ".." {
 			return ""
 		}
 		target := strings.TrimRight(videosURL, "/") + "/" + url.PathEscape(requestID)
@@ -39,6 +39,144 @@ func buildOpenAIVideoURL(base string, endpoint GrokMediaEndpoint, requestID stri
 	default:
 		return ""
 	}
+}
+
+// Seedance compatible providers default to 720p. Explicit fields agree; a
+// resolution encoded in the model supplies the default when fields are absent.
+func seedanceVideoResolution(model string, values ...string) (string, error) {
+	tier, modelTier := "", ""
+	accept := func(candidate string) error {
+		if tier != "" && tier != candidate {
+			return fmt.Errorf("video resolution fields must agree")
+		}
+		tier = candidate
+		return nil
+	}
+	for _, part := range strings.FieldsFunc(strings.ToLower(model), func(r rune) bool { return r == '-' || r == '_' || r == '/' }) {
+		switch part {
+		case "480p", "720p", "1080p", "4k":
+			modelTier = part
+		}
+	}
+	for _, value := range values {
+		value = strings.ToLower(strings.TrimSpace(value))
+		if value == "" {
+			continue
+		}
+		candidate, ok := LookupVideoBillingResolution(value)
+		if value == "4k" || value == "2160p" || value == "2160" {
+			candidate, ok = "4k", true
+		}
+		if !ok {
+			w, h, pixels := strings.Cut(value, "x")
+			width, ew := strconv.Atoi(w)
+			height, eh := strconv.Atoi(h)
+			if !pixels || ew != nil || eh != nil || width <= 0 || height <= 0 {
+				return "", fmt.Errorf("unsupported video resolution")
+			}
+			switch min(width, height) {
+			case 480:
+				candidate = "480p"
+			case 720:
+				candidate = "720p"
+			case 1080:
+				candidate = "1080p"
+			case 2160:
+				candidate = "4k"
+			default:
+				return "", fmt.Errorf("unsupported video resolution")
+			}
+		}
+		if err := accept(candidate); err != nil {
+			return "", err
+		}
+	}
+	if tier == "" {
+		tier = modelTier
+	}
+	if tier == "" {
+		tier = VideoBillingResolution720P
+	}
+	return tier, nil
+}
+
+// PrepareCompatibleVideo resolves Seedance's default tier before admission. A 4K
+// job must never fall through to legacy 480p pricing, including after a price edit.
+func (s *OpenAIGatewayService) PrepareCompatibleVideo(ctx context.Context, key *APIKey, model string, info *GrokMediaRequestInfo) error {
+	if !strings.Contains(strings.ToLower(info.Model), "seedance") && !strings.Contains(strings.ToLower(model), "seedance") {
+		return nil
+	}
+	modelWithTier := model
+	if strings.Contains(strings.ToLower(info.Model), "seedance") {
+		modelWithTier = info.Model
+	}
+	tier, err := seedanceVideoResolution(modelWithTier, info.rawResolution, info.rawResolutionName, info.Size)
+	if err != nil {
+		return err
+	}
+	info.Resolution = tier
+	if tier != "4k" {
+		return nil
+	}
+	seconds := 0
+	for _, v := range []string{info.rawDuration, info.rawSeconds} {
+		if v == "" {
+			continue
+		}
+		value, e := strconv.Atoi(v)
+		if e != nil || value < 1 || value > VideoBillingMaxDurationSeconds || (seconds != 0 && seconds != value) {
+			return fmt.Errorf("invalid or conflicting 4k video duration")
+		}
+		seconds = value
+	}
+	if seconds == 0 {
+		return fmt.Errorf("4k video requires an explicit duration")
+	}
+	info.DurationSeconds = seconds
+	key = s.apiKeyWithFreshGroupMediaPricing(ctx, key)
+	price := s.resolveOpenAIChannelPricing(ctx, model, key)
+	if price != nil && (price.Mode == BillingModePerRequest || price.Mode == BillingModeVideo) {
+		base := s.resolver.GetRequestTierPrice(price, tier)
+		if price.Mode == BillingModeVideo {
+			base *= float64(info.DurationSeconds)
+		}
+		if validCost(base) {
+			info.OpenAIVideoBaseCost = &base
+			return nil
+		}
+	}
+	return fmt.Errorf("configure an explicit 4k video price before submission")
+}
+
+// The creation dialect belongs to the account, not the caller's route alias.
+// Restrict it to fixed paths and keep legacy accounts on the original endpoint.
+func openAIVideoCreatePath(account *Account) (string, error) {
+	raw := account.Credentials["openai_video_create_path"]
+	if raw == nil {
+		return "/v1/videos", nil
+	}
+	path, ok := raw.(string)
+	if ok {
+		switch strings.TrimSpace(path) {
+		case "", "/v1/videos":
+			return "/v1/videos", nil
+		case "/v1/videos/generations":
+			return "/v1/videos/generations", nil
+		}
+	}
+	return "", fmt.Errorf("invalid openai_video_create_path: expected /v1/videos or /v1/videos/generations")
+}
+
+// Prefer the standard idempotency key. The client request ID is also stable
+// across retries from clients that do not send a separate idempotency header.
+func VideoOperationKeyHeader(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	if key := c.GetHeader("Idempotency-Key"); key != "" {
+		return key
+	}
+	return c.GetHeader("X-Client-Request-ID")
 }
 
 // ForwardOpenAIVideo relays the canonical OpenAI-compatible async video API.
@@ -67,11 +205,24 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 		return nil, err
 	}
 	targetURL := buildOpenAIVideoURL(baseURL, endpoint, requestID)
+	if endpoint == GrokMediaEndpointVideosGenerations {
+		path, pathErr := openAIVideoCreatePath(account)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+		targetURL = buildOpenAIEndpointURL(baseURL, path)
+		SetActualOpenAIUpstreamEndpoint(c, path)
+	}
 	if targetURL == "" {
 		return nil, fmt.Errorf("openai video request_id is required")
 	}
 
 	requestInfo := ParseGrokMediaRequest(contentType, body)
+	if owner, ok := ctx.Value(videoTaskOwnerKey{}).(videoTaskOwner); ok && owner.VideoResolution != "" {
+		requestInfo.Resolution = owner.VideoResolution
+		requestInfo.OpenAIVideoBaseCost = owner.OpenAIVideoBaseCost
+		requestInfo.DurationSeconds = owner.VideoDurationSeconds
+	}
 	requestModel := strings.TrimSpace(channelMappedModel)
 	if requestModel == "" {
 		requestModel = requestInfo.Model
@@ -111,8 +262,10 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 	var operation *VideoTaskRecord
 	created := true
 	if endpoint == GrokMediaEndpointVideosGenerations {
-		operation, created, err = s.reserveVideoOperation(upstreamCtx, c.GetHeader("Idempotency-Key"), account, targetURL, contentType, token, body, GrokVideoPendingBilling{
-			BillingModel: requestModel, UpstreamModel: upstreamModel, VideoResolution: requestInfo.Resolution, VideoDurationSeconds: requestInfo.DurationSeconds,
+		operation, created, err = s.reserveVideoOperation(upstreamCtx, VideoOperationKeyHeader(c), account, targetURL, contentType, token, body, GrokVideoPendingBilling{
+			BillingModel: requestModel, UpstreamModel: upstreamModel,
+			VideoResolution: requestInfo.Resolution, VideoDurationSeconds: requestInfo.DurationSeconds,
+			OpenAIVideoBaseCost: requestInfo.OpenAIVideoBaseCost,
 		})
 		if err != nil {
 			status, code := http.StatusServiceUnavailable, "video_task_storage_unavailable"
@@ -156,6 +309,9 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 	defer func() { _ = resp.Body.Close() }()
 
 	requestIDHeader := firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("request-id"), resp.Header.Get("xai-request-id"))
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 && endpoint == GrokMediaEndpointVideosGenerations {
+		return nil, fmt.Errorf("video submission returned an unexpected redirect")
+	}
 	if endpoint == GrokMediaEndpointVideoContent {
 		if resp.StatusCode >= 400 && resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
 			return s.handleOpenAIVideoErrorResponse(upstreamCtx, c, account, resp, targetURL, requestIDHeader, upstreamModel)
@@ -177,6 +333,16 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
 		return nil, err
+	}
+	if endpoint == GrokMediaEndpointVideoStatus && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		// A request_id may identify a trace. Only task fields attest object ownership.
+		for _, field := range []string{"id", "task_id", "data.id", "data.task_id"} {
+			if id := strings.TrimSpace(gjson.GetBytes(respBody, field).String()); id != "" && id != requestID {
+				MarkResponseCommitted(c)
+				c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "video_task_mismatch", "message": "Video task ID does not match the requested task"}})
+				return nil, fmt.Errorf("video status task id mismatch")
+			}
+		}
 	}
 	if operation != nil && created && (resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 409 && resp.StatusCode != 429) {
 		operation.ResponseStatus, operation.ResponseBody = resp.StatusCode, respBody
@@ -234,9 +400,8 @@ func (s *OpenAIGatewayService) buildOpenAIVideoRequest(
 		bodyReader = bytes.NewReader(body)
 	}
 	requestCtx := WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)
-	if endpoint.IsVideoLookupRequest() {
-		requestCtx = WithHTTPUpstreamRedirectsDisabled(requestCtx)
-	}
+	// Neither a paid POST nor its credential may follow a provider redirect.
+	requestCtx = WithHTTPUpstreamRedirectsDisabled(requestCtx)
 	req, err := http.NewRequestWithContext(requestCtx, endpoint.httpMethod(), targetURL, bodyReader)
 	if err != nil {
 		return nil, err

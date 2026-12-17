@@ -12,7 +12,7 @@ import (
 
 type videoTaskRepository struct{ db *sql.DB }
 
-func NewVideoTaskRepository(db *sql.DB) service.VideoTaskRepository { return &videoTaskRepository{db} }
+func NewVideoTaskRepository(db *sql.DB) service.VideoTaskStore { return &videoTaskRepository{db} }
 
 func (r *videoTaskRepository) Reserve(ctx context.Context, task *service.VideoTaskRecord) (bool, error) {
 	pending, err := json.Marshal(task.Pending)

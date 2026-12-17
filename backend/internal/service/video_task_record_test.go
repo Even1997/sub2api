@@ -94,7 +94,7 @@ func TestVideoRecordDurableReceiptSurvivesClosedClientAndMissingRedis(t *testing
 	s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u, videoTaskRepo: repo}
 	group := int64(53)
 	body := []byte(`{"model":"video3.0","prompt":"  keep\nspaces ","duration":10,"resolution":"720p"}`)
-	ctx = WithVideoTaskOwner(ctx, 10, 20, &group, "video3.0", "", body)
+	ctx = WithVideoTaskOwner(ctx, 10, 20, &group, "video3.0", "", body, GrokMediaRequestInfo{})
 	c, w := grokMediaContentTestContext(http.MethodPost, "https://api.example/v1/videos", nil)
 	c.Request.Header.Set("Idempotency-Key", "operation-one")
 	result, err := s.ForwardOpenAIVideo(ctx, c, openAIVideoTestAccount(), GrokMediaEndpointVideosGenerations, "", body, "application/json", "3.0")
@@ -129,7 +129,7 @@ func TestVideoRecordConcurrentReplayAndConflictNeverCreateAgain(t *testing.T) {
 	s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u, videoTaskRepo: repo}
 	group := int64(53)
 	body := []byte(`{"model":"video3.0","prompt":"test","duration":5}`)
-	ctx := WithVideoTaskOwner(context.Background(), 10, 20, &group, "video3.0", "", body)
+	ctx := WithVideoTaskOwner(context.Background(), 10, 20, &group, "video3.0", "", body, GrokMediaRequestInfo{})
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Add(1)
@@ -160,7 +160,7 @@ func TestVideoRecordAmbiguousResponseAndStorageFailureDoNotResubmit(t *testing.T
 			u := &videoRecordUpstream{fail: true}
 			s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u, videoTaskRepo: repo}
 			body := []byte(`{"model":"video3.0","prompt":"test"}`)
-			ctx := WithVideoTaskOwner(context.Background(), 10, 20, nil, "video3.0", "", body)
+			ctx := WithVideoTaskOwner(context.Background(), 10, 20, nil, "video3.0", "", body, GrokMediaRequestInfo{})
 			for range 2 {
 				c, _ := grokMediaContentTestContext(http.MethodPost, "https://api.example/v1/videos", nil)
 				c.Request.Header.Set("Idempotency-Key", "ambiguous")
@@ -242,4 +242,30 @@ func TestOpenAIVideoTaskIDDoesNotUseRequestTraceID(t *testing.T) {
 	require.Equal(t, "task-one", extractOpenAIVideoTaskID(body))
 	meta := openAIVideoUsageFromResponse(GrokMediaEndpointVideoStatus, GrokMediaRequestInfo{}, body, "task-one")
 	require.Equal(t, "task-one", meta.ResponseID)
+}
+
+func TestVideoRecordAliasRetryRetainsOriginalFourKQuote(t *testing.T) {
+	u := &videoRecordUpstream{}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u, videoTaskRepo: &videoRecordMemory{}}
+	account := openAIVideoTestAccount()
+	account.Credentials["openai_video_create_path"] = "/v1/videos/generations"
+	body := []byte(`{"model":"seedance-2","size":"3840x2160","seconds":"6"}`)
+	for i, path := range []string{"/v1/videos/generations", "/videos"} {
+		base := float64(i+1) * 0.6
+		info := GrokMediaRequestInfo{Resolution: "4k", DurationSeconds: 6, OpenAIVideoBaseCost: &base}
+		ctx := WithVideoTaskOwner(context.Background(), 10, 20, nil, "seedance-2", "", body, info)
+		c, _ := grokMediaContentTestContext(http.MethodPost, "https://api.example"+path, nil)
+		c.Request.Header.Set("X-Client-Request-ID", "original-client-key")
+		result, err := svc.ForwardOpenAIVideo(ctx, c, account, GrokMediaEndpointVideosGenerations, "", body, "application/json", "")
+		require.NoError(t, err)
+		require.Equal(t, "durable-task", result.ResponseID)
+	}
+	require.Equal(t, int32(1), u.calls.Load())
+	require.Equal(t, "/v1/videos/generations", u.request.URL.Path)
+	pending, err := svc.LoadGrokVideoPendingBilling(context.Background(), "durable-task", 10, 20)
+	require.NoError(t, err)
+	require.NotNil(t, pending)
+	require.Equal(t, "4k", pending.VideoResolution)
+	require.Equal(t, 6, pending.VideoDurationSeconds)
+	require.InDelta(t, 0.6, *pending.OpenAIVideoBaseCost, 1e-9)
 }

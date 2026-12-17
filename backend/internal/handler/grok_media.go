@@ -184,6 +184,12 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			routingModel = requestModel
 		}
 	}
+	if targetPlatform == service.PlatformOpenAI && endpoint == service.GrokMediaEndpointVideosGenerations {
+		if err := h.gatewayService.PrepareCompatibleVideo(c.Request.Context(), apiKey, routingModel, &requestInfo); err != nil {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+	}
 	if endpoint.IsGenerationRequest() && strings.TrimSpace(requestModel) == "" {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
@@ -259,6 +265,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		inflightEstimate.WanBaseCost = &base
 	}
 	inflightEstimate.MiniMaxH3BaseCost = miniMaxH3BaseCost
+	inflightEstimate.OpenAIVideoBaseCost = requestInfo.OpenAIVideoBaseCost
 	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, inflightEstimate)
 	if inflightErr != nil {
 		status, code, message, retryAfter := billingErrorDetails(inflightErr)
@@ -285,6 +292,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		)
 		if err != nil || boundLookupAccountID <= 0 {
 			reqLog.Info("grok_media.video_lookup_owner_binding_missing", zap.Error(err))
+			h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
+			return
+		}
+		if op, ok := c.Request.Context().Value(videoTaskOperationKey{}).(videoTaskReadOperation); ok && (op.task.AccountID != boundLookupAccountID || op.task.TaskID != requestID) {
 			h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
 			return
 		}
@@ -315,8 +326,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		videoCreateStartedAt = service.GrokVideoPendingCreatedAtNow()
 	}
 	if targetPlatform == service.PlatformOpenAI && isGrokVideoCreateEndpoint(endpoint) {
-		requestCtx = service.WithVideoTaskOwner(requestCtx, subject.UserID, apiKey.ID, apiKey.GroupID, requestModel, videoCreateStartedAt, body)
-		if operationKey := c.GetHeader("Idempotency-Key"); operationKey != "" {
+		requestCtx = service.WithVideoTaskOwner(requestCtx, subject.UserID, apiKey.ID, apiKey.GroupID, requestModel, videoCreateStartedAt, body, requestInfo)
+		if operationKey := service.VideoOperationKeyHeader(c); operationKey != "" {
 			operation, loadErr := h.gatewayService.GetVideoOperation(requestCtx, operationKey, subject.UserID, apiKey.ID)
 			if loadErr != nil {
 				h.errorResponse(c, http.StatusServiceUnavailable, "video_task_storage_unavailable", "Video operation cannot be loaded")
@@ -637,6 +648,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			// model/duration/resolution so status can still price if upstream omits them.
 			// Retry once: missing pending causes silent underpricing (status omits resolution).
 			pending := service.GrokVideoPendingBilling{
+				OpenAIVideoBaseCost:  requestInfo.OpenAIVideoBaseCost,
 				MiniMaxH3BaseCost:    result.MiniMaxH3BaseCost,
 				Model:                requestModel,
 				BillingModel:         firstNonEmptyString(result.BillingModel, requestModel),
@@ -673,6 +685,13 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			}
 			if wanCreation != nil {
 				wanCreation.WriteResponse()
+			}
+			if h.videoTasks != nil {
+				historyEndpoint := endpoint
+				if endpoint == service.GrokMediaEndpointVideosGenerations && (targetPlatform == service.PlatformOpenAI || targetPlatform == service.PlatformQwen) {
+					historyEndpoint = service.OpenAIVideoEndpointCreate
+				}
+				h.rememberVideoTask(c, historyEndpoint, apiKey, account, result.ResponseID, clientRequestedModel(c, requestModel), videoCreateStartedAt, requestInfo)
 			}
 		}
 		// Status poll OR content download can observe official done+video.url.
@@ -893,7 +912,12 @@ func prepareGrokVideoCompletionBilling(
 	// Pure video: do not keep legacy ImageCount (avoids image-path heuristics).
 	merged.ImageCount = 0
 	// Official default resolution is 480p when the create request omitted it.
-	merged.VideoResolution = service.NormalizeVideoBillingResolutionOrDefault(merged.VideoResolution)
+	if pending != nil && pending.OpenAIVideoBaseCost != nil {
+		merged.OpenAIVideoBaseCost = pending.OpenAIVideoBaseCost
+		merged.VideoDurationSeconds = pending.VideoDurationSeconds
+	} else {
+		merged.VideoResolution = service.NormalizeVideoBillingResolutionOrDefault(merged.VideoResolution)
+	}
 	// Official default duration is 8s when neither status nor create provided it.
 	if merged.WanBaseCost == nil {
 		merged.VideoDurationSeconds = service.NormalizeVideoBillingDurationSecondsOrDefault(merged.VideoDurationSeconds)

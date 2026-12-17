@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"math"
 	"strconv"
@@ -382,6 +383,7 @@ type InflightEstimateRequest struct {
 	VideoDurationSeconds int
 	WanBaseCost          *float64
 	MiniMaxH3BaseCost    *float64
+	OpenAIVideoBaseCost  *float64
 	// 音频：模式（tts/stt/realtime）与计量单位（百万字符/小时/分钟）。
 	AudioMode  string
 	AudioUnits float64
@@ -653,8 +655,8 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 		// 非计量请求（媒体状态查询、custom-voices 等）：无需预留，也不算「无法定价」。
 		return 0, true
 	}
-	if req.WanBaseCost != nil {
-		cost := *req.WanBaseCost * resolveVideoRateMultiplier(apiKey, d.baseRate(ctx, apiKey))
+	if base := cmp.Or(req.OpenAIVideoBaseCost, req.WanBaseCost); base != nil {
+		cost := *base * resolveVideoRateMultiplier(apiKey, d.baseRate(ctx, apiKey))
 		return cost, cost == 0 || validCost(cost)
 	}
 	textRate, imageRate := d.rates(ctx, apiKey)

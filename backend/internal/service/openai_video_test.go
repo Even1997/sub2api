@@ -247,3 +247,85 @@ func TestForwardOpenAIVideoContentStreamsRangeAndMarksCompletion(t *testing.T) {
 	require.Equal(t, 1, result.VideoCount)
 	require.Equal(t, "task-4", result.ResponseID)
 }
+
+func TestOpenAIVideoAccountPathControlsOnlyCreation(t *testing.T) {
+	for _, tc := range []struct {
+		setting any
+		want    string
+	}{{nil, "/v1/videos"}, {"", "/v1/videos"}, {"/v1/videos/generations", "/v1/videos/generations"}, {"https://wrong.example/v1/videos", ""}, {"/v1/videos?alias=x", ""}, {true, ""}} {
+		account := openAIVideoTestAccount()
+		account.Credentials["openai_video_create_path"] = tc.setting
+		account.Credentials["base_url"] = "https://video-upstream.example/v1"
+		u := &grokMediaContentUpstreamStub{response: openAIVideoResponse(200, "application/json", `{"id":"job-1"}`)}
+		s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u}
+		c, _ := grokMediaContentTestContext(http.MethodPost, "https://api.example/videos/generations", nil)
+		_, err := s.ForwardOpenAIVideo(context.Background(), c, account, GrokMediaEndpointVideosGenerations, "", []byte(`{"model":"video3.0","seconds":6}`), "application/json", "")
+		if tc.want == "" {
+			require.Error(t, err)
+			require.Nil(t, u.request)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, tc.want, u.request.URL.Path)
+			require.Nil(t, u.request.GetBody)
+		}
+		u.response = openAIVideoResponse(200, "application/json", `{"id":"job-1","request_id":"trace-1","status":"queued"}`)
+		c, _ = grokMediaContentTestContext(http.MethodGet, "https://api.example/videos/job-1", nil)
+		_, err = s.ForwardOpenAIVideo(context.Background(), c, account, GrokMediaEndpointVideoStatus, "job-1", nil, "", "")
+		require.NoError(t, err)
+		require.Equal(t, "/v1/videos/job-1", u.request.URL.Path)
+	}
+}
+
+func TestOpenAIVideoReceiptRejectsDifferentJobBeforeWritingOrBilling(t *testing.T) {
+	u := &grokMediaContentUpstreamStub{response: openAIVideoResponse(200, "application/json", `{"id":"job-1","data":{"task_id":"other","status":"completed","url":"https://media.example/secret"}}`)}
+	s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u}
+	c, w := grokMediaContentTestContext(http.MethodGet, "https://api.example/videos/job-1", nil)
+	r, err := s.ForwardOpenAIVideo(context.Background(), c, openAIVideoTestAccount(), GrokMediaEndpointVideoStatus, "job-1", nil, "", "")
+	require.Error(t, err)
+	require.Nil(t, r)
+	require.Equal(t, 502, w.Code)
+	require.NotContains(t, w.Body.String(), "secret")
+}
+
+func TestOpenAIVideoStatusNestedReceiptAllowsSeparateTrace(t *testing.T) {
+	r, err := ParseVideoTaskReceipt(&VideoTask{TaskID: "job-1"}, GrokMediaEndpointVideoStatus, []byte(`{"request_id":"trace", "data":{"task_id":"job-1","state":"completed","output_url":"https://media.example/a.mp4?sig=temp","seconds":6}}`))
+	require.NoError(t, err)
+	require.Equal(t, "completed", r.Status)
+	require.Len(t, r.Outputs, 1)
+	require.Equal(t, 6.0, *r.DurationSeconds)
+}
+
+func TestCompatibleVideoSeedanceExplicitTiersAnd4KQuote(t *testing.T) {
+	model := "seedance-2"
+	rate, legacy := 0.12, 0.002
+	gid := int64(41)
+	key := &APIKey{GroupID: &gid, Group: &Group{ID: gid, VideoPrice480P: &legacy, ModelPricing: []ChannelModelPricing{{Models: []string{model}, BillingMode: BillingModeVideo, Intervals: []PricingInterval{{TierLabel: "4k", PerRequestPrice: &rate}}}}}}
+	svc := &OpenAIGatewayService{resolver: &ModelPricingResolver{}}
+	parse := func(raw string) (GrokMediaRequestInfo, error) {
+		info := ParseGrokMediaRequest("application/json", []byte(raw))
+		err := svc.PrepareCompatibleVideo(context.Background(), key, model, &info)
+		return info, err
+	}
+	info, err := parse(`{"model":"seedance-2"}`)
+	require.NoError(t, err)
+	require.Equal(t, "720p", info.Resolution)
+	info, err = parse(`{"model":"seedance-2-1080p"}`)
+	require.NoError(t, err)
+	require.Equal(t, "1080p", info.Resolution)
+	for _, raw := range []string{`{"resolution":"720p","resolution_name":"4k","seconds":5}`, `{"size":"2160x3840"}`, `{"resolution":"4k","seconds":-1}`, `{"resolution":"4k","duration":2,"seconds":5}`, `{"resolution":"4k","seconds":20}`, `{"resolution":"8k"}`} {
+		_, err = parse(raw)
+		require.Error(t, err, raw)
+	}
+	req := `{"model":"seedance-2","size":"3840x2160","seconds":"5"}`
+	info, err = parse(req)
+	require.NoError(t, err)
+	require.Equal(t, "4k", info.Resolution)
+	require.InDelta(t, 0.6, *info.OpenAIVideoBaseCost, 1e-9)
+	key.Group.ModelPricing[0].BillingMode = BillingModePerRequest
+	info, err = parse(req)
+	require.NoError(t, err)
+	require.InDelta(t, 0.12, *info.OpenAIVideoBaseCost, 1e-9)
+	key.Group.ModelPricing[0].Intervals = nil
+	_, err = parse(req)
+	require.ErrorContains(t, err, "explicit 4k")
+}

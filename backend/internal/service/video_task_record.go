@@ -31,13 +31,20 @@ func (s *OpenAIGatewayService) SetVideoTaskRepository(repo VideoTaskRepository) 
 }
 
 type videoTaskOwner struct {
-	UserID, APIKeyID, GroupID    int64
-	Model, CreatedAt, ClientHash string
+	UserID, APIKeyID, GroupID                     int64
+	Model, CreatedAt, ClientHash, VideoResolution string
+	OpenAIVideoBaseCost                           *float64
+	VideoDurationSeconds                          int
 }
 type videoTaskOwnerKey struct{}
 
-func WithVideoTaskOwner(ctx context.Context, userID, apiKeyID int64, groupID *int64, model, createdAt string, body []byte) context.Context {
-	return context.WithValue(ctx, videoTaskOwnerKey{}, videoTaskOwner{userID, apiKeyID, derefGroupID(groupID), model, createdAt, fmt.Sprintf("%x", sha256.Sum256(body))})
+func WithVideoTaskOwner(ctx context.Context, userID, apiKeyID int64, groupID *int64, model, createdAt string, body []byte, info GrokMediaRequestInfo) context.Context {
+	return context.WithValue(ctx, videoTaskOwnerKey{}, videoTaskOwner{
+		UserID: userID, APIKeyID: apiKeyID, GroupID: derefGroupID(groupID),
+		Model: model, CreatedAt: createdAt, ClientHash: fmt.Sprintf("%x", sha256.Sum256(body)),
+		VideoResolution: info.Resolution, VideoDurationSeconds: info.DurationSeconds,
+		OpenAIVideoBaseCost: info.OpenAIVideoBaseCost,
+	})
 }
 
 func videoOperationKey(clientKey string, userID, apiKeyID int64) string {

@@ -184,3 +184,22 @@ func TestGrokVideoCompletionRejectsMismatchedResultBeforeClaim(t *testing.T) {
 	require.Nil(t, bill)
 	require.Empty(t, bindings.billed)
 }
+
+func TestGrokVideoCompletionKeepsFourKQuoteOnceAcrossPolls(t *testing.T) {
+	h, _, _, _ := newGrokMediaSlotHandler(t, false, false)
+	c, _ := grokVideoReceiptContext()
+	key, _ := middleware2.GetAPIKeyFromContext(c)
+	base := 0.72
+	pending := &service.GrokVideoPendingBilling{Model: "seedance-2", VideoResolution: "4k", VideoDurationSeconds: 6, OpenAIVideoBaseCost: &base}
+	complete := func(count int) *service.OpenAIForwardResult {
+		r := &service.OpenAIForwardResult{ResponseID: "task", VideoCount: count, VideoDurationSeconds: 14, VideoResolution: "480p"}
+		return prepareGrokVideoCompletionBilling(context.Background(), h, zap.NewNop(), key, middleware2.AuthSubject{UserID: 10}, "task", r, pending)
+	}
+	require.Nil(t, complete(0))
+	r := complete(1)
+	require.NotNil(t, r)
+	require.Equal(t, "4k", r.VideoResolution)
+	require.Equal(t, 6, r.VideoDurationSeconds)
+	require.InDelta(t, base, *r.OpenAIVideoBaseCost, 1e-9)
+	require.Nil(t, complete(1))
+}

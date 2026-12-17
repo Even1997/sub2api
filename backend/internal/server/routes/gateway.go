@@ -153,7 +153,7 @@ func RegisterGatewayRoutes(
 			h.OpenAIGateway.GrokVideoGeneration(c)
 			return
 		}
-		if (platform == service.PlatformOpenAI || platform == service.PlatformQwen) && strings.TrimPrefix(c.FullPath(), "/v1") == "/videos" {
+		if platform == service.PlatformOpenAI || (platform == service.PlatformQwen && strings.TrimPrefix(c.FullPath(), "/v1") == "/videos") {
 			h.OpenAIGateway.OpenAIVideoGeneration(c)
 			return
 		}

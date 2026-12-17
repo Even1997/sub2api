@@ -4,6 +4,7 @@ package service
 // Codex 用量快照。仅做代码搬迁，无任何行为变更。
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -482,7 +483,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if isVideoUsage {
 		usageLog.VideoCount = result.VideoCount
 		usageLog.VideoResolution = optionalTrimmedStringPtr(NormalizeVideoBillingResolutionOrDefault(result.VideoResolution))
-		if result.MiniMaxH3BaseCost != nil {
+		if result.MiniMaxH3BaseCost != nil || result.OpenAIVideoBaseCost != nil {
 			usageLog.VideoResolution = optionalTrimmedStringPtr(result.VideoResolution)
 		}
 		videoDurationSeconds := NormalizeVideoBillingDurationSecondsOrDefault(result.VideoDurationSeconds)
@@ -702,8 +703,10 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	pricingAt time.Time,
 ) (*CostBreakdown, error) {
 	billingModel := firstUsageBillingModel(billingModels)
-	if result != nil && result.WanBaseCost != nil && result.VideoCount > 0 {
-		return &CostBreakdown{TotalCost: *result.WanBaseCost, ActualCost: *result.WanBaseCost * videoMultiplier, BillingMode: string(BillingModeVideo)}, nil
+	if result != nil && result.VideoCount > 0 {
+		if base := cmp.Or(result.OpenAIVideoBaseCost, result.WanBaseCost); base != nil {
+			return &CostBreakdown{TotalCost: *base, ActualCost: *base * videoMultiplier, BillingMode: string(BillingModeVideo)}, nil
+		}
 	}
 	if result != nil && result.MiniMaxH3BaseCost != nil && result.VideoCount > 0 {
 		return s.calculateOpenAIVideoCost(ctx, billingModel, apiKey, result, videoMultiplier), nil
