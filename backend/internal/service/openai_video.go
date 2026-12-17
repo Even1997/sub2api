@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -91,6 +92,9 @@ func seedanceVideoResolution(model string, values ...string) (string, error) {
 			return "", err
 		}
 	}
+	if modelTier == "4k" && tier != "" && tier != modelTier {
+		return "", fmt.Errorf("video resolution conflicts with 4k model")
+	}
 	if tier == "" {
 		tier = modelTier
 	}
@@ -106,11 +110,9 @@ func (s *OpenAIGatewayService) PrepareCompatibleVideo(ctx context.Context, key *
 	if !strings.Contains(strings.ToLower(info.Model), "seedance") && !strings.Contains(strings.ToLower(model), "seedance") {
 		return nil
 	}
-	modelWithTier := model
-	if strings.Contains(strings.ToLower(info.Model), "seedance") {
-		modelWithTier = info.Model
-	}
-	tier, err := seedanceVideoResolution(modelWithTier, info.rawResolution, info.rawResolutionName, info.Size)
+	// The channel may add a tier to a generic client model. Retain the
+	// client's tier when the mapped name does not carry one.
+	tier, err := seedanceVideoResolution(info.Model+"/"+model, info.rawResolution, info.rawResolutionName, info.Size)
 	if err != nil {
 		return err
 	}
@@ -200,6 +202,13 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 		return nil, fmt.Errorf("unsupported openai video endpoint: %s", endpoint)
 	}
 
+	if err := CheckUpstreamModeration(ctx, c, account); err != nil {
+		return nil, err
+	}
+	if account.ProxyID != nil && *account.ProxyID > 0 && (account.Proxy == nil || account.Proxy.ID != *account.ProxyID) {
+		return nil, fmt.Errorf("video upstream proxy unavailable")
+	}
+
 	baseURL, err := s.validateUpstreamBaseURL(account.GetOpenAIBaseURL())
 	if err != nil {
 		return nil, err
@@ -217,6 +226,7 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 		return nil, fmt.Errorf("openai video request_id is required")
 	}
 
+	clientContentType := contentType
 	requestInfo := ParseGrokMediaRequest(contentType, body)
 	if owner, ok := ctx.Value(videoTaskOwnerKey{}).(videoTaskOwner); ok && owner.VideoResolution != "" {
 		requestInfo.Resolution = owner.VideoResolution
@@ -232,6 +242,17 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 		upstreamModel = strings.TrimSpace(account.GetMappedModel(requestModel))
 		if upstreamModel == "" {
 			upstreamModel = requestModel
+		}
+		// Account mapping happens after admission. Never send an unquoted
+		// 4K job or discard the duration used to calculate its price.
+		if strings.Contains(strings.ToLower(upstreamModel), "seedance") {
+			tier, tierErr := seedanceVideoResolution(upstreamModel, requestInfo.rawResolution, requestInfo.rawResolutionName, requestInfo.Size)
+			if tierErr != nil || (tier == "4k" && requestInfo.OpenAIVideoBaseCost == nil) {
+				return nil, fmt.Errorf("mapped Seedance model requires a compatible video quote")
+			}
+		}
+		if requestInfo.OpenAIVideoBaseCost != nil && account.getExtraBool(openAIVideoOmitDurationExtraKey) {
+			return nil, fmt.Errorf("quoted 4k video requires an account that forwards duration")
 		}
 		body, contentType, err = rewriteOpenAIImagesModel(body, contentType, upstreamModel)
 		if err != nil {
@@ -262,7 +283,14 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 	var operation *VideoTaskRecord
 	created := true
 	if endpoint == GrokMediaEndpointVideosGenerations {
-		operation, created, err = s.reserveVideoOperation(upstreamCtx, VideoOperationKeyHeader(c), account, targetURL, contentType, token, body, GrokVideoPendingBilling{
+		// The multipart writer generates a new boundary on every rewrite.
+		// The original form (including uploads) is already in owner.ClientHash;
+		// bind the remaining variable input, the resolved model, not the boundary.
+		fingerprint := body
+		if strings.HasPrefix(contentType, "multipart/form-data;") {
+			fingerprint = []byte(upstreamModel)
+		}
+		operation, created, err = s.reserveVideoOperation(upstreamCtx, VideoOperationKeyHeader(c), account, targetURL, clientContentType, token, fingerprint, GrokVideoPendingBilling{
 			BillingModel: requestModel, UpstreamModel: upstreamModel,
 			VideoResolution: requestInfo.Resolution, VideoDurationSeconds: requestInfo.DurationSeconds,
 			OpenAIVideoBaseCost: requestInfo.OpenAIVideoBaseCost,
@@ -306,7 +334,7 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer resp.Body.Close()
 
 	requestIDHeader := firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("request-id"), resp.Header.Get("xai-request-id"))
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 && endpoint == GrokMediaEndpointVideosGenerations {
@@ -315,6 +343,24 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 	if endpoint == GrokMediaEndpointVideoContent {
 		if resp.StatusCode >= 400 && resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
 			return s.handleOpenAIVideoErrorResponse(upstreamCtx, c, account, resp, targetURL, requestIDHeader, upstreamModel)
+		}
+		media := resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent
+		if media {
+			kind, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+			if kind == "" || kind == "application/octet-stream" {
+				// A non-initial byte range starts inside the file and has no signature.
+				if resp.StatusCode == http.StatusOK && upstreamReq.Method == http.MethodGet {
+					var head [12]byte
+					n, _ := io.ReadFull(resp.Body, head[:])
+					kind = VideoTaskMediaType("application/octet-stream", head[:n])
+					resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(head[:n]), resp.Body))
+				} else {
+					kind = "application/octet-stream"
+				}
+			}
+			if !strings.HasPrefix(kind, "video/") && kind != "application/octet-stream" && !(kind == "multipart/byteranges" && resp.StatusCode == http.StatusPartialContent) {
+				return nil, fmt.Errorf("video content response does not contain media")
+			}
 		}
 		if err := writeGrokMediaContentResponse(c, resp); err != nil {
 			return nil, err
@@ -325,7 +371,7 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 			ResponseHeaders: resp.Header.Clone(),
 			Duration:        time.Since(startTime),
 		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if media && upstreamReq.Method == http.MethodGet && c.Writer.Size() > 0 {
 			result.VideoCount = 1
 		}
 		return result, nil
@@ -334,20 +380,21 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 	if err != nil {
 		return nil, err
 	}
-	if endpoint == GrokMediaEndpointVideoStatus && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		// A request_id may identify a trace. Only task fields attest object ownership.
-		for _, field := range []string{"id", "task_id", "data.id", "data.task_id"} {
-			if id := strings.TrimSpace(gjson.GetBytes(respBody, field).String()); id != "" && id != requestID {
-				MarkResponseCommitted(c)
-				c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "video_task_mismatch", "message": "Video task ID does not match the requested task"}})
-				return nil, fmt.Errorf("video status task id mismatch")
-			}
+	var usage grokMediaUsageMetadata
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		// Validate the original identity before rewriting URLs or saving a
+		// successful operation. Ambiguous submissions must stay pending.
+		usage, err = openAIVideoUsageFromResponse(endpoint, requestInfo, respBody, requestID)
+		if err != nil {
+			MarkResponseCommitted(c)
+			c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "video_task_mismatch", "message": "Invalid video task receipt; keep the same operation key"}})
+			return nil, err
 		}
 	}
 	if operation != nil && created && (resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 409 && resp.StatusCode != 429) {
 		operation.ResponseStatus, operation.ResponseBody = resp.StatusCode, respBody
 		if resp.StatusCode < 300 {
-			operation.TaskID = extractOpenAIVideoTaskID(respBody)
+			operation.TaskID = usage.ResponseID
 		}
 		if err := s.videoTaskRepo.Finish(upstreamCtx, operation); err != nil {
 			MarkResponseCommitted(c)
@@ -363,7 +410,6 @@ func (s *OpenAIGatewayService) ForwardOpenAIVideo(
 		respBody = rewriteOpenAIVideoContentURLs(respBody, requestID, grokMediaContentProxyURL(c, requestID))
 	}
 	writeGrokMediaResponse(c, resp, respBody, s.responseHeaderFilter)
-	usage := openAIVideoUsageFromResponse(endpoint, requestInfo, respBody, requestID)
 	resultModel := requestModel
 	billingModel := requestModel
 	if endpoint == GrokMediaEndpointVideoStatus {
@@ -539,12 +585,13 @@ func (s *OpenAIGatewayService) handleOpenAIVideoErrorResponse(
 	return nil, fmt.Errorf("openai video upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }
 
-func openAIVideoUsageFromResponse(endpoint GrokMediaEndpoint, requestInfo GrokMediaRequestInfo, responseBody []byte, requestID string) grokMediaUsageMetadata {
-	usage, _ := extractOpenAIUsageFromJSONBytes(responseBody)
-	meta := grokMediaUsageMetadata{
-		Usage:      usage,
-		ResponseID: firstNonEmpty(strings.TrimSpace(requestID), extractOpenAIVideoTaskID(responseBody)),
+func openAIVideoUsageFromResponse(endpoint GrokMediaEndpoint, requestInfo GrokMediaRequestInfo, responseBody []byte, requestID string) (grokMediaUsageMetadata, error) {
+	id, err := videoReceiptTaskID(responseBody, requestID)
+	if err != nil || id == "" {
+		return grokMediaUsageMetadata{}, errInvalidVideoReceipt
 	}
+	usage, _ := extractOpenAIUsageFromJSONBytes(responseBody)
+	meta := grokMediaUsageMetadata{Usage: usage, ResponseID: id}
 	switch endpoint {
 	case GrokMediaEndpointVideosGenerations:
 		meta.Model = requestInfo.Model
@@ -552,8 +599,12 @@ func openAIVideoUsageFromResponse(endpoint GrokMediaEndpoint, requestInfo GrokMe
 		meta.VideoResolution = requestInfo.Resolution
 		meta.VideoDurationSeconds = requestInfo.DurationSeconds
 	case GrokMediaEndpointVideoStatus:
-		if !isOpenAIVideoStatusBillable(responseBody) {
-			return meta
+		if videoReceiptStatus(responseBody) != "completed" {
+			return meta, nil
+		}
+		sources, err := videoReceiptSources(responseBody, id)
+		if err != nil || len(sources) == 0 {
+			return meta, err
 		}
 		meta.Model = openAIVideoString(responseBody, "model", "data.model", "video.model", "data.video.model")
 		meta.BillingModel = meta.Model
@@ -565,24 +616,7 @@ func openAIVideoUsageFromResponse(endpoint GrokMediaEndpoint, requestInfo GrokMe
 			meta.VideoDurationSeconds = NormalizeVideoBillingDurationSecondsOrDefault(duration)
 		}
 	}
-	return meta
-}
-
-func extractOpenAIVideoTaskID(body []byte) string {
-	return firstNonEmpty(openAIVideoString(body, "id", "task_id", "data.id", "data.task_id"), extractGrokMediaVideoRequestID(body))
-}
-
-func isOpenAIVideoStatusBillable(body []byte) bool {
-	status := strings.ToLower(openAIVideoString(body, "status", "state", "task_status", "data.status", "data.state", "data.task_status"))
-	switch status {
-	case "done", "completed", "succeeded", "success", "finished":
-	default:
-		return false
-	}
-	return openAIVideoString(body,
-		"video.url", "video_url", "url", "output_url", "download_url", "output.url",
-		"data.video.url", "data.video_url", "data.url", "data.output_url", "data.download_url", "data.output.url",
-	) != ""
+	return meta, nil
 }
 
 func openAIVideoString(body []byte, paths ...string) string {

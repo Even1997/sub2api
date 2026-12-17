@@ -238,9 +238,9 @@ func TestOpenAIVideoTransportNeverReplaysLostPost(t *testing.T) {
 }
 
 func TestOpenAIVideoTaskIDDoesNotUseRequestTraceID(t *testing.T) {
-	body := []byte(`{"id":"task-one","task_id":"task-one","request_id":"trace-one","status":"completed","url":"/video"}`)
-	require.Equal(t, "task-one", extractOpenAIVideoTaskID(body))
-	meta := openAIVideoUsageFromResponse(GrokMediaEndpointVideoStatus, GrokMediaRequestInfo{}, body, "task-one")
+	body := []byte(`{"id":"task-one","task_id":"task-one","request_id":"trace-one","status":"completed","url":"https://media.example/video"}`)
+	meta, err := openAIVideoUsageFromResponse(GrokMediaEndpointVideoStatus, GrokMediaRequestInfo{}, body, "task-one")
+	require.NoError(t, err)
 	require.Equal(t, "task-one", meta.ResponseID)
 }
 

@@ -131,6 +131,27 @@ func TestForwardOpenAIVideoCreateOmitsConfiguredDurationFields(t *testing.T) {
 	require.Equal(t, "720p", gjson.GetBytes(forwarded, "resolution").String())
 }
 
+func TestOpenAIVideoFourKAccountMismatchStopsBeforeSubmission(t *testing.T) {
+	account := openAIVideoTestAccount()
+	account.Credentials["model_mapping"] = map[string]any{"3.0": "seedance-2-4k"}
+	body := []byte(`{"model":"3.0","seconds":6}`)
+	u := &grokMediaContentUpstreamStub{}
+	s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u}
+	info := ParseGrokMediaRequest("application/json", body)
+	base := 0.72
+	for _, omit := range []bool{false, true} {
+		if omit {
+			info.Resolution, info.OpenAIVideoBaseCost = "4k", &base
+			account.Extra = map[string]any{openAIVideoOmitDurationExtraKey: true}
+		}
+		ctx := WithVideoTaskOwner(context.Background(), 10, 20, nil, "3.0", "", body, info)
+		c, _ := grokMediaContentTestContext("POST", "https://api.example/v1/videos", nil)
+		_, err := s.ForwardOpenAIVideo(ctx, c, account, GrokMediaEndpointVideosGenerations, "", body, "application/json", "3.0")
+		require.Error(t, err)
+		require.Nil(t, u.request)
+	}
+}
+
 func TestForwardOpenAIVideoCreateRewritesMultipartModelWithoutDroppingParts(t *testing.T) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -185,6 +206,55 @@ func TestForwardOpenAIVideoCreateRewritesMultipartModelWithoutDroppingParts(t *t
 	require.Equal(t, []byte("png-payload"), files["first_frame"])
 }
 
+func TestOpenAIVideoModerationDenialDoesNotReserveOrSubmit(t *testing.T) {
+	u := &videoRecordUpstream{}
+	s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u, videoTaskRepo: &videoRecordMemory{}}
+	body := []byte(`{"model":"3.0","prompt":"fixture"}`)
+	ctx := WithVideoTaskOwner(t.Context(), 10, 20, nil, "3.0", "", body, GrokMediaRequestInfo{})
+	c, _ := grokMediaContentTestContext("POST", "https://api.example/v1/videos", nil)
+	c.Request.Header.Set("Idempotency-Key", "policy-check")
+	SetUpstreamModerationGate(c, func(_ context.Context, a *Account) error {
+		require.Equal(t, int64(91), a.ID)
+		return &UpstreamModerationDeniedError{Message: "denied"}
+	})
+	r, err := s.ForwardOpenAIVideo(ctx, c, openAIVideoTestAccount(), GrokMediaEndpointVideosGenerations, "", body, "application/json", "")
+	require.True(t, IsUpstreamModerationDenied(err))
+	require.Nil(t, r)
+	require.Zero(t, u.calls.Load())
+	op, err := s.GetVideoOperation(ctx, "policy-check", 10, 20)
+	require.NoError(t, err)
+	require.Nil(t, op)
+}
+
+func TestOpenAIVideoMultipartRetryMatchesOriginalUpload(t *testing.T) {
+	u := &videoRecordUpstream{}
+	s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u, videoTaskRepo: &videoRecordMemory{}}
+	account := openAIVideoTestAccount()
+	submit := func(frame string) int {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		require.NoError(t, writer.SetBoundary("client-boundary"))
+		require.NoError(t, writer.WriteField("model", "3.0"))
+		part, err := writer.CreateFormFile("first_frame", "frame.png")
+		require.NoError(t, err)
+		_, err = io.WriteString(part, frame)
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		ctx := WithVideoTaskOwner(t.Context(), 10, 20, nil, "3.0", "", body.Bytes(), GrokMediaRequestInfo{})
+		c, w := grokMediaContentTestContext("POST", "https://api.example/v1/videos", nil)
+		c.Request.Header.Set("Idempotency-Key", "same-upload")
+		_, _ = s.ForwardOpenAIVideo(ctx, c, account, GrokMediaEndpointVideosGenerations, "", body.Bytes(), writer.FormDataContentType(), "")
+		return w.Code
+	}
+	require.Equal(t, 200, submit("frame-a"))
+	require.Equal(t, 200, submit("frame-a"))
+	require.Equal(t, 409, submit("frame-b"))
+	account = openAIVideoTestAccount()
+	account.Credentials["model_mapping"] = map[string]any{"3.0": "other"}
+	require.Equal(t, 409, submit("frame-a"))
+	require.Equal(t, int32(1), u.calls.Load())
+}
+
 func TestForwardOpenAIVideoStatusUsesCanonicalGETAndExtractsCompletion(t *testing.T) {
 	upstream := &grokMediaContentUpstreamStub{response: openAIVideoResponse(http.StatusOK, "application/json", `{"data":{"task_id":"task-3","state":"completed","output_url":"https://cdn.example/task-3.mp4","model":"3.0","seconds":7}}`)}
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
@@ -199,6 +269,66 @@ func TestForwardOpenAIVideoStatusUsesCanonicalGETAndExtractsCompletion(t *testin
 	require.Equal(t, "task-3", result.ResponseID)
 	require.Equal(t, 1, result.VideoCount)
 	require.Equal(t, 7, result.VideoDurationSeconds)
+}
+
+func TestOpenAIVideoStatusOutputBilling(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		count      int
+	}{
+		{"one charge for two outputs", `{"status":"completed","data":[{"url":"https://cdn.example/a.mp4"},{"url":"https://cdn.example/b.mp4"}]}`, 1},
+		{"videos", `{"state":"done","videos":[{"video_url":"https://cdn.example/a.mp4"}]}`, 1},
+		{"outputs", `{"task_status":"finished","outputs":[{"url":"https://cdn.example/a.mp4"}]}`, 1},
+		{"content", `{"status":"succeeded","content":{"video_url":"https://cdn.example/a.mp4"}}`, 1},
+		{"metadata", `{"status":"success","metadata":{"url":"https://cdn.example/a.mp4"}}`, 1},
+		{"pending", `{"status":"processing","data":[{"url":"https://cdn.example/a.mp4"}]}`, 0},
+		{"empty", `{"status":"completed","outputs":[],"url":" "}`, 0},
+		{"no file yet", `{"status":"completed"}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &grokMediaContentUpstreamStub{response: openAIVideoResponse(200, "application/json", tc.body)}
+			s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u}
+			c, _ := grokMediaContentTestContext(http.MethodGet, "https://api.example/videos/job-1", nil)
+			r, err := s.ForwardOpenAIVideo(context.Background(), c, openAIVideoTestAccount(), GrokMediaEndpointVideoStatus, "job-1", nil, "", "")
+			require.NoError(t, err)
+			require.Equal(t, tc.count, r.VideoCount)
+		})
+	}
+}
+
+func TestOpenAIVideoContentDoesNotChargeForNonMedia(t *testing.T) {
+	for _, tc := range []struct {
+		method     string
+		status     int
+		mime, body string
+	}{
+		{"GET", 200, "application/json", `{"status":"in_progress"}`},
+		{"GET", 200, "text/html", "<html>login</html>"},
+		{"GET", 204, "video/mp4", ""},
+		{"GET", 200, "video/mp4", ""},
+		{"HEAD", 200, "video/mp4", ""},
+	} {
+		u := &grokMediaContentUpstreamStub{response: openAIVideoResponse(tc.status, tc.mime, tc.body)}
+		s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u}
+		c, _ := grokMediaContentTestContext(tc.method, "https://api.example/videos/job-1/content", nil)
+		r, err := s.ForwardOpenAIVideo(context.Background(), c, openAIVideoTestAccount(), GrokMediaEndpointVideoContent, "job-1", nil, "", "")
+		if err == nil {
+			require.Zero(t, r.VideoCount, tc.mime)
+		} else {
+			require.Nil(t, r)
+		}
+	}
+}
+
+func TestOpenAIVideoContentOctetStreamRetainsHeaderBytes(t *testing.T) {
+	body := "\x00\x00\x00\x18ftypisomvideo"
+	u := &grokMediaContentUpstreamStub{response: openAIVideoResponse(200, "application/octet-stream", body)}
+	s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u}
+	c, w := grokMediaContentTestContext("GET", "https://api.example/videos/job-1/content", nil)
+	r, err := s.ForwardOpenAIVideo(context.Background(), c, openAIVideoTestAccount(), GrokMediaEndpointVideoContent, "job-1", nil, "", "")
+	require.NoError(t, err)
+	require.Equal(t, 1, r.VideoCount)
+	require.Equal(t, body, w.Body.String())
 }
 
 func TestForwardOpenAIVideoStatusPreservesDirectVideoURL(t *testing.T) {
@@ -277,14 +407,61 @@ func TestOpenAIVideoAccountPathControlsOnlyCreation(t *testing.T) {
 }
 
 func TestOpenAIVideoReceiptRejectsDifferentJobBeforeWritingOrBilling(t *testing.T) {
-	u := &grokMediaContentUpstreamStub{response: openAIVideoResponse(200, "application/json", `{"id":"job-1","data":{"task_id":"other","status":"completed","url":"https://media.example/secret"}}`)}
-	s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u}
-	c, w := grokMediaContentTestContext(http.MethodGet, "https://api.example/videos/job-1", nil)
-	r, err := s.ForwardOpenAIVideo(context.Background(), c, openAIVideoTestAccount(), GrokMediaEndpointVideoStatus, "job-1", nil, "", "")
-	require.Error(t, err)
-	require.Nil(t, r)
-	require.Equal(t, 502, w.Code)
-	require.NotContains(t, w.Body.String(), "secret")
+	for _, raw := range []string{
+		`{"id":"job-1","data":{"task_id":"other","status":"completed","url":"https://media.example/secret"}}`,
+		`{"request_id":"other","status":"completed","url":"https://media.example/secret"}`,
+		`{"id":"job-1","\u0069d":"other","status":"completed","url":"https://media.example/secret"}`,
+		`{"id":"job-1","status":"completed","url":"https://media.example/videos/secret/content"}`,
+		`{"id":"job-1","status":"completed","url":{"token":"secret"}}`,
+	} {
+		u := &grokMediaContentUpstreamStub{response: openAIVideoResponse(200, "application/json", raw)}
+		s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u}
+		c, w := grokMediaContentTestContext(http.MethodGet, "https://api.example/videos/job-1", nil)
+		r, err := s.ForwardOpenAIVideo(context.Background(), c, openAIVideoTestAccount(), GrokMediaEndpointVideoStatus, "job-1", nil, "", "")
+		require.Error(t, err, raw)
+		require.Nil(t, r)
+		require.Equal(t, 502, w.Code)
+		require.NotContains(t, w.Body.String(), "secret")
+	}
+}
+
+func TestVideoNativeStatusRejectsForeignReceiptsBeforeWriting(t *testing.T) {
+	for _, native := range []bool{true, false} {
+		u := &grokMediaContentUpstreamStub{response: grokMediaContentStatusResponse(`{"id":"other","status":"completed","metadata":{"url":"https://cdn.example/private"}}`)}
+		s := &OpenAIGatewayService{httpUpstream: u}
+		c, w := grokMediaContentTestContext("GET", "https://api.example/video/job-1", nil)
+		var r *OpenAIForwardResult
+		var err error
+		if native {
+			r, err = s.ForwardSeedance(t.Context(), c, seedanceTestAccount(), SeedanceEndpointStatus, "seedance:job-1", nil)
+		} else {
+			r, err = s.ForwardMiniMaxH3(t.Context(), c, miniMaxH3TestAccount(), MiniMaxH3EndpointStatus, "minimax-h3:job-1", nil)
+		}
+		require.Error(t, err)
+		require.Nil(t, r)
+		require.Empty(t, w.Body.String())
+	}
+}
+
+func TestOpenAIVideoAmbiguousCreateStaysPending(t *testing.T) {
+	u := &grokMediaContentUpstreamStub{response: openAIVideoResponse(200, "application/json", `{"id":"job-1","data":{"task_id":"other"}}`)}
+	s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: u, videoTaskRepo: &videoRecordMemory{}}
+	body := []byte(`{"model":"video3.0"}`)
+	ctx := WithVideoTaskOwner(context.Background(), 10, 20, nil, "video3.0", "", body, GrokMediaRequestInfo{})
+	for _, code := range []int{502, 409} {
+		c, w := grokMediaContentTestContext(http.MethodPost, "https://api.example/videos", nil)
+		c.Request.Header.Set("Idempotency-Key", "ambiguous-id")
+		r, err := s.ForwardOpenAIVideo(ctx, c, openAIVideoTestAccount(), GrokMediaEndpointVideosGenerations, "", body, "application/json", "")
+		require.Error(t, err)
+		require.Nil(t, r)
+		require.Equal(t, code, w.Code)
+		require.NotContains(t, w.Body.String(), "job-1")
+	}
+	record, err := s.GetVideoOperation(ctx, "ambiguous-id", 10, 20)
+	require.NoError(t, err)
+	require.NotNil(t, record)
+	require.Empty(t, record.TaskID)
+	require.Zero(t, record.ResponseStatus)
 }
 
 func TestOpenAIVideoStatusNestedReceiptAllowsSeparateTrace(t *testing.T) {
@@ -299,7 +476,7 @@ func TestCompatibleVideoSeedanceExplicitTiersAnd4KQuote(t *testing.T) {
 	model := "seedance-2"
 	rate, legacy := 0.12, 0.002
 	gid := int64(41)
-	key := &APIKey{GroupID: &gid, Group: &Group{ID: gid, VideoPrice480P: &legacy, ModelPricing: []ChannelModelPricing{{Models: []string{model}, BillingMode: BillingModeVideo, Intervals: []PricingInterval{{TierLabel: "4k", PerRequestPrice: &rate}}}}}}
+	key := &APIKey{GroupID: &gid, Group: &Group{ID: gid, VideoPrice480P: &legacy, ModelPricing: []ChannelModelPricing{{Models: []string{model, "seedance-2-4k"}, BillingMode: BillingModeVideo, Intervals: []PricingInterval{{TierLabel: "4k", PerRequestPrice: &rate}}}}}}
 	svc := &OpenAIGatewayService{resolver: &ModelPricingResolver{}}
 	parse := func(raw string) (GrokMediaRequestInfo, error) {
 		info := ParseGrokMediaRequest("application/json", []byte(raw))
@@ -316,6 +493,11 @@ func TestCompatibleVideoSeedanceExplicitTiersAnd4KQuote(t *testing.T) {
 		_, err = parse(raw)
 		require.Error(t, err, raw)
 	}
+	mapped := ParseGrokMediaRequest("application/json", []byte(`{"model":"seedance-2","seconds":5}`))
+	require.NoError(t, svc.PrepareCompatibleVideo(context.Background(), key, "seedance-2-4k", &mapped))
+	require.Equal(t, "4k", mapped.Resolution)
+	require.NotNil(t, mapped.OpenAIVideoBaseCost)
+	require.InDelta(t, 0.6, *mapped.OpenAIVideoBaseCost, 1e-9)
 	req := `{"model":"seedance-2","size":"3840x2160","seconds":"5"}`
 	info, err = parse(req)
 	require.NoError(t, err)

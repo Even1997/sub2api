@@ -190,10 +190,11 @@ func TestGrokVideoCompletionKeepsFourKQuoteOnceAcrossPolls(t *testing.T) {
 	c, _ := grokVideoReceiptContext()
 	key, _ := middleware2.GetAPIKeyFromContext(c)
 	base := 0.72
-	pending := &service.GrokVideoPendingBilling{Model: "seedance-2", VideoResolution: "4k", VideoDurationSeconds: 6, OpenAIVideoBaseCost: &base}
+	pending := service.GrokVideoPendingBilling{Model: "seedance-2", VideoResolution: "4k", VideoDurationSeconds: 6, OpenAIVideoBaseCost: &base}
+	require.NoError(t, h.gatewayService.StoreGrokVideoPendingBilling(context.Background(), "task", 10, 20, pending))
 	complete := func(count int) *service.OpenAIForwardResult {
 		r := &service.OpenAIForwardResult{ResponseID: "task", VideoCount: count, VideoDurationSeconds: 14, VideoResolution: "480p"}
-		return prepareGrokVideoCompletionBilling(context.Background(), h, zap.NewNop(), key, middleware2.AuthSubject{UserID: 10}, "task", r, pending)
+		return prepareGrokVideoCompletionBilling(context.Background(), h, zap.NewNop(), key, middleware2.AuthSubject{UserID: 10}, "task", r, nil)
 	}
 	require.Nil(t, complete(0))
 	r := complete(1)

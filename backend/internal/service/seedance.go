@@ -147,6 +147,11 @@ func (s *OpenAIGatewayService) ForwardSeedance(ctx context.Context, c *gin.Conte
 		}
 		result.ResponseID = SeedanceTaskKey(id)
 	}
+	if endpoint == SeedanceEndpointCreate || endpoint == SeedanceEndpointStatus {
+		if _, err := videoReceiptTaskID(responseBody, strings.TrimPrefix(taskID, "seedance:")); err != nil {
+			return nil, err
+		}
+	}
 	if endpoint == SeedanceEndpointStatus {
 		result.ResponseID = taskID
 		result.UpstreamModel = gjson.GetBytes(responseBody, "model").String()

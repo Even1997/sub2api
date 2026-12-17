@@ -210,8 +210,8 @@ func (s *OpenAIGatewayService) ForwardMiniMaxH3(ctx context.Context, c *gin.Cont
 		writeGrokMediaResponse(c, resp, responseBody, s.responseHeaderFilter)
 		return nil, fmt.Errorf("MiniMax-H3 upstream status %d", resp.StatusCode)
 	}
-	if !gjson.ValidBytes(responseBody) || !gjson.ParseBytes(responseBody).IsObject() {
-		return nil, fmt.Errorf("invalid MiniMax-H3 response")
+	if _, err := videoReceiptTaskID(responseBody, strings.TrimPrefix(taskID, "minimax-h3:")); err != nil {
+		return nil, err
 	}
 	switch endpoint {
 	case MiniMaxH3EndpointCreate:
