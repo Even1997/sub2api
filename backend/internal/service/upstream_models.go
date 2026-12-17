@@ -1030,7 +1030,7 @@ func listVertexGeminiPublisherModels(location string, fetchPage func(page int, l
 
 func (s *AccountTestService) buildUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
 	if account.UsesGeminiUpstreamBridge() {
-		if err := ValidateGeminiUpstreamProtocol(account.Platform, account.Type, account.Credentials); err != nil {
+		if err := account.validateGeminiBridge(); err != nil {
 			return nil, err
 		}
 		protocol := account.resolveGeminiUpstreamProtocol(APIProtocolGemini)

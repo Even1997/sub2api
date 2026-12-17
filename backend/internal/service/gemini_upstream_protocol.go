@@ -88,11 +88,18 @@ func ValidateGeminiUpstreamProtocol(platform, accountType string, credentials ma
 	}
 	for _, base := range bases {
 		u, err := url.Parse(strings.TrimSpace(base))
-		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 			return infraerrors.BadRequest("INVALID_GEMINI_UPSTREAM_BASE_URL", "A custom HTTP(S) base URL without credentials, query or fragment is required for a non-native Gemini upstream")
 		}
 	}
 	return nil
+}
+
+func (a *Account) validateGeminiBridge() error {
+	if a.ProxyID != nil && *a.ProxyID > 0 && (a.Proxy == nil || a.Proxy.ID != *a.ProxyID) {
+		return fmt.Errorf("Gemini upstream proxy unavailable")
+	}
+	return ValidateGeminiUpstreamProtocol(a.Platform, a.Type, a.Credentials)
 }
 
 // Like DeepSeek, adaptive prefers the inbound protocol when an endpoint is
@@ -130,11 +137,8 @@ func (a *Account) geminiTransportView(protocol string) *Account {
 }
 
 func (s *GeminiMessagesCompatService) forwardGeminiCompatible(ctx context.Context, c *gin.Context, account *Account, body []byte, inbound string) (*ForwardResult, error) {
-	if err := ValidateGeminiUpstreamProtocol(account.Platform, account.Type, account.Credentials); err != nil {
+	if err := account.validateGeminiBridge(); err != nil {
 		return nil, err
-	}
-	if account.ProxyID != nil && *account.ProxyID > 0 && (account.Proxy == nil || account.Proxy.ID != *account.ProxyID) {
-		return nil, fmt.Errorf("Gemini upstream proxy unavailable")
 	}
 	protocol := account.resolveGeminiUpstreamProtocol(inbound)
 	if protocol == APIProtocolGemini {
@@ -175,7 +179,7 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaCompatible(ctx conte
 	if action != "generateContent" && action != "streamGenerateContent" && action != "countTokens" {
 		return nil, s.writeGoogleError(c, http.StatusNotFound, "Unsupported action: "+action)
 	}
-	if err := ValidateGeminiUpstreamProtocol(account.Platform, account.Type, account.Credentials); err != nil {
+	if err := account.validateGeminiBridge(); err != nil {
 		return nil, s.writeGoogleError(c, http.StatusBadRequest, err.Error())
 	}
 	if account.resolveGeminiUpstreamProtocol(APIProtocolGemini) == APIProtocolGemini {
@@ -197,10 +201,14 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaCompatible(ctx conte
 			return nil, s.writeGoogleError(c, http.StatusBadRequest, key+" requires a Gemini native upstream")
 		}
 	}
-	for _, tool := range gjson.GetBytes(body, "tools").Array() {
-		unsupported := false
-		tool.ForEach(func(key, _ gjson.Result) bool {
-			if key.String() != "functionDeclarations" && key.String() != "function_declarations" {
+	tools := gjson.GetBytes(body, "tools")
+	if tools.Type != gjson.Null && !tools.IsArray() {
+		return nil, s.writeGoogleError(c, http.StatusBadRequest, "tools must be an array")
+	}
+	for _, tool := range tools.Array() {
+		unsupported := !tool.IsObject()
+		tool.ForEach(func(key, value gjson.Result) bool {
+			if !value.IsArray() || (key.String() != "functionDeclarations" && key.String() != "function_declarations") {
 				unsupported = true
 			}
 			return !unsupported
@@ -228,8 +236,12 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaCompatible(ctx conte
 			}
 		}
 	}
-	for _, key := range []string{"generationConfig.responseModalities", "generation_config.response_modalities"} {
-		for _, modality := range gjson.GetBytes(body, key).Array() {
+	for _, key := range []string{"generationConfig.responseModalities", "generationConfig.response_modalities", "generation_config.responseModalities", "generation_config.response_modalities"} {
+		modalities := gjson.GetBytes(body, key)
+		if modalities.Type != gjson.Null && !modalities.IsArray() {
+			return nil, s.writeGoogleError(c, http.StatusBadRequest, "responseModalities must be an array")
+		}
+		for _, modality := range modalities.Array() {
 			if !strings.EqualFold(modality.String(), "TEXT") {
 				return nil, s.writeGoogleError(c, http.StatusBadRequest, "Generated image/audio output requires a Gemini native upstream")
 			}

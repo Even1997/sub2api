@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"strings"
+
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/googleapi"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
-	"net/http"
-	"strings"
 )
 
 type GeminiChatResponseWriter struct {
@@ -166,17 +167,15 @@ func geminiBodyFromChatResponse(status int, body []byte, model string) ([]byte, 
 }
 
 func openAIErrorMessage(body []byte) string {
-	message := strings.TrimSpace(gjson.GetBytes(body, "error.message").String())
-	if message == "" {
-		message = strings.TrimSpace(gjson.GetBytes(body, "message").String())
+	if gjson.ValidBytes(body) {
+		for _, path := range []string{"error.message", "message"} {
+			if v := gjson.GetBytes(body, path); v.Type == gjson.String && strings.TrimSpace(v.Str) != "" {
+				return sanitizeUpstreamErrorMessage(strings.TrimSpace(v.Str))
+			}
+		}
 	}
-	if message == "" {
-		message = strings.TrimSpace(string(body))
-	}
-	if message == "" {
-		return "Upstream request failed"
-	}
-	return message
+	// Do not return raw provider diagnostics, HTML pages or entire JSON objects.
+	return "Upstream request failed"
 }
 
 func googleErrorBody(status int, message string) []byte {

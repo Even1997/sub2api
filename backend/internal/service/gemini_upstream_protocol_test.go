@@ -157,8 +157,32 @@ func TestGeminiUpstreamAdaptiveAddressesAndLegacy(t *testing.T) {
 	}
 }
 
+func TestGeminiUpstreamAdaptiveNativeRequiresConfiguredProxy(t *testing.T) {
+	u := &geminiBridgeUpstream{}
+	s := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, u, nil, rawChatCompletionsTestConfig())
+	a := geminiBridgeAccount(APIProtocolAdaptive)
+	a.Credentials["api_base_urls"] = map[string]any{APIProtocolGemini: "https://selected.example"}
+	proxyID := int64(19)
+	a.ProxyID = &proxyID
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1beta/models/gemini-public:generateContent", nil)
+	_, err := s.ForwardNative(t.Context(), c, a, "gemini-public", "generateContent", false, []byte(`{"contents":[{"parts":[{"text":"hello"}]}]}`))
+	_, syncErr := (&AccountTestService{}).buildUpstreamModelsRequest(t.Context(), a)
+	require.ErrorContains(t, syncErr, "proxy unavailable")
+	require.ErrorContains(t, err, "proxy unavailable")
+	require.Empty(t, u.requests)
+}
+
 func TestGeminiUpstreamRejectsUnsupportedBeforeSending(t *testing.T) {
-	for _, extra := range []string{`,"cachedContent":"cachedContents/x"`, `,"tools":[{"googleSearch":{}}]`, `,"generationConfig":{"responseModalities":["IMAGE"]}`} {
+	for _, extra := range []string{
+		`,"cachedContent":"cachedContents/x"`,
+		`,"tools":[{"googleSearch":{}}]`,
+		`,"generationConfig":{"responseModalities":["IMAGE"]}`,
+		`,"generationConfig":{"response_modalities":["IMAGE"]}`,
+		`,"generation_config":{"responseModalities":["AUDIO"]}`,
+		`,"generationConfig":{"responseModalities":"IMAGE"}`,
+		`,"tools":{"googleSearch":{}}`,
+	} {
 		upstream := &httpUpstreamRecorder{err: errors.New("must not send")}
 		svc := NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, rawChatCompletionsTestConfig())
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -174,6 +198,8 @@ func TestGeminiUpstreamRejectsUnsupportedBeforeSending(t *testing.T) {
 		require.Error(t, ValidateGeminiUpstreamProtocol(a.Platform, a.Type, a.Credentials))
 	}
 	a := geminiBridgeAccount(APIProtocolChatCompletions)
+	a.Credentials["base_url"] = "https://:443/v1"
+	require.Error(t, ValidateGeminiUpstreamProtocol(a.Platform, a.Type, a.Credentials))
 	delete(a.Credentials, "base_url")
 	require.Error(t, ValidateGeminiUpstreamProtocol(a.Platform, a.Type, a.Credentials))
 	a = geminiBridgeAccount(APIProtocolChatCompletions)
@@ -256,6 +282,15 @@ func TestGeminiUpstreamAdaptiveOnlyEndpoint(t *testing.T) {
 			require.Equal(t, 16, result.Usage.InputTokens)
 			require.Equal(t, 4, result.Usage.CacheReadInputTokens)
 		})
+	}
+}
+
+func TestGeminiUpstreamErrorHidesRawDiagnostics(t *testing.T) {
+	for _, body := range []string{"<html>private</html>", `{"error":{"message":{"debug":"private"}}}`, `{"trace":"private"}`, `{"error":{"message":"failed at https://example.com/?key=private"}}`} {
+		data, status := geminiBodyFromChatResponse(502, []byte(body), "gemini-fixture")
+		require.Equal(t, 502, status)
+		require.NotContains(t, string(data), "private")
+		require.NotEmpty(t, gjson.GetBytes(data, "error.message").String())
 	}
 }
 

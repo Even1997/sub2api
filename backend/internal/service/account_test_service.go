@@ -437,7 +437,7 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	}
 
 	if account.UsesGeminiUpstreamBridge() {
-		if err := ValidateGeminiUpstreamProtocol(account.Platform, account.Type, account.Credentials); err != nil {
+		if err := account.validateGeminiBridge(); err != nil {
 			return s.sendErrorAndEnd(c, err.Error())
 		}
 		account = account.geminiTransportView(account.resolveGeminiUpstreamProtocol(APIProtocolGemini))

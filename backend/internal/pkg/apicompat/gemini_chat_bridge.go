@@ -220,7 +220,7 @@ type geminiToolAccum struct {
 	id        string
 	signature string
 	name      string
-	args      string
+	args      strings.Builder
 }
 
 func geminiContentToChatMessages(role string, parts gjson.Result, pending *[]geminiPendingCall) []any {
@@ -930,7 +930,7 @@ func (t *GeminiSSETranslator) translateLine(line string) []byte {
 			if signature := geminiChatToolSignature(call.ExtraContent); signature != "" {
 				acc.signature = signature
 			}
-			acc.args += call.Function.Arguments
+			acc.args.WriteString(call.Function.Arguments)
 		}
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
 			indexes := make([]int, 0)
@@ -949,7 +949,7 @@ func (t *GeminiSSETranslator) translateLine(line string) []byte {
 					continue
 				}
 				args := map[string]any{}
-				if raw := strings.TrimSpace(acc.args); raw != "" {
+				if raw := strings.TrimSpace(acc.args.String()); raw != "" {
 					if err := json.Unmarshal([]byte(raw), &args); err != nil {
 						args = map[string]any{"raw": raw}
 					}
