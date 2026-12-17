@@ -8,6 +8,8 @@ import (
 	"strings"
 )
 
+var errCodexProbeModelMismatch = errors.New("probe response model mismatch")
+
 // validateCodexProbeResponse accepts only a completed Responses result. A clean
 // EOF, an error event, an incomplete response, or a stream containing only
 // [DONE] is not a valid ticket harvest.
@@ -39,7 +41,7 @@ func validateCodexProbeResponse(body []byte, expectedModel string) error {
 			return ""
 		}()} {
 			if served != "" && normalizeOpenAICodexTicketModel(served) != want {
-				return errors.New("probe response model mismatch")
+				return errCodexProbeModelMismatch
 			}
 		}
 		if event.Type == "error" || event.Type == "response.failed" || event.Type == "response.incomplete" ||

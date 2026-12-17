@@ -16,7 +16,7 @@ const smartOpsPaths = ['/admin/lottery', '/admin/auto-config', '/admin/priority-
 async function mountAt(path: string) {
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [...smartOpsPaths, '/admin/ai-ops', '/admin/gateway-borrow'].map(route => ({ path: route, component: { template: '<div />' } }))
+    routes: [...smartOpsPaths, '/admin/qqbot/settings', '/admin/ai-ops', '/admin/gateway-borrow'].map(route => ({ path: route, component: { template: '<div />' } }))
   })
   await router.push(path)
   await router.isReady()
@@ -45,6 +45,11 @@ describe('SmartOpsNav', () => {
     expect(hrefs(wrapper)).not.toContain('/admin/request-captures')
     expect(hrefs(wrapper)).not.toContain('/admin/harvest-flow')
     expect(wrapper.find('[aria-current="page"]').text()).toBe('nav.gatewayBorrow')
+  })
+
+  it('marks the shared QQ entry on nested pages', async () => {
+    const wrapper = await mountAt('/admin/qqbot/settings')
+    expect(wrapper.get('a[aria-current="page"]').attributes('href')).toBe('/admin/qqbot/overview')
   })
 
   it('hides the AI operations entry from observers', async () => {

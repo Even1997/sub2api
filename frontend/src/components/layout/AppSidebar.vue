@@ -92,7 +92,7 @@
                   <router-link
                     :to="child.path"
                     class="sidebar-link mb-0.5 py-1.5 text-sm"
-                    :class="{ 'sidebar-link-active': route.path === child.path }"
+                    :class="{ 'sidebar-link-active': smartOpsMenuPath(route.path) === child.path }"
                     :style="['/admin/ai-ops', '/admin/auto-config', '/admin/account-quality', '/admin/channel-operations', '/admin/qqbot/overview'].includes(child.path) ? { paddingRight: '3.5rem' } : undefined"
                     @click="handleMenuItemClick(child.path)"
                   >
@@ -262,7 +262,7 @@ import { FeatureFlags, makeSidebarFlag } from '@/utils/featureFlags'
 import { resolveSiteBillingMode } from '@/utils/siteBillingMode'
 import { useBatchImageAccess } from '@/composables/useBatchImageAccess'
 import { getCustomMenuLabel } from '@/utils/customMenu'
-import { filterSmartOpsSidebar } from '@/utils/smartOpsSidebar'
+import { filterSmartOpsSidebar, smartOpsMenuPath } from '@/utils/smartOpsSidebar'
 import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 
 const keyPackagesEnabled = import.meta.env.VITE_ENABLE_KEY_PACKAGES !== 'false'
@@ -511,7 +511,7 @@ const adminNavItems = computed((): NavItem[] => {
       { path: '/admin/lottery', label: t('lottery.adminTitle'), icon: GiftIcon, hideInSimpleMode: true },
       { path: '/admin/auto-config', label: t('autoConfig.title'), icon: AccountOpsIcon },
       { path: '/admin/priority-scheduling', label: t('priorityScheduling.title'), icon: AccountOpsIcon },
-      { path: '/admin/qqbot/overview', label: t('qqbot.title'), icon: AccountOpsIcon },
+      { path: '/admin/qqbot/overview', label: t('qqbot.title'), icon: AccountOpsIcon, featureFlag: () => authStore.isAdmin },
       { path: '/admin/channel-operations', label: t('channelOps.title'), icon: ChannelIcon },
       { path: '/admin/profit-operations', label: t('profitOps.title'), icon: PriceTagIcon },
       { path: '/admin/account-quality', label: t('qualityOps.title'), icon: QualityOpsIcon },
@@ -658,7 +658,7 @@ function isActive(path: string): boolean {
 
 function isGroupActive(item: NavItem): boolean {
   if (!item.children) return false
-  return item.children.some(child => route.path === child.path)
+  return item.children.some(child => smartOpsMenuPath(route.path) === child.path)
 }
 
 function isGroupExpanded(item: NavItem): boolean {

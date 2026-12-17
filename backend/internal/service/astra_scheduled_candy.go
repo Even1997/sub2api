@@ -116,6 +116,8 @@ func (s *OpenAIGatewayService) runScheduledAstraCandy(ctx context.Context, heade
 	switch {
 	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
 		return "candy_timeout"
+	case errors.Is(shot.streamErr, errCodexProbeModelMismatch):
+		return "candy_model_mismatch"
 	case err != nil || shot.status != http.StatusOK || shot.streamErr != nil:
 		return "candy_error"
 	case routeChanged:
