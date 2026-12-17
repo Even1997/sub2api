@@ -128,7 +128,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		return nil, err
 	}
 	rememberOpenCodeInboundBody(c, body)
-	beginUpstreamResponseModelObservation(c)
+	defer beginNativeSearchObservation(ctx, c, account)()
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")

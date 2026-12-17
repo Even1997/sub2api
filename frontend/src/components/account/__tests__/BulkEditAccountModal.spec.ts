@@ -719,7 +719,7 @@ describe('BulkEditAccountModal', () => {
     expect(wrapper.text()).not.toContain('GPT-5.3 Codex Spark')
   })
 
-  it('仅勾选模型限制且白名单留空时，应提交空 model_mapping 以支持所有模型', async () => {
+  it('仅勾选模型限制且白名单留空时，确认后才提交空 model_mapping 以支持所有模型', async () => {
     const wrapper = mountModal({
       selectedPlatforms: ['anthropic'],
       selectedTypes: ['apikey']
@@ -729,6 +729,11 @@ describe('BulkEditAccountModal', () => {
     await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
     await flushPromises()
 
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    const clear = wrapper.findAllComponents({name:'ConfirmDialog'}).find(dialog => dialog.props('show'))
+    expect(clear).toBeDefined()
+    clear!.vm.$emit('confirm')
+    await flushPromises()
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
       credentials: {

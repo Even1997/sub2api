@@ -868,6 +868,7 @@ export interface SyncUpstreamModelsResult {
 }
 
 export interface SyncUpstreamModelsOptions {
+  whitelist_only?: boolean
   apply?: boolean
   automatic?: boolean
 }
@@ -898,7 +899,7 @@ export interface UpstreamModelMetadata {
 export async function syncUpstreamModels(
   id: number,
   options?: SyncUpstreamModelsOptions,
-  request?: { signal?: AbortSignal }
+  request?: { signal?: AbortSignal; timeout?: number }
 ): Promise<SyncUpstreamModelsResult> {
   const { data } = await apiClient.post<SyncUpstreamModelsResult>(`/admin/accounts/${id}/models/sync-upstream`, options, request)
   return data
@@ -1357,6 +1358,18 @@ export async function probeOpenAICodexState(
     { model_id: modelId?.trim() || undefined },
     { timeout: 120_000, signal: options?.signal }
   )
+  return data
+}
+
+export interface PersistentProbeResult {
+  model?: string
+  verdict: 'accepted' | 'rejected' | 'inconclusive'
+  reason?: 'unsupported_account' | 'model_scope' | 'unavailable' | 'proxy' | 'auth' | 'transport' | 'upstream' | 'stream'
+  http_status?: number
+}
+
+export async function probePersistent(id: number, modelId: string, signal: AbortSignal): Promise<PersistentProbeResult> {
+  const { data } = await apiClient.post<PersistentProbeResult>(`/admin/accounts/${id}/persistent-probe`, { model_id: modelId }, { timeout: 60_000, signal })
   return data
 }
 

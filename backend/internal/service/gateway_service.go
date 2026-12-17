@@ -1501,15 +1501,17 @@ func availableModelsFromAccounts(accounts []Account, groupID *int64, platform st
 	hasInitialSelection := false
 
 	for _, acc := range accounts {
-		// Passthrough routing accepts models independently of model_mapping. A stale
-		// mapping on any eligible passthrough account therefore cannot define the
-		// public whitelist; return nil so the handler uses its default model set.
-		// An explicit OAuth initial selection stays authoritative for that account.
-		if platform == PlatformOpenAI && acc.IsOpenAIPassthroughEnabled() && !acc.hasOAuthInitialModelSelection() {
-			return nil
-		}
-
 		mapping := acc.GetModelMapping()
+		// Passthrough ignores stale mappings, but must still respect group limits.
+		if platform == PlatformOpenAI && acc.IsOpenAIPassthroughEnabled() && !acc.hasOAuthInitialModelSelection() {
+			if groupID == nil || len(acc.GroupAllowedModels(*groupID)) == 0 {
+				return nil
+			}
+			mapping = nil
+		}
+		if platform == PlatformOpenAI && groupID != nil && len(acc.GroupAllowedModels(*groupID)) != 0 {
+			hasAnyMapping = true // a nonmatching wildcard is authoritative, never fall back to defaults
+		}
 		if acc.hasOAuthInitialModelSelection() {
 			hasInitialSelection = true
 			hasAnyMapping = true // an empty selection is an authoritative empty catalog

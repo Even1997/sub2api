@@ -102,9 +102,9 @@ func TestCyberTranscriptLookupKeysAreBoundedAndKeepNewestOrder(t *testing.T) {
 // --- fakes ---
 
 type fakeCyberBlockStore struct {
-	blocked   map[string]bool
-	scopes    map[string]bool
-	findCalls int
+	blocked map[string]bool
+	scopes  map[string]bool
+	lookups [][]string
 }
 
 var _ CyberSessionBlockStore = (*fakeCyberBlockStore)(nil)
@@ -130,7 +130,7 @@ func (f *fakeCyberBlockStore) IsCyberSessionScopeActive(_ context.Context, scope
 }
 
 func (f *fakeCyberBlockStore) FindCyberSessionBlocked(_ context.Context, keys []string) (string, error) {
-	f.findCalls++
+	f.lookups = append(f.lookups, keys)
 	for _, key := range keys {
 		if f.blocked[key] {
 			return key, nil
@@ -405,7 +405,9 @@ func TestFindCyberSessionBlockedForRequestFailsClosedOnScopedTranscriptOverflow(
 
 	require.Equal(t, cyberSessionTranscriptLookupOverflowBlockKey,
 		svc.FindCyberSessionBlockedForRequest(ctx, apiKeyID, c, body, clientIP, userAgent))
-	require.Zero(t, combo.store.findCalls, "overflow must not issue an unbounded Redis lookup")
+	fingerprint := CyberRequestFingerprintKey(apiKeyID, body)
+	require.NotEmpty(t, fingerprint)
+	require.Equal(t, [][]string{{fingerprint}, {fingerprint}}, combo.store.lookups, "only the bounded per-request fingerprint may be read, never the overflowing transcript")
 }
 
 func TestCyberSessionScopeKeyNormalizesUserAgentVersion(t *testing.T) {

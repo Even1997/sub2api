@@ -49,3 +49,15 @@ func TestGetAvailableModels_RestrictedDefaultCatalogWithMappedAccount(t *testing
 		}
 	}
 }
+
+func TestGetAvailableModels_RestrictedPassthroughWithoutOtherAccounts(t *testing.T) {
+	id := int64(10)
+	account := Account{Platform: PlatformOpenAI, Extra: map[string]any{"openai_passthrough": true}, AccountGroups: []AccountGroup{{GroupID: id, AllowedModels: []string{"gpt-5.6*"}}}}
+	models := availableModelsFromAccounts([]Account{account}, &id, PlatformOpenAI)
+	require.Contains(t, models, "gpt-5.6")
+	require.NotContains(t, models, "gpt-image-2")
+	account.AccountGroups[0].AllowedModels = []string{"unknown-*"}
+	models = availableModelsFromAccounts([]Account{account}, &id, PlatformOpenAI)
+	require.NotNil(t, models, "nil would expose the unrestricted default catalog")
+	require.Empty(t, models)
+}

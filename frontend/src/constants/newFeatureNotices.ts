@@ -4,6 +4,9 @@
  * browser; use a new ID to announce the feature again in a later release.
  */
 export const NEW_FEATURE_NOTICES = {
+  batchUpstreamWhitelist: 'account-batch-upstream-whitelist-v1',
+  persistentProbe: 'iq-persistent-probe-v1',
+  pelicanQuestionBankEditor: 'pelican-question-bank-editor',
   monitorV3ComponentModels: 'channel-monitor-v3-component-models',
   modelPlazaCurrency: 'model-plaza-display-currency-20261121',
   newAPICostConversion: 'new-api-cost-conversion-20261119',

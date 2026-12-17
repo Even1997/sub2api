@@ -811,10 +811,13 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		if err != nil {
 			var terminal *OpenAIImagesUpstreamError
 			if errors.As(err, &terminal) {
+				if terminal.UpstreamRequestID == "" {
+					terminal.UpstreamRequestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
+				}
 				setOpsUpstreamError(c, resp.StatusCode, terminal.clientMessage(), "")
 				MarkOpsStreamErrorValue(c, OpsStreamError{
 					ErrType: terminal.clientErrorType(), Code: terminal.Code, Message: terminal.clientMessage(),
-					IntendedStatus: terminal.clientStatusCode(), CountTowardsSLA: true,
+					IntendedStatus: terminal.clientStatusCode(), CountTowardsSLA: !IsOpenAIImagesSafetyRefusal(terminal),
 					RequestScoped: terminal.clientStatusCode() == http.StatusBadRequest,
 				})
 			}

@@ -259,6 +259,7 @@
         </div>
       </template>
       <template #table>
+        <div ref="whitelistBatchStatusTarget"></div>
         <AccountBulkActionsBar
           :selected-ids="selIds"
           :total-results="pagination.total"
@@ -604,6 +605,9 @@
     <SyncFromCrsModal v-if="authStore.isAdmin" :show="showSync" @close="showSync = false" @synced="reload" />
     <ImportDataModal :show="showImportData" @close="showImportData = false" @imported="handleDataImported" />
     <BulkEditAccountModal
+      :batch-status-target="whitelistBatchStatusTarget"
+      :filtered-preview="bulkEditFromFilters"
+      @whitelists-saved="reload"
       :show="showBulkEdit"
       :account-ids="selIds"
       :selected-platforms="selPlatforms"
@@ -799,6 +803,8 @@ const export2faIds = ref<number[]>([])
 const showExportDataDialog = ref(false)
 const includeProxyOnExport = ref(true)
 const showBulkEdit = ref(false)
+const whitelistBatchStatusTarget = ref<HTMLElement | null>(null)
+const bulkEditFromFilters = ref(false)
 const bulkEditTarget = ref<AccountBulkEditTarget | null>(null)
 const showTempUnsched = ref(false)
 const showDeleteDialog = ref(false)
@@ -2781,6 +2787,7 @@ const collectSelectionMetadata = (rows: Account[]) => {
 }
 
 const openBulkEditSelected = () => {
+  bulkEditFromFilters.value = false
   bulkEditTarget.value = {
     mode: 'selected',
     accountIds: [...selIds.value],
@@ -2792,6 +2799,7 @@ const openBulkEditSelected = () => {
 }
 
 const openBulkEditFiltered = async () => {
+  bulkEditFromFilters.value = true
   // A checked selection always wins, including queued clicks from the old toolbar.
   if (selIds.value.length > 0) {
     openBulkEditSelected()

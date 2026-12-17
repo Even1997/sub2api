@@ -23,14 +23,18 @@ type UpstreamModelMappingSyncRepository interface {
 }
 
 type UpstreamModelSyncOptions struct {
-	Apply     bool `json:"apply"`
-	Automatic bool `json:"automatic"`
+	WhitelistOnly bool `json:"whitelist_only"`
+	Apply         bool `json:"apply"`
+	Automatic     bool `json:"automatic"`
 }
 
 // SyncUpstreamModelCatalogWithOptions preserves the original discovery-only API
 // unless Apply is explicitly requested. An automatic attempt claims its window
 // before any upstream request; failures therefore cannot cause a polling storm.
 func (s *AccountTestService) SyncUpstreamModelCatalogWithOptions(ctx context.Context, account *Account, options UpstreamModelSyncOptions) (*UpstreamModelCatalog, error) {
+	if options.WhitelistOnly && (!options.Apply || options.Automatic) {
+		return nil, newUpstreamModelSyncConfigError("whitelist_only requires explicit apply", nil)
+	}
 	if options.Automatic && !options.Apply {
 		return nil, newUpstreamModelSyncConfigError("Automatic model sync requires apply=true", nil)
 	}
@@ -83,7 +87,18 @@ func (s *AccountTestService) SyncUpstreamModelCatalogWithOptions(ctx context.Con
 
 	ctx, cancel := context.WithTimeout(ctx, upstreamModelSyncTimeout)
 	defer cancel()
-	catalog, err := s.SyncUpstreamModelCatalog(ctx, account)
+	var catalog *UpstreamModelCatalog
+	var err error
+	if options.WhitelistOnly {
+		// A batch refresh must not overwrite live capability metadata or save fallback models.
+		var live *upstreamModelListFetchResult
+		live, err = s.fetchUpstreamModelListWithObservation(ctx, account)
+		if err == nil && live != nil {
+			catalog = &UpstreamModelCatalog{Models: live.Models, DiscoverySource: "upstream"}
+		}
+	} else {
+		catalog, err = s.SyncUpstreamModelCatalog(ctx, account)
+	}
 	if err != nil {
 		return nil, err
 	}

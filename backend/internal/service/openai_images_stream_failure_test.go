@@ -35,7 +35,7 @@ func TestAPIKeyImagesStreamTerminalFailure(t *testing.T) {
 				c, rec := newOpenAIImagesTestContext(t, body)
 				upstream := &httpUpstreamRecorder{resp: &http.Response{
 					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"img-stream-test"}},
 					Body:       io.NopCloser(strings.NewReader(tc.wire)),
 				}}
 				svc := newOpenAIImagesTestService(upstream)
@@ -54,6 +54,10 @@ func TestAPIKeyImagesStreamTerminalFailure(t *testing.T) {
 					require.True(t, ok)
 					require.Equal(t, tc.status, marker.IntendedStatus)
 					require.Equal(t, tc.safety, marker.RequestScoped)
+					require.Equal(t, !tc.safety, marker.CountTowardsSLA)
+					if tc.safety {
+						require.Equal(t, "img-stream-test", upstreamErr.UpstreamRequestID)
+					}
 				}
 				if tc.count == 0 {
 					require.Nil(t, result)

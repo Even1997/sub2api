@@ -920,6 +920,7 @@ export default {
         '; prices in this row exclude the peak-hour rate — where this period overlaps the peak hours {window}, the overlapping portion is additionally multiplied by ×{multiplier}',
       timePricingWeekdays: 'Weekdays',
       timePricingRateHint: 'Effective rate {rate} × period multiplier {multiplier}',
+      paidPriceByRate: 'Effective Price (Pool Rate)',
       paidPrice: 'Your Reference Price (Discounted)',
       officialPrice: 'Official Reference',
       rate: 'Rate',

@@ -292,6 +292,9 @@ func openAIConfiguredCodexModelIDs(accounts []Account, groupID *int64) []string 
 			continue
 		}
 		mapping := account.GetModelMapping()
+		if account.IsOpenAIPassthroughEnabled() && !account.hasOAuthInitialModelSelection() && groupID != nil && len(account.GroupAllowedModels(*groupID)) > 0 {
+			mapping = nil
+		}
 		for modelID := range mapping {
 			// 账号在本分组里被限制了可用模型时，只公布允许的那部分。
 			if !account.IsModelAllowedInGroup(groupID, modelID) {
@@ -2745,6 +2748,11 @@ func buildCodexModelsManifestURL(endpoint string, appendModelsPath bool, clientV
 		if err != nil {
 			return nil, err
 		}
+		// API-key providers may expose a richer Codex catalog through the
+		// OpenAI-compatible models route when the client opts into the Codex
+		// representation. Keep this negotiation scoped to custom/API-key
+		// upstreams; the official OAuth endpoint already has native semantics.
+		query.Set("format", "codex")
 	}
 	query.Set("client_version", clientVersion)
 	requestURL.RawQuery = query.Encode()

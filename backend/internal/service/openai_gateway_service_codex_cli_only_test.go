@@ -263,6 +263,17 @@ func TestLogOpenAIInstructionsRequiredDebug_NonTargetErrorSkipped(t *testing.T) 
 }
 
 func TestIsOpenAITransientProcessingError(t *testing.T) {
+	for _, tc := range []struct {
+		body  string
+		retry bool
+	}{
+		{`{"error":{"code":"upstream_error","message":"Upstream request failed"}}`, true},
+		{`{"error":{"code":"invalid_request_error","message":"Upstream request failed"}}`, false},
+		{`{"error":{"code":"upstream_error","message":"Upstream request failed: malformed payload"}}`, false},
+	} {
+		require.Equal(t, tc.retry, isOpenAITransientProcessingError(http.StatusBadRequest, "", []byte(tc.body)), tc.body)
+	}
+
 	require.True(t, isOpenAITransientProcessingError(
 		http.StatusBadRequest,
 		"An error occurred while processing your request.",

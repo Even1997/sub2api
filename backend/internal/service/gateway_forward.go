@@ -127,6 +127,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}()
 	beginUpstreamResponseModelObservation(c)
 
+	s.BindAnthropicRefusalSession(ctx, c, parsed.Body.Bytes())
 	// Web Search 模拟：纯 web_search 请求时，直接调用搜索 API 构造响应
 	if account != nil && s.shouldEmulateWebSearch(ctx, account, parsed.GroupID, parsed.Body.Bytes()) {
 		return s.handleWebSearchEmulation(ctx, c, account, parsed)
@@ -417,6 +418,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if isAnthropicRequestTooLarge(account, resp) {
 			return handleAnthropicRequestTooLarge(c, resp)
 		}
+		if s.interceptAnthropicRefusalSessionBlocked(ctx, c, account, resp, body) {
+			return nil, ErrAnthropicRefusalSessionBlocked
+		}
 		if s.interceptAnthropicContextRejection(c, account, resp) {
 			return nil, errGatewayContextRejection
 		}
@@ -695,6 +699,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 	if s.interceptAnthropicContextRejection(c, account, resp) {
 		return nil, errGatewayContextRejection
+	}
+	if s.interceptAnthropicRefusalSessionBlocked(ctx, c, account, resp, body) {
+		return nil, ErrAnthropicRefusalSessionBlocked
 	}
 	if resp == nil || resp.Body == nil {
 		return nil, errors.New("upstream request failed: empty response")

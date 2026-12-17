@@ -90,7 +90,14 @@ func (s *OpenAIGatewayService) excelBPSGloballyEnabled(ctx context.Context) bool
 	return err == nil && enabled
 }
 
-// Forward forwards request to OpenAI API
+// The public model is independent of the mapped route and the billed model.
+func openAIClientModelFromContext(ctx context.Context, fallback string) string {
+	if model, ok := RequestedPublicModelFromContext(ctx); ok {
+		return model
+	}
+	return strings.TrimSpace(fallback)
+}
+
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (result *OpenAIForwardResult, resultErr error) {
 	preparedCtx, preparedBody, prepareErr := s.prepareOpenAIAgentOAuthReplay(ctx, account, body)
 	if prepareErr != nil {
@@ -167,7 +174,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return nil, err
 	}
 	ctx = withOpenAITransportRoute(ctx, "http", "native", "", "")
-	beginUpstreamResponseModelObservation(c)
+	defer beginNativeSearchObservation(ctx, c, account)()
 	ClearActualOpenAIUpstreamEndpoint(c)
 	// A failed account attempt must not leave a bypass reason on a later BPS response.
 	c.Writer.Header().Del("X-Codex2API-Basispoints-Bypass")
@@ -403,7 +410,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	rememberOpenCodeInboundBody(c, originalBody)
 	requestView := newOpenAIRequestView(body)
 	reqModel, reqStream, promptCacheKey := requestView.Model, requestView.Stream, requestView.PromptCacheKey
-	originalModel := reqModel
+	originalModel := openAIClientModelFromContext(ctx, reqModel)
 
 	if account.Platform == PlatformGrok {
 		return s.forwardGrokResponses(ctx, c, account, body, originalModel, reqStream, startTime)
@@ -418,7 +425,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			body, originalBody = prepared, prepared
 			requestView = newOpenAIRequestView(body)
 			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-			originalModel = reqModel
+			originalModel = openAIClientModelFromContext(ctx, reqModel)
 		}
 		if !openAIAgentRecoveryPreservesHistory(ctx) {
 			apiKeyNormalized := false
@@ -439,7 +446,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if apiKeyNormalized {
 				requestView = newOpenAIRequestView(body)
 				reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-				originalModel = reqModel
+				originalModel = openAIClientModelFromContext(ctx, reqModel)
 			}
 		}
 	}
@@ -475,7 +482,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			originalBody = normalizedReasoningBody
 			requestView = newOpenAIRequestView(normalizedReasoningBody)
 			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-			originalModel = reqModel
+			originalModel = openAIClientModelFromContext(ctx, reqModel)
 		}
 		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDs(body)
 		if sanitizeErr != nil {
@@ -486,7 +493,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			originalBody = sanitizedBody
 			requestView = newOpenAIRequestView(sanitizedBody)
 			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-			originalModel = reqModel
+			originalModel = openAIClientModelFromContext(ctx, reqModel)
 		}
 	}
 
@@ -1441,7 +1448,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			Kind: "retry", Reason: "invalid_encrypted_content",
 			Message: "Upstream rejected encrypted reasoning; retrying once on the same account",
 		})
-		beginUpstreamResponseModelObservation(c)
+		resetNativeSearchAttempt(c, account)
 		logger.LegacyPrintf("service.openai_gateway", "invalid_encrypted_content_same_account_retry account_id=%d", account.ID)
 		return true, nil
 	}
@@ -1588,7 +1595,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						Kind: "retry", Reason: "encrypted_history_400_omitted",
 						Message: "Eligible historical ciphertext omitted; one same-account recovery scheduled with context loss",
 					})
-					beginUpstreamResponseModelObservation(c)
+					resetNativeSearchAttempt(c, account)
 					continue
 				}
 				// The explicit error code takes precedence over arbitrary message

@@ -924,6 +924,7 @@ export default {
       timePricingRowHintPeak: '；本行价格未含高峰倍率，与高峰时段 {window} 重叠的部分实付再乘 ×{multiplier}',
       timePricingWeekdays: '工作日',
       timePricingRateHint: '生效倍率 {rate} × 时段倍率 {multiplier}',
+      paidPriceByRate: '客户参考价（含分组倍率）',
       paidPrice: '客户参考价（折后）',
       officialPrice: '官方参考价',
       rate: '折扣倍率',

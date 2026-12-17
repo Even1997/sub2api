@@ -420,6 +420,14 @@
         <p class="input-hint">{{ t('priorityScheduling.bulkModelAliasesHint') }}</p>
       </div>
 
+      <BatchUpstreamWhitelist
+        v-if="syncDialogOpen && syncAdminId != null"
+        v-show="syncBusy || syncRows.length > 0 || !isOpenAIModelRestrictionDisabled"
+        :rows="syncRows" :busy="syncBusy" :can-start="syncCanStart" :user-id="syncAdminId"
+        :disabled="submitting || checkingSubmit || showMixedChannelWarning || showModelClearConfirm"
+        @run="startWhitelistSync" @stop="stopSync"
+      />
+
       <!-- Model restriction -->
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between">
@@ -432,12 +440,14 @@
           </label>
           <input
             v-model="enableModelRestriction"
+            :disabled="syncBusy"
             id="bulk-edit-model-restriction-enabled"
             type="checkbox"
             aria-controls="bulk-edit-model-restriction-body"
             class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
           />
         </div>
+        <p v-if="syncRows.length || enableModelRestriction" data-testid="bulk-model-shared-draft-hint" class="mb-3 text-xs text-amber-700 dark:text-amber-300">{{ t('admin.accounts.batchUpstream.sharedDraftHint') }}</p>
 
         <div
           id="bulk-edit-model-restriction-body"
@@ -1688,7 +1698,7 @@
         <button
           type="submit"
           form="bulk-edit-account-form"
-          :disabled="submitting"
+          :disabled="submitting || checkingSubmit || syncBusy"
           class="btn btn-primary"
         >
           <svg
@@ -1719,6 +1729,12 @@
     </template>
   </BaseDialog>
 
+  <Teleport :to="batchStatusTarget || 'body'" :disabled="!batchStatusTarget">
+    <BatchUpstreamWhitelistStatus v-if="!show && syncAdminId != null && syncBatchRows.length"
+      :rows="syncBatchRows" :busy="syncBusy" :disabled="submitting || checkingSubmit"
+      @stop="stopSync" @retry="retryWhitelistBatch" />
+  </Teleport>
+
   <ConfirmDialog
     :show="showMixedChannelWarning"
     :title="t('admin.accounts.mixedChannelWarningTitle')"
@@ -1729,9 +1745,21 @@
     @confirm="handleMixedChannelConfirm"
     @cancel="handleMixedChannelCancel"
   />
+  <ConfirmDialog
+    :show="showModelClearConfirm"
+    :title="t('admin.accounts.batchUpstream.clearTitle', { count: modelClearTargetCount })"
+    :message="t('admin.accounts.batchUpstream.clearMessage', { count: modelClearTargetCount })"
+    :confirm-text="t('admin.accounts.batchUpstream.clearConfirm')"
+    :danger="true"
+    @confirm="handleModelClearConfirm"
+    @cancel="cancelModelClear"
+  />
 </template>
 
 <script setup lang="ts">
+import { useBatchUpstreamWhitelist } from '@/composables/useBatchUpstreamWhitelist'
+import BatchUpstreamWhitelist from './BatchUpstreamWhitelist.vue'
+import BatchUpstreamWhitelistStatus from './BatchUpstreamWhitelistStatus.vue'
 import { DEFAULT_ACCOUNT_COST_MULTIPLIER, isValidAccountCostMultiplier } from '@/utils/accountCost'
 
 import { ref, watch, computed } from 'vue'
@@ -1788,6 +1816,8 @@ import {
 } from '@/utils/openaiWsMode'
 import type { OpenAIWSMode } from '@/utils/openaiWsMode'
 interface Props {
+  filteredPreview?: boolean
+  batchStatusTarget?: HTMLElement | null
   show: boolean
   accountIds: number[]
   selectedPlatforms: AccountPlatform[]
@@ -1809,6 +1839,7 @@ const props = defineProps<Props>()
 const emit = defineEmits<{
   close: []
   updated: []
+  whitelistsSaved: []
 }>()
 
 const { t } = useI18n()
@@ -1821,6 +1852,29 @@ const targetMode = computed(() => props.target?.mode ?? 'selected')
 const targetAccountIds = computed(() => props.target?.mode === 'selected'
   ? props.target.accountIds ?? props.accountIds
   : props.accountIds)
+const syncAdminId = computed(() => authStore.isAdmin ? authStore.user?.id ?? null : null)
+const syncDialogOpen = computed(() => props.show && targetMode.value === 'selected' && !props.filteredPreview)
+const { rows: syncRows, batchRows: syncBatchRows, busy: syncBusy, canStart: syncCanStart, run: runSync, stop: stopSync, retryBatch } = useBatchUpstreamWhitelist(
+  () => syncAdminId.value,
+  () => syncDialogOpen.value,
+  () => props.target ? props.target.accountIds ?? [] : props.accountIds,
+  (result, changed) => {
+    const message = t('admin.accounts.batchUpstream.summary', result)
+    if (result.failed || result.stopped) appStore.showWarning(message)
+    else appStore.showSuccess(message)
+    if (changed) emit('whitelistsSaved')
+  }
+)
+function startWhitelistSync(retry: boolean) {
+  if (submitting.value || checkingSubmit.value || showMixedChannelWarning.value || showModelClearConfirm.value || syncBusy.value || !syncDialogOpen.value || syncAdminId.value == null) return
+  // A subsequent form submit must not overwrite individual results with the shared draft.
+  enableModelRestriction.value = false
+  void runSync(retry)
+}
+function retryWhitelistBatch() {
+  if (submitting.value || checkingSubmit.value || props.show || syncAdminId.value == null) return
+  void retryBatch()
+}
 const targetPreviewCount = computed(() => props.target?.previewCount ?? props.accountIds.length)
 const targetSelectedPlatforms = computed(() => props.target?.selectedPlatforms ?? props.selectedPlatforms)
 const targetSelectedTypes = computed(() => props.target?.selectedTypes ?? props.selectedTypes)
@@ -1975,6 +2029,8 @@ const enableRpmLimit = ref(false)
 
 // State - field values
 const submitting = ref(false)
+const checkingSubmit = ref(false)
+let dialogGeneration = 0
 const showMixedChannelWarning = ref(false)
 const mixedChannelWarningMessage = ref('')
 const pendingUpdatesForConfirm = ref<Record<string, unknown> | null>(null)
@@ -2559,6 +2615,40 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
 }
 
 const mixedChannelConfirmed = ref(false)
+const showModelClearConfirm = ref(false)
+const pendingModelClearContext = ref<string | null>(null)
+const modelClearTargetCount = ref(0)
+let confirmedModelClearContext: string | null = null
+const modelClearContext = (built: Record<string, unknown>) => JSON.stringify({
+  generation: dialogGeneration,
+  admin: syncAdminId.value,
+  target: targetMode.value === 'filtered' ? props.target : [...targetAccountIds.value],
+  built
+})
+const clearsModelMapping = (built: Record<string, unknown>) => {
+  const credentials = built.credentials as Record<string, unknown> | undefined
+  const mapping = credentials?.model_mapping
+  return mapping != null && typeof mapping === 'object' && Object.keys(mapping).length === 0
+}
+const cancelModelClear = () => {
+  showModelClearConfirm.value = false
+  pendingModelClearContext.value = null
+  confirmedModelClearContext = null
+}
+const handleModelClearConfirm = () => {
+  const context = pendingModelClearContext.value
+  cancelModelClear()
+  if (context && props.show) void handleSubmit(context)
+}
+
+watch(syncAdminId, () => {
+  dialogGeneration++
+  cancelModelClear()
+  showMixedChannelWarning.value = false
+  pendingUpdatesForConfirm.value = null
+  mixedChannelConfirmed.value = false
+}, { flush: 'sync' })
+
 
 // 是否需要预检查：改了分组 + 全是单一的 antigravity 或 anthropic 平台
 // 多平台混合的情况由 submitBulkUpdate 的 409 catch 兜底
@@ -2569,6 +2659,8 @@ const canPreCheck = () =>
   (targetSelectedPlatforms.value[0] === 'antigravity' || targetSelectedPlatforms.value[0] === 'anthropic')
 
 const handleClose = () => {
+  dialogGeneration++
+  cancelModelClear()
   showMixedChannelWarning.value = false
   mixedChannelWarningMessage.value = ''
   pendingUpdatesForConfirm.value = null
@@ -2580,12 +2672,14 @@ const handleClose = () => {
 const preCheckMixedChannelRisk = async (built: Record<string, unknown>): Promise<boolean> => {
   if (!canPreCheck()) return true
   if (mixedChannelConfirmed.value) return true
+  const generation = dialogGeneration
 
   try {
     const result = await adminAPI.accounts.checkMixedChannelRisk({
       platform: targetSelectedPlatforms.value[0],
       group_ids: groupIds.value
     })
+    if (generation !== dialogGeneration || !props.show) return false
     if (!result.has_risk) return true
 
     pendingUpdatesForConfirm.value = built
@@ -2593,12 +2687,14 @@ const preCheckMixedChannelRisk = async (built: Record<string, unknown>): Promise
     showMixedChannelWarning.value = true
     return false
   } catch (error: any) {
+    if (generation !== dialogGeneration || !props.show) return false
     appStore.showError(error.message || t('admin.accounts.bulkEdit.failed'))
     return false
   }
 }
 
-const handleSubmit = async () => {
+const handleSubmit = async (approvedClearContext?: string) => {
+  if (!props.show || syncBusy.value || submitting.value || checkingSubmit.value || showModelClearConfirm.value || showMixedChannelWarning.value) return
   if (bpsDefaults.loading.value) return
   if (targetMode.value === 'selected' && targetAccountIds.value.length === 0) {
     appStore.showError(t('admin.accounts.bulkEdit.noSelection'))
@@ -2706,13 +2802,33 @@ const handleSubmit = async () => {
     return
   }
 
-  const canContinue = await preCheckMixedChannelRisk(built)
-  if (!canContinue) return
+  if (clearsModelMapping(built)) {
+    const context = modelClearContext(built)
+    if (approvedClearContext !== context) {
+      pendingModelClearContext.value = context
+      modelClearTargetCount.value = targetMode.value === 'filtered' ? targetPreviewCount.value : targetAccountIds.value.length
+      showModelClearConfirm.value = true
+      return
+    }
+    confirmedModelClearContext = context
+  } else {
+    confirmedModelClearContext = null
+  }
 
-  await submitBulkUpdate(built)
+  checkingSubmit.value = true
+  const generation = dialogGeneration
+  try {
+    const canContinue = await preCheckMixedChannelRisk(built)
+    if (!canContinue || !props.show || generation !== dialogGeneration) return
+    await submitBulkUpdate(built)
+  } finally {
+    checkingSubmit.value = false
+  }
 }
 
 const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
+  // A confirmation cannot authorize a different target, administrator or reopened dialog.
+  if (clearsModelMapping(baseUpdates) && confirmedModelClearContext !== modelClearContext(baseUpdates)) return
   // 无论是预检查确认还是 409 兜底确认，只要 mixedChannelConfirmed 为 true 就带上 flag
   const updates = mixedChannelConfirmed.value
     ? { ...baseUpdates, confirm_mixed_channel_risk: true }
@@ -2792,6 +2908,8 @@ const handleMixedChannelCancel = () => {
 watch(
   () => props.show,
   (newShow) => {
+    dialogGeneration++
+    cancelModelClear()
     if (!newShow) {
       // Reset all enable flags
       enableBaseUrl.value = false

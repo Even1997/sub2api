@@ -84,6 +84,37 @@ func TestApplyUpstreamModelsReplacesStaleModelsAndPreservesLiveRedirects(t *test
 	require.Equal(t, "/v1/models", upstream.requests[0].URL.Path)
 }
 
+func TestUpstreamModelWhitelistOnly(t *testing.T) {
+	opts := UpstreamModelSyncOptions{Apply: true, WhitelistOnly: true}
+	for _, invalid := range []UpstreamModelSyncOptions{{WhitelistOnly: true}, {WhitelistOnly: true, Apply: true, Automatic: true}} {
+		svc, repo, upstream := modelMappingSyncFixture(http.StatusOK, "")
+		_, err := svc.SyncUpstreamModelCatalogWithOptions(context.Background(), repo.account, invalid)
+		require.Error(t, err)
+		require.Empty(t, upstream.requests)
+		require.Zero(t, repo.applyCalls)
+	}
+	svc, repo, upstream := modelMappingSyncFixture(http.StatusNotFound, `{"error":"unsupported"}`)
+	_, err := svc.SyncUpstreamModelCatalogWithOptions(context.Background(), repo.account, opts)
+	require.Error(t, err)
+	require.Zero(t, repo.applyCalls)
+	require.Len(t, upstream.requests, 1)
+	for _, changed := range []bool{false, true} {
+		svc, repo, upstream := modelMappingSyncFixture(http.StatusOK, `{"data":[{"id":"new"}]}`)
+		repo.changed = changed
+		catalog, err := svc.SyncUpstreamModelCatalogWithOptions(context.Background(), repo.account, opts)
+		require.NoError(t, err)
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, "/v1/models", upstream.requests[0].URL.Path)
+		require.Equal(t, !changed, catalog.Applied)
+		if changed {
+			require.Equal(t, "account_changed", catalog.Skipped)
+			require.Nil(t, repo.mapping)
+		} else {
+			require.Equal(t, map[string]string{"new": "new", "public-new": "new"}, repo.mapping)
+		}
+	}
+}
+
 func TestAutomaticUpstreamModelsFailureConsumesRefreshWindow(t *testing.T) {
 	svc, repo, upstream := modelMappingSyncFixture(http.StatusBadGateway, `{"error":"upstream failed"}`)
 	options := UpstreamModelSyncOptions{Apply: true, Automatic: true}

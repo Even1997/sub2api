@@ -29,12 +29,14 @@ func GroupModelAllowlistFromDomain(cfg domain.GroupModelAllowlist) GroupModelAll
 }
 
 // supplementUnmappedOpenAIModels ensures a partial mapping catalog does not
-// hide models from unmapped OpenAI accounts. An empty catalog is left unchanged
+// hide models from unmapped OpenAI accounts. An unconfigured catalog is left unchanged
 // so callers retain their existing discovery fallback. Unmapped accounts that
 // the group restricts to specific models are already listed by that allowlist
 // and must not pull in the full default set.
 func supplementUnmappedOpenAIModels(accounts []Account, groupID *int64, models []string) []string {
-	if len(models) == 0 && !slices.ContainsFunc(accounts, func(a Account) bool { return a.hasOAuthInitialModelSelection() }) {
+	if len(models) == 0 && !slices.ContainsFunc(accounts, func(a Account) bool {
+		return a.hasOAuthInitialModelSelection() || (groupID != nil && len(a.GroupAllowedModels(*groupID)) > 0)
+	}) {
 		return models
 	}
 	catalog := openai.DefaultModelIDs()

@@ -244,6 +244,21 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
+	// 会话拒答封禁屏蔽：上游已封禁该会话时本地直接拒绝，
+	// 不选号、不打上游，避免旧 session 重试反复产生上游费用。
+	h.gatewayService.BindAnthropicRefusalSession(c.Request.Context(), c, body)
+	rejectBlockedSession := func() bool {
+		if h.gatewayService.FindAnthropicRefusalSessionBlocked(c.Request.Context(), apiKey.ID, c, body) == "" {
+			return false
+		}
+		reqLog.Info("gateway.anthropic_refusal_session_blocked_local_reject", zap.String("model", reqModel))
+		service.WriteAnthropicRefusalSessionBlocked(c)
+		return true
+	}
+	if rejectBlockedSession() {
+		return
+	}
+
 	// Track if we've started streaming (for error handling)
 	streamStarted := false
 
@@ -930,6 +945,15 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			queueRelease = wrapReleaseOnDone(c.Request.Context(), queueRelease)
 			// 注入回调到 ParsedRequest：使用外层 wrapper 以便提前清理 AfterFunc
 			attemptParsedReq.OnUpstreamAccepted = queueRelease
+			if rejectBlockedSession() {
+				if queueRelease != nil {
+					queueRelease()
+				}
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				return
+			}
 			// ===== 用户消息串行队列 END =====
 
 			// 渠道模型映射只作用于本次账号尝试，避免 failover 后污染原始 ParsedRequest。

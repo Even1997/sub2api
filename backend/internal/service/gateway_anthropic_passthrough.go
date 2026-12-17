@@ -133,6 +133,9 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		if failure := s.anthropicModelNotFoundFailover(c, account, resp); failure != nil {
 			return nil, failure
 		}
+		if s.interceptAnthropicRefusalSessionBlocked(ctx, c, account, resp, input.Body) {
+			return nil, ErrAnthropicRefusalSessionBlocked
+		}
 		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
 			if attempt < maxRetryAttempts {
 				elapsed := time.Since(retryStart)
