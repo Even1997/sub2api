@@ -108,6 +108,27 @@ func (r *chatBridgeBoundaryReader) Read(p []byte) (int, error) {
 	return r.Reader.Read(p)
 }
 
+// The Chat bridge keeps its role chunk private even with arrival timing enabled.
+// This preserves the ability to change accounts on a later capacity rejection.
+func TestStreamFirstResponseChatStagesRoleUntilContent(t *testing.T) {
+	setStreamFirstResponseForTest(t, true)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	body := io.MultiReader(strings.NewReader(chatBridgeCreated), &chatBridgeBoundaryReader{
+		beforeRead: func() { require.False(t, c.Writer.Written()); require.Empty(t, rec.Body.String()) },
+		Reader:     strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":2}}}\n\n"),
+	})
+	resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(body)}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	result, err := svc.handleChatStreamingResponse(resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, "test", "test", "test", time.Now().Add(-time.Second), 10)
+	require.NoError(t, err)
+	require.NotNil(t, result.FirstTokenMs)
+	require.GreaterOrEqual(t, *result.FirstTokenMs, 1000)
+	require.Contains(t, rec.Body.String(), "hello")
+	require.Equal(t, 1, strings.Count(rec.Body.String(), "\"role\":\"assistant\""))
+}
+
 func TestChatBridgeFirstTokenIgnoresMetadataAndEmptyCompletion(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, withText := range []bool{false, true} {

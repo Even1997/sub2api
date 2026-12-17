@@ -363,18 +363,18 @@ func TestOpenAIResponsesTTFTControlledEventClock(t *testing.T) {
 					account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 					var first *int
 					if path == "passthrough" {
-						r, e := svc.handleStreamingResponsePassthrough(ctx, response, c, account, origin, "synthetic", "synthetic")
+						r, e := svc.handleStreamingResponsePassthrough(ctx, response, c, account, origin.Add(-20*time.Millisecond), "synthetic", "synthetic")
 						require.NoError(t, e)
 						require.NotNil(t, r)
 						first = r.firstTokenMs
 					} else {
-						r, e := svc.handleStreamingResponse(ctx, response, c, account, origin, "synthetic", "synthetic")
+						r, e := svc.handleStreamingResponse(ctx, response, c, account, origin.Add(-20*time.Millisecond), "synthetic", "synthetic")
 						require.NoError(t, e)
 						require.NotNil(t, r)
 						first = r.firstTokenMs
 					}
 					require.NotNil(t, first)
-					require.Equal(t, 100, *first, "later content and completion must not overwrite first token; next request starts fresh")
+					require.Equal(t, 20, *first, "record response arrival independently of the semantic and visible events below")
 					require.Equal(t, 900*time.Millisecond, time.Since(origin), "completion remains independent of first token")
 					collector.Finish(200, false)
 					collector.WhenFinished(func(s requesttiming.Snapshot) {

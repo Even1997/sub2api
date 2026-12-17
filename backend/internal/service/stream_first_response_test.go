@@ -308,7 +308,7 @@ func TestStreamFirstResponseRawChatEmptyDoesNotSucceed(t *testing.T) {
 
 func TestStreamFirstResponseProtocolConversionsFlushMetadata(t *testing.T) {
 	setStreamFirstResponseForTest(t, true)
-	for _, protocol := range []string{"openai-chat", "openai-messages", "gemini-messages", "gemini-chat", "antigravity-chat", "antigravity-responses"} {
+	for _, protocol := range []string{"openai-messages", "gemini-messages", "gemini-chat", "antigravity-chat", "antigravity-responses"} {
 		t.Run(protocol, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -357,12 +357,6 @@ func TestStreamFirstResponseProtocolConversionsFlushMetadata(t *testing.T) {
 				gemini := &GeminiMessagesCompatService{}
 				antigravity := &AntigravityGatewayService{settingService: &SettingService{cfg: &config.Config{}}}
 				switch protocol {
-				case "openai-chat":
-					r, err := openai.handleChatStreamingResponse(resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, "test", "test", "test", start, 10)
-					streamErr = err
-					if r != nil {
-						firstTokenMs = r.FirstTokenMs
-					}
 				case "openai-messages":
 					r, err := openai.handleAnthropicStreamingResponse(resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, "test", "test", "test", start)
 					streamErr = err

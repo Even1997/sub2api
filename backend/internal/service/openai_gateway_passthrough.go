@@ -2266,7 +2266,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	mappedModel string,
 	imageBillingModel string,
 	reasoningEfforts ...string,
-) (*openaiStreamingResultPassthrough, error) {
+) (streamResult *openaiStreamingResultPassthrough, streamErr error) {
+	defer func() {
+		var failover *UpstreamFailoverError
+		if streamResult != nil && errors.As(streamErr, &failover) {
+			streamResult.firstTokenMs = nil
+		}
+	}()
 	ctx = bindOpenAI429ResponseObservation(ctx, resp, c)
 	earlyPluginEvents := s.openAIPluginSSEEarlyEvents(resp, account)
 	pluginEarlyCommitted := false
@@ -2686,8 +2692,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 			if earlyPluginEvents && !forceFlushFailedEvent {
 				lineStartsClientOutput = len(metricPayload) > 0 && openAIStreamDataStartsClientOutput(string(metricPayload), metricType)
 			}
-			lineStartsClientOutput = lineStartsClientOutput || (commitFirstResponse && !clientOutputStarted && isStreamFirstResponse(trimmedData, eventType))
-			if lineStartsClientOutput {
+			// Flushing response.created in first-response mode does not
+			// establish semantic progress or make an empty terminal valid.
+			startsFirstResponse := commitFirstResponse && !clientOutputStarted && isStreamFirstResponse(trimmedData, eventType)
+			if lineStartsClientOutput || startsFirstResponse {
 				documentScanner.firstOutputDeadline = time.Time{}
 				stopKeepalive()
 			}
@@ -2695,7 +2703,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				semanticOutputSeen = true
 				budgetProgressPending = true
 			}
-			lineStartsClientOutput = lineStartsClientOutput || (commitFirstResponse && !clientOutputStarted && isStreamFirstResponse(trimmedData, eventType))
+			lineStartsClientOutput = lineStartsClientOutput || startsFirstResponse
 			// OpenAI Responses streams that terminate with an empty
 			// response.completed (no output, no usage, no error, nothing sent
 			// to the client) are silent upstream refusals: fail over instead of

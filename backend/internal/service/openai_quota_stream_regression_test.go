@@ -31,15 +31,25 @@ func TestOpenAIQuotaFirstEventPreservesOutputBoundary(t *testing.T) {
 					svc := &OpenAIGatewayService{cfg: &config.Config{}}
 					account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 					var err error
+					var first *int
 					if passthrough {
-						_, err = svc.handleStreamingResponsePassthrough(c.Request.Context(), resp, c, account, time.Now(), "test", "test")
+						result, e := svc.handleStreamingResponsePassthrough(c.Request.Context(), resp, c, account, time.Now(), "test", "test")
+						err = e
+						if result != nil {
+							first = result.firstTokenMs
+						}
 					} else {
-						_, err = svc.handleStreamingResponse(c.Request.Context(), resp, c, account, time.Now(), "test", "test")
+						result, e := svc.handleStreamingResponse(c.Request.Context(), resp, c, account, time.Now(), "test", "test")
+						err = e
+						if result != nil {
+							first = result.firstTokenMs
+						}
 					}
 					var failure *UpstreamFailoverError
 					want := prefix == "" || prefix == ": ping\n\n" || (!enabled && strings.Contains(prefix, "response.created"))
 					require.Equal(t, want, errors.As(err, &failure), "%v", err)
 					if want {
+						require.Nil(t, first, "quota rejection must not provide a timing sample for this attempt")
 						require.True(t, failure.IsAccountQuotaExhausted())
 						require.False(t, failure.RetryableOnSameAccount)
 						require.False(t, failure.RequestRejected, "no new encrypted-history replay permission")

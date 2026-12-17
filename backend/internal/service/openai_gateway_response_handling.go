@@ -54,7 +54,13 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	return s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, mappedModel, "")
 }
 
-func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel, reasoningEffort string) (*openaiStreamingResult, error) {
+func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel, reasoningEffort string) (streamResult *openaiStreamingResult, streamErr error) {
+	defer func() {
+		var failover *UpstreamFailoverError
+		if streamResult != nil && errors.As(streamErr, &failover) {
+			streamResult.firstTokenMs = nil
+		}
+	}()
 	ctx = requesttiming.ResponseContext(ctx, resp)
 	ctx = bindOpenAI429ResponseObservation(ctx, resp, c)
 	observer := upstreamResponseModelObserverFromContext(c)
@@ -865,13 +871,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if needModelReplace {
 				line = s.replaceModelInSSELine(line, mappedModel, originalModel)
 			}
-			startsSemanticOutput := openAIStreamDataStartsClientOutput(data, eventType)
-			startsClientOutput := forceFlushFailedEvent || startsSemanticOutput
+			startsClientOutput := forceFlushFailedEvent || openAIStreamDataStartsClientOutput(data, eventType)
 			startsFirstResponse := firstResponseEnabled && !clientOutputStarted && isStreamFirstResponse(data, eventType)
 			startsClientOutput = startsClientOutput || startsFirstResponse
 			startsVisibleOutput := openAIStreamDataStartsVisibleOutput(data, eventType)
-			requesttiming.Output(ctx, startsSemanticOutput, startsVisibleOutput, "")
-			startsTTFTOutput := openAIStreamDataStartsTTFT(data, eventType, forceFlushFailedEvent, ttftMode)
 			metricPayload, metricType := metricEvent.observeLine("data: " + data)
 			if earlyPluginEvents && !forceFlushFailedEvent {
 				// A partial multiline JSON value is not structural output. Wait
@@ -880,7 +883,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			deliveryObservation.data(metricPayload, metricType)
 			pluginMetadataEvent.data(metricPayload, metricType)
-			startsSemanticOutput = openAIStreamDataStartsSemanticTTFT(string(metricPayload), metricType)
+			startsSemanticOutput := openAIStreamDataStartsSemanticTTFT(string(metricPayload), metricType)
+			startsTTFTOutput := startsVisibleOutput
 			if firstResponseEnabled {
 				startsTTFTOutput = startsFirstResponse
 			} else if ttftMode != OpenAITTFTModeVisible {
