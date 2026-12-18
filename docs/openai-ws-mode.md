@@ -70,7 +70,7 @@ v2 模式路由的解析优先级：分类型模式字符串 → 分类型布尔
 | WebSocket 未发送轮次续接 `turn_recovery` | 同窗改指令时核对完整历史。切窗时断开旧指针，新任务只可补上紧邻上一轮已成功交付的整批调用 | 要求同一原生 `ctx_pool` 连接、用户、Key、组、会话、模型、账号配置和授权 |
 | WebSocket 首轮历史恢复 `history_recovery` | 来源证明确实缺失且整批无冲突时，可保留有明确任务的已配对结果。已完成的单查询搜索、可识别的 agent 消息转成未核验的历史文本 | 还需 `gateway.openai_ws.client_history_recovery_enabled`。不可读的密文可能丢失。未完成、冲突、待定或不支持的历史仍拒绝。历史文本不能授予新的工具证明 |
 
-三个开关只面向明确会话的普通 Codex OAuth，均须启用 409 加密历史省略。两项 WS 恢复还要求 WS v2 模式路由与 `store=false`，排除节点归属模式。混合可调度池、Excel BPS、SIWC、Prism、托管或影子账号、插件和协议桥接保留原有处理。`http_ready`、`pool_ready` 和 `history_ready` 只表示当前节点的配置前提。调度账号、审核、上下文、权限、计费资格与存储可用性仍在请求时检查。
+三个开关只面向明确会话的普通 Codex OAuth，均须启用 409 加密历史省略。两项 WS 恢复还要求 WS v2 模式路由与 `store=false`，排除节点归属模式。混合可调度池、Excel BPS、SIWC、Prism、托管或影子账号、仅支持 HTTP 的插件和协议桥接保留原有处理。插件转发的普通 HTTP 请求不参与 HTTP 续接。支持原生 WS 的 Desktop 插件可在满足上述条件时使用 WS 续接。`http_ready`、`pool_ready` 和 `history_ready` 只表示当前节点的配置前提。调度账号、审核、上下文、权限、计费资格与存储可用性仍在请求时检查。
 
 HTTP 仅对明确缺少原调用的 `function_call_output` 和 `custom_tool_call_output` 尝试恢复。要求通过原生 HTTP 链路交付过完整批次，单批最多 64 个不同调用。独立的 SSE 转 WS 加速、WS 转 HTTP 桥接和兼容路由不会生成这种 HTTP 交付记录。原有的完整调用、合法别名和 `item_reference` 仍按原协议处理。已交付的整批调用使用现有 Redis 交付记录，额外保留单向摘要，不新增工具参数或结果正文存储。
 
@@ -149,6 +149,12 @@ go test -tags unit,unsentdelta,historyshapes -count=1 -v -run '^TestOpenAIWS(Rea
 - Excel BPS 已开启且没有配置 `openai_excel_bps_models` 模型范围（all-models 模式）。
 - 账号 `status=error`、`schedulable=false`，或没有可用并发槽位。
 
+### Codex Desktop 插件的 WS 传输
+
+网关默认关闭 `plugins.codex_desktop_native_ws`。使用受信任且已启用的 `even.sub2api.codex-desktop-transport` 0.2.0 时，设置 `PLUGINS_CODEX_DESKTOP_NATIVE_WS=true` 并重启网关。开启 v2 模式路由，在普通 OAuth 账号上显式启用 WS v2 并选择 `ctx_pool`。HTTP 流式加速还需单独开启 `openai_oauth_ws_sse_acceleration`，客户端仍使用 SSE。
+
+插件通过标准 TLS 建立上游连接并校验证书，网关负责校验 WS 握手、管理连接池、工具防重和计费。旧插件或关闭网关开关时沿用 HTTP 桥接。加速请求仅在允许的握手失败或本地发送前超限时回退到插件 HTTP。收到 401、403、429 或请求可能已发送时，不会自动回退重放。
+
 ### HTTP 流式 WS 加速额外不生效
 
 该项只适用于普通 OAuth 账号，且要求：
@@ -157,7 +163,7 @@ go test -tags unit,unsentdelta,historyshapes -count=1 -v -run '^TestOpenAIWS(Rea
 - 请求没有 `previous_response_id`（只覆盖首轮）；
 - 不是非流式、`/responses/compact` 或 Messages 兼容桥接；
 - 自动透传关闭（`IsOpenAIPassthroughEnabled()==false`）；
-- 没有插件把该 OAuth 账号路由到自己的传输链；
+- 账号未绑定出站插件，或已通过上述 Desktop 插件的原生 WS 能力协商。
 - 账号不是影子账号、Agent Identity、Personal Access Token 或 BPS 协议账号。
 
 这些条件只影响“HTTP 流式 WS 加速”，不一定会关闭客户端 WS ingress；WS ingress 的可用性按账号类型、全局开关和上游能力判断。
