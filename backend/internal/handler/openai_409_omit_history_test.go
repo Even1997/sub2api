@@ -298,9 +298,9 @@ func TestOpenAI409ReplayMetadataHTTP(t *testing.T) {
 					n := len(bodies)
 					mu.Unlock()
 					if n > 1 {
-						rule := gjson.GetBytes(body, "input.5")
-						valid := !rule.Get("id").Exists() && !rule.Get("status").Exists() && rule.Get("type").String() == "message" &&
-							!rule.Get("encrypted_content").Exists() &&
+						// Ciphertext-only reasoning must not turn into a placeholder reply.
+						valid := gjson.GetBytes(body, "input.#").Int() == 5 &&
+							!strings.Contains(string(body), "fixture-reasoning-823") &&
 							!gjson.GetBytes(body, "input.1.id").Exists() && !gjson.GetBytes(body, "input.1.call_id").Exists() &&
 							gjson.GetBytes(body, "input.1.sequence").Raw == "9007199254740993" &&
 							strings.Contains(string(body), "Historical encrypted content omitted") &&

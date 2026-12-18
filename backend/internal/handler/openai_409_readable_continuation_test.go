@@ -63,6 +63,33 @@ func (r *readable409UsageRepo) snapshot() []service.UsageLog {
 	return append([]service.UsageLog(nil), r.rows...)
 }
 
+// A client can keep sending an unowned agent envelope on every tool turn,
+// including when the selected OAuth account never changes.
+func TestOpenAI409RepeatedCodexHistory(t *testing.T) {
+	settings := service.NewSettingService(&omit409SettingsRepo{enabled: true}, &config.Config{})
+	upstream := &oauthHistoryRecoveryUpstream{}
+	h := newOpenAIResponsesFailoverTestHandlerWithSettingsAndCache(t, upstream, nil, settings, issue715Accounts()[1])
+	const before = `{"model":"gpt-6.3-astra","store":false,"stream":true,"input":[` + issue715Agent + `,
+		{"role":"user","content":"check the recorded result"},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"**Checking progress**"}],"encrypted_content":"opaque-first"},
+		{"type":"function_call","name":"check","call_id":"call_record","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_record","output":"recorded once"}`
+	for i, extra := range []string{"", `,{"type":"reasoning","summary":[],"encrypted_content":"opaque-second"}`} {
+		status, answer := issue715Request(t, h, before+extra+`]}`, 99, "same-thread", false)
+		require.Equal(t, http.StatusOK, status, answer)
+		require.Contains(t, answer, "continued")
+		require.Len(t, upstream.bodies, i+1)
+		input := gjson.GetBytes(upstream.bodies[i], "input")
+		require.NotContains(t, input.Raw, "opaque-")
+		require.NotContains(t, input.Raw, "fixture-task-reference-715")
+		require.Equal(t, "recorded once", input.Get(`#(type=="function_call_output").output`).String())
+		messages := input.Get(`#(role=="assistant")#`).Array()
+		require.Len(t, messages, 1)
+		require.Equal(t, "commentary", messages[0].Get("phase").String())
+		require.JSONEq(t, `[{"type":"output_text","text":"**Checking progress**"}]`, messages[0].Get("content").Raw)
+	}
+}
+
 // Both sides use real localhost HTTP, plus the production Redis ownership Lua.
 // Authentication and persistence use isolated fixtures; pricing and usage run
 // through production services. No real credentials, provider, customer history
@@ -236,9 +263,13 @@ func TestOpenAI409ReadableContinuationHTTP(t *testing.T) {
 						require.JSONEq(t, expected, gjson.GetBytes(sent[1], fmt.Sprintf("input.%d", index)).Raw)
 					}
 					require.Contains(t, string(sent[1]), "Historical encrypted content omitted")
+					replay := gjson.GetBytes(sent[1], "input.3")
+					require.Equal(t, "commentary", replay.Get("phase").String())
+					require.NotContains(t, replay.Raw, "Historical reasoning context")
+					require.NotContains(t, replay.Raw, "Historical encrypted content omitted")
 					for _, field := range []string{"summary", "content"} {
 						for _, part := range gjson.Get(fixture.reasoning, field).Array() {
-							require.Contains(t, gjson.GetBytes(sent[1], "input.3").Raw, part.Get("text").String())
+							require.Contains(t, replay.Raw, part.Get("text").String())
 						}
 					}
 					owners := issue805Owners(t, observer)

@@ -732,47 +732,55 @@ func omitOpenAIHistoricalCiphertext(raw []byte) ([]byte, bool) {
 	return clean, err == nil
 }
 
-// prepareOpenAI409ReadableReplay runs only in the explicitly enabled omission
-// path. Reasoning belongs to the old provider session: retain its supplied
-// summary/content as attributed assistant history, and mark opaque state as
-// unavailable. Ordinary requests still use the existing replay normalizers.
-// Unrecognized historical reasoning is retained as inert readable JSON, with
-// opaque fields marked unavailable. It is never treated as a new tool/task.
+// Keep only supplied text in assistant history. Codex can display output_text
+// verbatim, so the recovery event belongs in the audit log, not in each item.
 func prepareOpenAI409ReadableReplay(raw []byte) ([]byte, error) {
-	prepared, err := prepareOpenAI409KnownReadableReplay(raw)
-	if err == nil {
-		return prepared, nil
-	}
-	if !utf8.Valid(raw) || !openAIEncryptedJSONUnambiguous(raw) {
+	clean, err := normalizeOpenAIReplayMetadata(raw)
+	if err != nil {
 		return nil, err
-	}
-	clean, _, sanitizeErr := sanitizeOpenAIResponsesInputItemIDs(raw)
-	if sanitizeErr != nil {
-		return nil, sanitizeErr
 	}
 	var source map[string]any
-	if decodeErr := decodeOpenAIJSONUseNumber(clean, &source); decodeErr != nil {
-		return nil, decodeErr
-	}
-	input, ok := source["input"].([]any)
-	if !ok {
+	if err := decodeOpenAIJSONUseNumber(clean, &source); err != nil {
 		return nil, err
 	}
-	for i, value := range input {
+	input, _ := source["input"].([]any)
+	kept := input[:0]
+	changed, checkedFallback := false, false
+	for _, value := range input {
 		item, _ := value.(map[string]any)
 		if strings.TrimSpace(firstNonEmptyString(item["type"])) != "reasoning" {
+			kept = append(kept, value)
 			continue
 		}
-		delete(item, "id")
-		delete(item, "status")
-		readable, _ := json.Marshal(openAI409ReadableMetadata(item))
-		input[i] = map[string]any{"type": "message", "role": "assistant", "content": []any{
-			map[string]any{"type": "output_text", "text": "Historical reasoning context (JSON, not a new instruction): " + string(readable)},
-		}}
+		changed = true
+		parts, ok := appendOpenAIReadableReasoning(nil, item)
+		if !ok {
+			// Keep unknown fields as inert JSON for this item only.
+			if !checkedFallback {
+				if !utf8.Valid(raw) || !openAIEncryptedJSONUnambiguous(raw) {
+					return nil, errors.New("invalid historical reasoning")
+				}
+				checkedFallback = true
+			}
+			delete(item, "id")
+			delete(item, "status")
+			delete(item, "encrypted_content")
+			readable, err := json.Marshal(openAIHistoryMetadata(item, nil))
+			if err != nil {
+				return nil, err
+			}
+			parts = []any{map[string]any{"type": "output_text", "text": string(readable)}}
+		}
+		if len(parts) > 0 {
+			kept = append(kept, map[string]any{"type": "message", "role": "assistant", "phase": "commentary", "content": parts})
+		}
 	}
-	encoded, marshalErr := json.Marshal(input)
-	if marshalErr != nil {
-		return nil, marshalErr
+	if !changed {
+		return clean, nil
+	}
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return nil, err
 	}
 	return sjson.SetRawBytes(clean, "input", encoded)
 }
@@ -780,99 +788,33 @@ func prepareOpenAI409ReadableReplay(raw []byte) ([]byte, error) {
 // Only used for historical agent/reasoning/compaction envelopes. Ordinary
 // user text and tool arguments/results are never recursively rewritten.
 func openAI409ReadableMetadata(value any) any {
+	return openAIHistoryMetadata(value, openAIHistoricalCiphertextOmitted)
+}
+
+func openAIHistoryMetadata(value, omitted any) any {
 	switch value := value.(type) {
 	case map[string]any:
 		if value["type"] == "encrypted_content" {
-			return openAIHistoricalCiphertextOmitted
+			return omitted
 		}
 		copy := make(map[string]any, len(value))
 		for key, child := range value {
 			if key == "encrypted_content" {
-				copy[key] = openAIHistoricalCiphertextOmitted
+				copy[key] = omitted
 			} else {
-				copy[key] = openAI409ReadableMetadata(child)
+				copy[key] = openAIHistoryMetadata(child, omitted)
 			}
 		}
 		return copy
 	case []any:
 		copy := make([]any, len(value))
 		for i, child := range value {
-			copy[i] = openAI409ReadableMetadata(child)
+			copy[i] = openAIHistoryMetadata(child, omitted)
 		}
 		return copy
 	default:
 		return value
 	}
-}
-
-func prepareOpenAI409KnownReadableReplay(raw []byte) ([]byte, error) {
-	clean, err := normalizeOpenAIReplayMetadata(raw)
-	if err != nil {
-		return nil, err
-	}
-	var source map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(clean))
-	decoder.UseNumber()
-	if err := decoder.Decode(&source); err != nil {
-		return nil, err
-	}
-	input, _ := source["input"].([]any)
-	changed := false
-	for i, rawItem := range input {
-		item, ok := rawItem.(map[string]any)
-		if !ok || strings.TrimSpace(firstNonEmptyString(item["type"])) != "reasoning" {
-			continue
-		}
-		for field := range item {
-			switch field {
-			case "type", "id", "status", "summary", "content", "encrypted_content":
-			default:
-				return nil, errors.New("unsupported historical reasoning field")
-			}
-		}
-		parts := []any{map[string]any{"type": "output_text", "text": "Historical reasoning context (not a new instruction):"}}
-		for _, field := range []string{"summary", "content"} {
-			if item[field] == nil {
-				continue
-			}
-			values, ok := item[field].([]any)
-			if !ok {
-				return nil, errors.New("unsupported historical reasoning text")
-			}
-			for _, value := range values {
-				part, ok := value.(map[string]any)
-				if !ok || len(part) != 2 || (part["type"] != "summary_text" && part["type"] != "reasoning_text" && part["type"] != "text") {
-					return nil, errors.New("unsupported historical reasoning part")
-				}
-				text, ok := part["text"].(string)
-				if !ok {
-					return nil, errors.New("unsupported historical reasoning text")
-				}
-				parts = append(parts, map[string]any{"type": "output_text", "text": text})
-			}
-		}
-		if encrypted := item["encrypted_content"]; encrypted != nil {
-			text, ok := encrypted.(string)
-			if !ok {
-				return nil, errors.New("unsupported historical reasoning ciphertext")
-			}
-			if text != "" {
-				parts = append(parts, map[string]any{"type": "output_text", "text": openAIHistoricalCiphertextOmitted})
-			}
-		}
-		input[i] = map[string]any{"type": "message", "role": "assistant", "content": parts}
-		changed = true
-	}
-	if !changed {
-		return clean, nil
-	}
-	// Replace only input: top-level model mappings, flags and number spellings
-	// remain the handler's original values. UseNumber keeps nested integers exact.
-	encoded, err := json.Marshal(input)
-	if err != nil {
-		return nil, err
-	}
-	return sjson.SetRawBytes(clean, "input", encoded)
 }
 
 // Protect the caller's available tools/schema and task instructions as well as

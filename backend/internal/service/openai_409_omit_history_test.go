@@ -155,7 +155,7 @@ func TestOpenAI409ReplayInputTamperingStillFails(t *testing.T) {
 			case "reasoning_removed":
 				clean, err = sjson.DeleteBytes(clean, "input.1")
 			case "visible_reasoning_removed":
-				clean, err = sjson.DeleteBytes(clean, "input.1.content.1")
+				clean, err = sjson.DeleteBytes(clean, "input.1.content.0")
 			case "order":
 				items := gjson.GetBytes(clean, "input").Array()
 				clean, err = sjson.SetRawBytes(clean, "input.2", []byte(items[3].Raw))
@@ -187,6 +187,38 @@ func TestOpenAI409ReplayInputTamperingStillFails(t *testing.T) {
 	}
 }
 
+func TestOpenAI409ReasoningReplayDoesNotNarrateOmissions(t *testing.T) {
+	const body = `{"store":false,"input":[
+		{"role":"user","content":"check the result"},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"**Checking progress**"}],"encrypted_content":"opaque-a"},
+		{"type":"function_call","name":"check","call_id":"call_a","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_a","output":"already completed"},
+		{"type":"reasoning","summary":[],"encrypted_content":"opaque-b"},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"**Reviewing result**"}],"content":[{"type":"reasoning_text","text":"Result recorded."}],"encrypted_content":"opaque-c"},
+		{"type":"agent_message","content":"keep this handoff","encrypted_content":"opaque-d"},
+		{"role":"user","content":"continue"}
+	]}`
+	clean, err := prepareOpenAI409ReadableReplay([]byte(body))
+	require.NoError(t, err)
+	items := gjson.GetBytes(clean, "input").Array()
+	require.Len(t, items, 7)
+	require.JSONEq(t, `[{"type":"output_text","text":"**Checking progress**"}]`, items[1].Get("content").Raw)
+	require.JSONEq(t, `[{"type":"output_text","text":"**Reviewing result**"},{"type":"output_text","text":"Result recorded."}]`, items[4].Get("content").Raw)
+	for _, i := range []int{1, 4} {
+		require.Equal(t, "assistant", items[i].Get("role").String())
+		require.Equal(t, "commentary", items[i].Get("phase").String())
+		require.False(t, items[i].Get("encrypted_content").Exists())
+	}
+	for _, i := range []int{0, 2, 3} {
+		require.JSONEq(t, gjson.Get(body, "input").Array()[i].Raw, items[i].Raw)
+	}
+	shadow := openAIReadableShadowCandidate([]byte(body))
+	require.NotNil(t, shadow)
+	require.Equal(t, "assistant", gjson.GetBytes(shadow.Input, "5.role").String())
+	require.Contains(t, string(shadow.Input), "keep this handoff")
+	require.Equal(t, "continue", gjson.GetBytes(shadow.Input, "6.content").String())
+}
+
 func TestOpenAI409ReplayPreservesOrdinaryAndStoredReasoning(t *testing.T) {
 	for _, store := range []string{"true", "false"} {
 		svc := &OpenAIGatewayService{cfg: &config.Config{}, settingService: NewSettingService(&codexPolicyMigrationRepoStub{values: map[string]string{SettingKeyOpenAI409OmitEncryptedHistoryEnabled: "true"}}, nil)}
@@ -199,8 +231,9 @@ func TestOpenAI409ReplayPreservesOrdinaryAndStoredReasoning(t *testing.T) {
 		require.True(t, changed)
 		require.False(t, gjson.GetBytes(clean, "input.1.id").Exists(), "old provider reasoning IDs cannot migrate")
 		require.NotContains(t, string(clean), "reasoning-cipher")
-		require.Equal(t, "readable reasoning", gjson.GetBytes(clean, "input.2.content.1.text").String())
-		require.Equal(t, "assistant", gjson.GetBytes(clean, "input.2.role").String())
+		require.Equal(t, "readable reasoning", gjson.GetBytes(clean, "input.1.content.0.text").String())
+		require.Equal(t, "assistant", gjson.GetBytes(clean, "input.1.role").String())
+		require.Equal(t, "continue", gjson.GetBytes(clean, "input.2.content").String())
 		// Both destructive production normalizers must now leave input intact.
 		normalized, _, err := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(clean, false)
 		require.NoError(t, err)
@@ -212,22 +245,25 @@ func TestOpenAI409ReplayPreservesOrdinaryAndStoredReasoning(t *testing.T) {
 
 func TestOpenAI409ReadableReasoningRetainsUnknownShapesAsText(t *testing.T) {
 	for _, reasoning := range []string{
-		`{"type":"reasoning","content":"unrecognized text shape"}`,
 		`{"type":"reasoning","summary":[{"type":"summary_text","text":"visible","extra":"must not lose"}]}`,
 		`{"type":"reasoning","content":[{"type":"image","url":"fixture"}]}`,
-		`{"type":"reasoning","encrypted_content":{"opaque":"unknown"}}`,
 		`{"type":"reasoning","future_field":"must not lose"}`,
 	} {
 		clean, err := prepareOpenAI409ReadableReplay([]byte(`{"input":[` + reasoning + `]}`))
 		require.NoError(t, err)
 		require.Equal(t, "message", gjson.GetBytes(clean, "input.0.type").String())
-		require.Contains(t, gjson.GetBytes(clean, "input.0.content.0.text").String(), "Historical reasoning context")
+		require.JSONEq(t, reasoning, gjson.GetBytes(clean, "input.0.content.0.text").String())
 	}
-	clean, err := prepareOpenAI409ReadableReplay([]byte(`{"input":[{"type":"reasoning","content":{"text":"available finding","encrypted_content":"OLD_UNPORTABLE"},"sequence":9007199254740993}]}`))
+	clean, err := prepareOpenAI409ReadableReplay([]byte(`{"input":[
+		{"type":"reasoning","content":{"text":"available finding","encrypted_content":"OLD_UNPORTABLE"},"sequence":9007199254740993},
+		{"type":"reasoning","encrypted_content":{"opaque":"OLD_UNPORTABLE"}},
+		{"type":"reasoning","content":"readable text","encrypted_content":"OLD_UNPORTABLE"}]}`))
 	require.NoError(t, err)
 	require.Contains(t, string(clean), "available finding")
 	require.Contains(t, string(clean), "9007199254740993")
 	require.NotContains(t, string(clean), "OLD_UNPORTABLE")
+	require.NotContains(t, string(clean), openAIHistoricalCiphertextOmitted)
+	require.Equal(t, "readable text", gjson.GetBytes(clean, "input.1.content.0.text").String())
 }
 
 func TestOpenAI409RebuildRechecksOriginalDeliveryBeforeSend(t *testing.T) {

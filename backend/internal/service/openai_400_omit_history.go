@@ -131,6 +131,14 @@ func openAI400CurrentTaskReadable(item map[string]any) bool {
 // text in ordinary history, with an explicit loss marker; unknown shapes stop
 // recovery rather than silently dropping readable fields or attachments.
 func omitOpenAI400Reasoning(item map[string]any) (map[string]any, bool) {
+	parts, ok := appendOpenAIReadableReasoning([]any{map[string]any{"type": "output_text", "text": openAIHistoricalCiphertextOmitted}}, item)
+	if !ok {
+		return nil, false
+	}
+	return map[string]any{"type": "message", "role": "assistant", "content": parts}, true
+}
+
+func appendOpenAIReadableReasoning(parts []any, item map[string]any) ([]any, bool) {
 	for key := range item {
 		switch key {
 		case "type", "id", "status", "encrypted_content", "summary", "content":
@@ -138,7 +146,6 @@ func omitOpenAI400Reasoning(item map[string]any) (map[string]any, bool) {
 			return nil, false
 		}
 	}
-	parts := []any{map[string]any{"type": "output_text", "text": openAIHistoricalCiphertextOmitted}}
 	for _, field := range []string{"summary", "content"} {
 		value := item[field]
 		if value == nil {
@@ -165,5 +172,5 @@ func omitOpenAI400Reasoning(item map[string]any) (map[string]any, bool) {
 			parts = append(parts, map[string]any{"type": "output_text", "text": text})
 		}
 	}
-	return map[string]any{"type": "message", "role": "assistant", "content": parts}, true
+	return parts, true
 }

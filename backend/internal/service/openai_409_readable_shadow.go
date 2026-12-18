@@ -573,10 +573,6 @@ func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
 		clean = omitted
 	}
 	var err error
-	clean, err = prepareOpenAI409ReadableReplay(clean)
-	if err != nil {
-		return nil
-	}
 	// Ciphertext omission renders an agent envelope as a metadata-only user
 	// message. It is not a newer user task: retaining it as the last user in a
 	// shadow hides the preceding genuine intent when the snapshot is restored.
@@ -627,6 +623,12 @@ func openAIReadableShadowCandidate(body []byte) *openAIReadableShadow {
 				return nil
 			}
 		}
+	}
+	// Match agent envelopes by their original position before removing any
+	// ciphertext-only reasoning items.
+	clean, err = prepareOpenAI409ReadableReplay(clean)
+	if err != nil {
+		return nil
 	}
 	cleanView := parseRawJSONView(clean)
 	input := cleanView.Get("input")
