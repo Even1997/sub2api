@@ -89,3 +89,37 @@ func (c *gatewayCache) FinishOpenAIToolProvenance(ctx context.Context, scope, to
 }
 
 var _ service.OpenAIToolProvenanceCache = (*gatewayCache)(nil)
+
+// A long reported history may contain hundreds of results. Pipeline bounded
+// batches of GETs, distinguishing missing records from invalid Redis types.
+func (c *gatewayCache) GetOpenAIToolProvenanceBatch(ctx context.Context, scopes []string) (map[string]string, error) {
+	values := make(map[string]string, len(scopes))
+	for len(scopes) > 0 {
+		n := min(128, len(scopes))
+		batch := scopes[:n]
+		pipe := c.rdb.Pipeline()
+		cmds := make([]*redis.StringCmd, n)
+		for i, scope := range batch {
+			key, _, err := openAIToolProvenanceKeys(scope)
+			if err != nil {
+				return nil, err
+			}
+			cmds[i] = pipe.Get(ctx, key)
+		}
+		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+			return nil, err
+		}
+		for i, cmd := range cmds {
+			raw, err := cmd.Result()
+			if err != nil && !errors.Is(err, redis.Nil) {
+				return nil, err
+			}
+			if err == nil && raw == "" {
+				return nil, errors.New("empty tool proof record")
+			}
+			values[batch[i]] = raw
+		}
+		scopes = scopes[n:]
+	}
+	return values, nil
+}

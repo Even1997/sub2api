@@ -59,6 +59,12 @@ func newOpenAIWSPassthroughHandlerHarnessWithAudit(t *testing.T, upstreamURL str
 
 func newOpenAIWSPassthroughHandlerHarnessWithAuth(t *testing.T, upstreamURL string, clientHeaders http.Header, extraSettings map[string]string, gatewayCache service.GatewayCache, configureKey func(*service.APIKey), configureHandler func(*OpenAIGatewayHandler), authSetup func(*service.APIKey, *config.Config) *service.APIKeyService, configure ...func(*service.Account, *config.Config, *service.HTTPUpstream, *service.AccountRepository)) *openAIWSPassthroughHandlerHarness {
 	t.Helper()
+	return newOpenAIWSHarnessAt(t, "/openai/v1/responses", nil, upstreamURL, clientHeaders, extraSettings, gatewayCache, configureKey, configureHandler, authSetup, configure...)
+}
+
+// Use a registered production path for tests exercising WS-specific auth middleware.
+func newOpenAIWSHarnessAt(t *testing.T, endpoint string, moderationSvc *service.ContentModerationService, upstreamURL string, clientHeaders http.Header, extraSettings map[string]string, gatewayCache service.GatewayCache, configureKey func(*service.APIKey), configureHandler func(*OpenAIGatewayHandler), authSetup func(*service.APIKey, *config.Config) *service.APIKeyService, configure ...func(*service.Account, *config.Config, *service.HTTPUpstream, *service.AccountRepository)) *openAIWSPassthroughHandlerHarness {
+	t.Helper()
 	if gatewayCache == nil {
 		gatewayCache = testutil.NewRedisGatewayCache(t)
 	}
@@ -116,9 +122,12 @@ func newOpenAIWSPassthroughHandlerHarnessWithAuth(t *testing.T, upstreamURL stri
 	if accountRepo == nil {
 		accountRepo = &openAIWSUsageHandlerAccountRepoStub{account: account}
 	}
-	moderationSvc := service.NewContentModerationService(settingRepo, moderationRepo, nil, nil, nil, nil, nil, nil, accountRepo)
+	if moderationSvc == nil {
+		moderationSvc = service.NewContentModerationService(settingRepo, moderationRepo, nil, nil, nil, nil, nil, nil, accountRepo)
+	}
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 8)}
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billingCacheSvc.Stop)
 	gatewaySvc := service.NewOpenAIGatewayService(
 		accountRepo, usageRepo, nil, nil, nil, nil, gatewayCache, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), service.NewRateLimitService(accountRepo, nil, cfg, nil, nil), billingCacheSvc, httpUpstream, &service.DeferredService{},
@@ -181,11 +190,11 @@ func newOpenAIWSPassthroughHandlerHarnessWithAuth(t *testing.T, upstreamURL stri
 	if h.opsService != nil {
 		router.Use(middleware.RequestLogger(), OpsErrorLoggerMiddleware(h.opsService))
 	}
-	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
+	router.GET(endpoint, h.ResponsesWebSocket)
 	handlerServer := httptest.NewServer(router)
 	t.Cleanup(handlerServer.Close)
 
-	wsURL := "ws" + strings.TrimPrefix(handlerServer.URL, "http") + "/openai/v1/responses"
+	wsURL := "ws" + strings.TrimPrefix(handlerServer.URL, "http") + endpoint
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
 	clientConn, response, err := coderws.Dial(dialCtx, wsURL, &coderws.DialOptions{HTTPHeader: clientHeaders})
 	cancelDial()

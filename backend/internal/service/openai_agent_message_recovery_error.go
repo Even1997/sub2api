@@ -23,7 +23,9 @@ func (e *OpenAIAgentRecoveryError) ClientCode() string {
 }
 func (e *OpenAIAgentRecoveryError) HTTPStatus() int {
 	switch e.Reason {
-	case "readable_intent_missing", "readable_history_unsupported":
+	case "tool_pair_mismatch":
+		return http.StatusBadRequest
+	case "readable_intent_missing", "readable_history_unsupported", "tool_goal_required":
 		return http.StatusUnprocessableEntity
 	case "owner_rate_limited":
 		return http.StatusTooManyRequests
@@ -46,6 +48,14 @@ func (e *OpenAIAgentRecoveryError) ClientType() string {
 func (e *OpenAIAgentRecoveryError) ClientMessage() string {
 	var reason, action string
 	switch e.Reason {
+	case "tool_pair_mismatch":
+		return "Include the original tool calls and their existing results with matching call_id values. Do not run the tools again."
+	case "tool_goal_required":
+		return "Tool results received. Please include the current goal and the existing results. Do not run the tools again."
+	case "tool_already_submitted":
+		return "These results were already submitted or reserved. Check the previous response before continuing. Do not repeat the tool operation."
+	case "result_unknown":
+		return "The upstream may have received this request. Check the outcome before continuing. Do not repeat the tool operation."
 	case "readable_intent_missing":
 		return "The current request has no readable task or summary from which a new provider conversation can be built. The opaque contents are unavailable; no generation or tool was replayed."
 	case "readable_history_unsupported":

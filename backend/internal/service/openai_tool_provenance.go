@@ -41,13 +41,25 @@ type openAIToolProof struct {
 }
 
 type openAIToolObservation struct {
-	fingerprint string
-	complete    bool
+	kind, fingerprint string
+	complete          bool
 }
 
+// Only a fully checked batch can have the missing verdict. Diagnostic labels
+// are for operators and never confer permission to omit a proof.
+type openAIToolProofStatus uint8
+
+const (
+	openAIToolProofUnchecked openAIToolProofStatus = iota
+	openAIToolProofRejected
+	openAIToolProofMissing
+	openAIToolProofVerified
+)
+
 type openAIToolProofSnapshot struct {
-	raw   string
-	proof openAIToolProof
+	missing bool
+	raw     string
+	proof   openAIToolProof
 }
 
 type openAIToolLocalRecord struct {
@@ -223,6 +235,12 @@ func (s *OpenAIGatewayService) localToolEpoch(key, token string, finish, complet
 func (s *OpenAIGatewayService) toolInputAnchors(ctx context.Context, r *openAIAgentRecoveryRequest) (map[string]openAIToolAnchor, bool) {
 	anchors := make(map[string]openAIToolAnchor)
 	for source := r; source != nil; source = source.omittedSource {
+		if r.historyRepair != nil && source == r.omittedSource && source.toolProofStatus == openAIToolProofMissing {
+			// The original opaque records remain send-time fences only. The
+			// new root cannot issue proofs on their behalf. Its own newly
+			// delivered calls can still have socket-local evidence.
+			break
+		}
 		for _, key := range source.keys {
 			binding, ok := source.completedOwners[key]
 			if !ok {
@@ -324,6 +342,13 @@ func (d *openAIAgentRecoveryDelivery) observeToolsValidated(root, outputRes, ite
 	hasItemObj := nested && itemRes.IsObject()
 	hasOutputArr := outputRes.IsArray()
 	if terminal {
+		if d.httpNative {
+			response := root
+			if nested {
+				response = root.Get("response")
+			}
+			d.httpResponse = strings.Clone(response.Get("id").Str)
+		}
 		d.toolTerminal = true
 		hasItems := hasItemObj
 		if !hasItems && hasOutputArr {
@@ -357,11 +382,18 @@ func (d *openAIAgentRecoveryDelivery) observeToolsValidated(root, outputRes, ite
 			storeCtx, cancel = context.WithTimeout(d.ctx, 3*time.Second)
 		}
 		id := item.Get("call_id")
-		if id.Type != gjson.String || id.String() == "" || len(d.tools) >= 64 {
+		if id.Type != gjson.String || id.String() == "" {
 			d.toolInvalid = true
 			return
 		}
 		key := r.toolKey(id.String())
+		// A streaming done event and the terminal response can both
+		// describe the same call. Limit distinct IDs, not observations.
+		old, exists := d.tools[key]
+		if !exists && len(d.tools) >= 64 {
+			d.toolInvalid = true
+			return
+		}
 		if seen[key] {
 			d.toolInvalid = true
 		}
@@ -369,7 +401,6 @@ func (d *openAIAgentRecoveryDelivery) observeToolsValidated(root, outputRes, ite
 		if terminal && d.toolFinal != nil {
 			d.toolFinal[key] = true
 		}
-		old, exists := d.tools[key]
 		if !exists {
 			if d.service.toolProofReserve(storeCtx, key, d.pending) != nil {
 				d.toolInvalid = true
@@ -388,7 +419,7 @@ func (d *openAIAgentRecoveryDelivery) observeToolsValidated(root, outputRes, ite
 			d.toolInvalid = true
 		}
 		if complete {
-			old = openAIToolObservation{fingerprint: fingerprint, complete: valid}
+			old = openAIToolObservation{kind: kind, fingerprint: fingerprint, complete: valid}
 		}
 		d.tools[key] = old
 	}
@@ -424,18 +455,40 @@ func (d *openAIAgentRecoveryDelivery) finishTools(ctx context.Context, completed
 		anchor.Epoch = "ready:" + d.pending
 		anchors[hex.EncodeToString(key[:])] = anchor
 	}
-	valid := completed && d.toolTerminal && !d.toolInvalid && d.toolAnchorsValid && d.service.checkToolAnchors(ctx, anchors) == nil
+	// An anchorless call has no transferable proof. Keep a one-way receipt
+	// under the same pending CAS so a late writer, eviction or failed commit
+	// revokes even a same-socket repair. Other readers must reject it.
+	anchorless := len(anchors) == 0 && len(d.keys) == 0 && len(d.request.outputs) == 0 && d.request.shadowObservation == nil
+	local := d.wsToolReceipts != nil && anchorless
+	valid := completed && d.toolTerminal && !d.toolInvalid && d.toolAnchorsValid
+	var receipt string
+	if valid && d.httpNative && anchorless {
+		receipt = d.httpReceipt(ctx)
+	}
+	valid = valid && (local || receipt != "" || d.service.checkToolAnchors(ctx, anchors) == nil)
 	if d.request.shadowObservation != nil && d.service.checkOpenAIReadableShadowObservation(ctx, d.request.shadowObservation) != nil {
 		valid = false
 	}
 	for key, call := range d.tools {
-		proof := openAIToolProof{Version: 1, Call: call.fingerprint, Producer: encodeOpenAIAgentRecoveryBinding(d.binding), Delivery: openAIToolHash(d.pending), Anchors: anchors}
-		if shadow := d.request.shadowObservation; shadow != nil {
-			proof.ShadowPrincipal, proof.ShadowTask = shadow.principal, shadow.task
-			proof.ShadowDigest, proof.ShadowEpoch = openAIToolHash(shadow.raw), shadow.epoch
+		var record string
+		if receipt != "" {
+			record = receipt
+		} else if local {
+			record = "local:" + openAIToolHash([]string{d.pending, key, call.fingerprint})
+		} else {
+			proof := openAIToolProof{Version: 1, Call: call.fingerprint, Producer: encodeOpenAIAgentRecoveryBinding(d.binding), Delivery: openAIToolHash(d.pending), Anchors: anchors}
+			if shadow := d.request.shadowObservation; shadow != nil {
+				proof.ShadowPrincipal, proof.ShadowTask = shadow.principal, shadow.task
+				proof.ShadowDigest, proof.ShadowEpoch = openAIToolHash(shadow.raw), shadow.epoch
+			}
+			raw, _ := json.Marshal(proof)
+			record = string(raw)
 		}
-		raw, _ := json.Marshal(proof)
-		d.service.toolProofFinish(ctx, key, d.pending, string(raw), valid && call.complete && (d.toolFinal == nil || d.toolFinal[key]) && len(raw) <= OpenAIToolProvenanceMaxBytes)
+		ok := valid && call.complete && (d.toolFinal == nil || d.toolFinal[key]) && len(record) <= OpenAIToolProvenanceMaxBytes
+		d.service.toolProofFinish(ctx, key, d.pending, record, ok)
+		if ok && d.wsToolReceipts != nil {
+			d.wsToolReceipts[key] = record
+		}
 	}
 }
 
@@ -467,12 +520,33 @@ func (s *OpenAIGatewayService) checkToolProof(ctx context.Context, proof openAIT
 	return nil
 }
 
+type openAIToolBatchReader interface {
+	GetOpenAIToolProvenanceBatch(context.Context, []string) (map[string]string, error)
+}
+
 func (s *OpenAIGatewayService) verifyOpenAIToolInputs(ctx context.Context, r *openAIAgentRecoveryRequest, body []byte) error {
+	r.toolProofStatus = openAIToolProofRejected
+	// A reconnect may bring the original calls as well as the results.
+	// Check prior submissions before projecting or verifying that history.
+	if wsContinuity(ctx).turn && r.toolResult {
+		if err := s.checkReplayedResults(ctx, r, body); err != nil {
+			return err
+		}
+	}
 	if _, reason := inspectOpenAIWSCompletedTools(body); reason != "" {
 		return openAIRecoveryDiagnosticError("owner_conflict", reason, r)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	policy := wsContinuity(ctx)
+	allowMissing := policy.history && policy.initial == r && r.delivery == nil && !r.omittedHistory &&
+		r.owner == nil && !r.conflict && !r.mixedOwners && r.lookupErr == nil && r.shadowObservation == nil &&
+		len(r.known) == 0 && !gjson.GetBytes(body, "previous_response_id").Exists() && openAIWSContinuityFrame(body)
+	missing := false
+	refuse := func(reason string) error {
+		r.diagnostics.proofFailure = reason
+		return openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_unknown", r)
+	}
 	available := make(map[string]bool)
 	for _, key := range r.keys {
 		available[hex.EncodeToString(key[:])] = true
@@ -480,23 +554,45 @@ func (s *OpenAIGatewayService) verifyOpenAIToolInputs(ctx context.Context, r *op
 	for key := range r.shadowFences {
 		available[key] = true
 	}
-	for _, item := range gjson.GetBytes(body, "input").Array() {
+	items := gjson.GetBytes(body, "input").Array()
+	var batch map[string]string
+	if reader, ok := s.cache.(openAIToolBatchReader); ok && allowMissing {
+		var keys []string
+		for _, item := range items {
+			if kind := item.Get("type").Str; kind == "function_call" || kind == "custom_tool_call" {
+				keys = append(keys, r.toolKey(item.Get("call_id").Str))
+			}
+		}
+		var err error
+		batch, err = reader.GetOpenAIToolProvenanceBatch(ctx, keys)
+		if err != nil {
+			r.diagnostics.proofFailure = "store_unavailable"
+			return openAIRecoveryDiagnosticError("store_unavailable", "tool_provenance_unavailable", r)
+		}
+	}
+	for _, item := range items {
 		kind := item.Get("type").String()
 		if kind != "function_call" && kind != "custom_tool_call" {
 			continue
 		}
 		fingerprint, ok := openAIToolFingerprint(item)
 		if !ok || r.userID <= 0 {
-			return openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_unknown", r)
+			return refuse("invalid_call")
 		}
 		key := r.toolKey(item.Get("call_id").String())
-		raw, err := s.toolProofGet(ctx, key)
+		raw, found := batch[key]
+		var err error
+		if !found {
+			raw, err = s.toolProofGet(ctx, key)
+		}
+		pending := false
 		for err == nil && strings.HasPrefix(raw, "pending:") {
+			pending = true
 			timer := time.NewTimer(5 * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_unknown", r)
+				return refuse("pending_timeout")
 			case <-timer.C:
 			}
 			raw, err = s.toolProofGet(ctx, key)
@@ -504,22 +600,50 @@ func (s *OpenAIGatewayService) verifyOpenAIToolInputs(ctx context.Context, r *op
 			// same ownership refusal whether the timer or GET sees the deadline.
 			// An independent backend timeout/error remains a store failure.
 			if ctx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
-				return openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_unknown", r)
+				return refuse("pending_timeout")
 			}
 		}
 		if err != nil {
+			r.diagnostics.proofFailure = "store_unavailable"
 			return openAIRecoveryDiagnosticError("store_unavailable", "tool_provenance_unavailable", r)
 		}
+		if raw == "" {
+			if pending {
+				return refuse("pending_lost")
+			}
+			if !allowMissing {
+				return refuse("missing")
+			}
+			// Inspect the entire batch. A later conflict must veto the
+			// projection even if the first call has already expired.
+			if r.toolProofs == nil {
+				r.toolProofs = make(map[string]openAIToolProofSnapshot)
+			}
+			r.toolProofs[key] = openAIToolProofSnapshot{missing: true}
+			missing = true
+			continue
+		}
+		if strings.HasPrefix(raw, "local:") {
+			return refuse("socket_only")
+		}
+		if raw == "failed" || raw == "conflict" {
+			return refuse("delivery_conflict")
+		}
 		var proof openAIToolProof
-		if len(raw) > OpenAIToolProvenanceMaxBytes || json.Unmarshal([]byte(raw), &proof) != nil || proof.Call != fingerprint {
-			return openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_unknown", r)
+		if len(raw) > OpenAIToolProvenanceMaxBytes || json.Unmarshal([]byte(raw), &proof) != nil {
+			return refuse("invalid_record")
+		}
+		if proof.Call != fingerprint {
+			return refuse("fingerprint_mismatch")
 		}
 		for anchor := range proof.Anchors {
 			if !available[anchor] {
+				r.diagnostics.proofFailure = "task_changed"
 				return openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_task_changed", r)
 			}
 		}
 		if err := s.checkToolProof(ctx, proof); err != nil {
+			r.diagnostics.proofFailure = "anchor_changed"
 			return withOpenAIRecoveryDiagnostics(err, r, "tool_provenance_changed")
 		}
 		if r.toolProofs == nil {
@@ -527,19 +651,43 @@ func (s *OpenAIGatewayService) verifyOpenAIToolInputs(ctx context.Context, r *op
 		}
 		r.toolProofs[key] = openAIToolProofSnapshot{raw: raw, proof: proof}
 	}
+	if missing {
+		r.toolProofStatus = openAIToolProofMissing
+		return refuse("missing")
+	}
+	r.toolProofStatus = openAIToolProofVerified
 	return nil
 }
 
 func (s *OpenAIGatewayService) recheckOpenAIToolProofs(ctx context.Context, r *openAIAgentRecoveryRequest) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	var batch map[string]string
+	if reader, ok := s.cache.(openAIToolBatchReader); ok && r.historyRepair != nil {
+		keys := make([]string, 0, len(r.toolProofs))
+		for key := range r.toolProofs {
+			keys = append(keys, key)
+		}
+		var err error
+		batch, err = reader.GetOpenAIToolProvenanceBatch(ctx, keys)
+		if err != nil {
+			return openAIRecoveryDiagnosticError("store_unavailable", "tool_provenance_unavailable", r)
+		}
+	}
 	for key, snapshot := range r.toolProofs {
-		raw, err := s.toolProofGet(ctx, key)
+		raw, found := batch[key]
+		var err error
+		if !found {
+			raw, err = s.toolProofGet(ctx, key)
+		}
 		if err != nil {
 			return openAIRecoveryDiagnosticError("store_unavailable", "tool_provenance_unavailable", r)
 		}
 		if raw != snapshot.raw {
 			return openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_changed", r)
+		}
+		if snapshot.missing && r.historyRepair != nil && raw == "" {
+			continue // The projected history remains unverified and inert.
 		}
 		if err := s.checkToolProof(ctx, snapshot.proof); err != nil {
 			return withOpenAIRecoveryDiagnostics(err, r, "tool_provenance_changed")

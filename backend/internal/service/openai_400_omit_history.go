@@ -38,7 +38,7 @@ func (s *OpenAIGatewayService) prepareOpenAI400HistoryRecovery(ctx context.Conte
 		(c.Request != nil && c.Request.Context().Err() != nil) || openAIStreamClientOutputStarted(c, false) {
 		return refuse("canceled_or_output_started")
 	}
-	if d.Applied || attempts >= 3 {
+	if d.Applied || attempts >= 3 || (r != nil && r.httpRepair != nil) {
 		return refuse("retry_exhausted")
 	}
 	if s == nil || !s.settingService.IsOpenAI400OmitEncryptedHistoryEnabled(ctx) {

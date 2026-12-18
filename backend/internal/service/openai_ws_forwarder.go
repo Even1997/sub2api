@@ -283,6 +283,9 @@ type OpenAIWSIngressHooks struct {
 	// Codex image bridge injection) read the latest revalidation instead of the
 	// previous turn's holder value. Optional; nil keeps the previous behavior.
 	BeforePayloadParse func(turn int, raw []byte, effectiveModel string) error
+	// CheckRecoveredTurn rechecks the expanded payload without acquiring
+	// another slot, changing client identity or counting a new logical turn.
+	CheckRecoveredTurn func(turn int, payload []byte, originalModel string) error
 	// MapRequestModel resolves the current turn's client model to the model
 	// that must be written into the upstream response.create frame.
 	MapRequestModel func(turn int, originalModel string) (string, error)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,6 +70,9 @@ type openAIWSAgentRecovery struct {
 	pendingTools                     map[string]openAIWSDeliveredTool
 	localHistory                     openAIWSLocalHistory
 	historyReserved                  int64
+	continuity, responsePublished    bool
+	turnRepair                       *openAIWSTurnRepair
+	pointerDrop, repairFailure       string
 }
 
 func newOpenAIWSAgentRecovery(s *OpenAIGatewayService, ctx context.Context, c *gin.Context) *openAIWSAgentRecovery {
@@ -127,6 +131,8 @@ func (r *openAIWSAgentRecovery) prepareReadable(account *Account, source []byte)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.readable = nil
+	r.turnRepair = nil
+	r.pointerDrop, r.repairFailure = "", ""
 	r.bridgeSource = nil
 	r.protected = nil
 	initial := openAIAgentRecoveryFromContext(r.ctx)
@@ -186,7 +192,7 @@ func (r *openAIWSAgentRecovery) prepareReadable(account *Account, source []byte)
 	}
 	snapshot := *openAIAgentRecoveryFromContext(ctx)
 	snapshot.delivery, snapshot.outputs = nil, nil
-	if snapshot.shadowObservation != nil {
+	if snapshot.shadowObservation != nil || snapshot.historyRepair != nil {
 		r.c.Request = r.c.Request.WithContext(WithRecoveredContextPrivacy(r.c.Request.Context()))
 	}
 	ctx = context.WithValue(ctx, openAIAgentRecoveryContextKey{}, &snapshot)
@@ -264,6 +270,7 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 	}
 	r.itemDone = nil
 	r.pendingTools = nil
+	r.responsePublished = false
 	if req.GetBody != nil {
 		// HTTP builders can still normalize the prepared body. Validate the
 		// built request's bytes, rather than replacing them with the earlier
@@ -354,8 +361,29 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 	if (r.request.owner != nil || r.request.preservesHistory()) && r.request.disallowLearning {
 		return openAIAgentRecoveryError("route_changed")
 	}
+	if r.continuity && r.turnRepair == nil && r.request.toolResult && mode == "ctx_pool" &&
+		r.service.continuityRoute(account, model) {
+		if err := r.service.checkReplayedResults(ctx, r.request, source); err != nil {
+			return err
+		}
+	}
 	previous := gjson.GetBytes(source, "previous_response_id").String()
 	projected := false
+	r.request.diagnostics.pointerDrop = r.pointerDrop
+	r.request.diagnostics.historyFailure = r.repairFailure
+	if r.request.historyRepair != nil && (mode != "ctx_pool" || !r.service.continuityRoute(account, model) ||
+		!r.service.continuityStillAllowed(ctx, r.request, true) || model != r.request.model ||
+		gjson.GetBytes(payload, "model").Str != normalizeOpenAIModelForUpstream(account, account.GetMappedModel(model)) ||
+		r.request.keyID != getAPIKeyIDFromContext(r.c) || r.request.groupID != getOpenAIGroupIDFromContext(r.c) ||
+		r.request.userID != openAIReadableRecoveryUser(r.c, r.request.keyID)) {
+		return openAIAgentRecoveryError("route_changed")
+	}
+	if r.turnRepair != nil {
+		if err := r.verifyTurnRepair(ctx, account, source, payload, req, mode); err != nil {
+			return err
+		}
+		projected = true
+	}
 	if proof, ok := req.Context().Value(openAIWSPlaintextProjectionKey{}).(*openAIWSPlaintextProjection); ok {
 		if proof == nil || mode != "http_bridge" || !openAIWSPlaintextBridgeAccount(account) || proof.accountID != account.ID ||
 			proof.anchor.response == "" || proof.anchor != r.completedBridge || proof.anchor != openAIWSBridgeAnchor(r.request, account, previous) ||
@@ -430,8 +458,22 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 	if err != nil {
 		return err
 	}
+	if err := r.claimRepair(ctx, payload); err != nil {
+		finish(false)
+		return err
+	}
 	r.finish = finish
-	r.stageLocalHistory(source)
+	if r.continuity && mode == "ctx_pool" && r.request.delivery != nil && wsContinuity(ctx).matches(r.request) {
+		r.request.delivery.wsToolReceipts = make(map[string]string)
+	}
+	if r.turnRepair != nil {
+		// Stage the verified root, never the pointer-bearing delta. A future
+		// continuation must not resurrect a previous window's history.
+		r.stageLocalHistory(payload)
+		r.turnRepair = nil
+	} else {
+		r.stageLocalHistory(source)
+	}
 	if r.request.owner != nil || len(r.request.items) > 0 || r.request.omittedHistory ||
 		(r.service.settingService != nil && r.service.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx)) {
 		// In automatic continuation mode, even a plaintext initial generation
@@ -491,6 +533,9 @@ func (r *openAIWSAgentRecovery) write(payload []byte, write func() error) error 
 			r.localHistory = openAIWSLocalHistory{diagnostic: "output_limit"}
 			r.accountLocalHistory()
 		} else {
+			if r.continuity {
+				r.localHistory.output.trackStream(event, payload)
+			}
 			r.localHistory.output.AddEvent(event, payload)
 			r.accountLocalHistory()
 		}
@@ -536,6 +581,7 @@ func (r *openAIWSAgentRecovery) write(payload []byte, write func() error) error 
 			cancel()
 		}
 		r.finish(completed)
+		r.responsePublished = completed && responseID != ""
 		if completed {
 			r.completedResponse, r.completedAccount, r.completedModel = responseID, request.delivery.binding.accountID, request.model
 			r.completedBridge = openAIWSBridgeResponseAnchor{response: responseID, model: request.model, session: request.session,
@@ -586,6 +632,10 @@ func (r *openAIWSAgentRecovery) write(payload []byte, write func() error) error 
 			for _, item := range request.outputs {
 				r.known[request.itemKey(item)] = true
 			}
+		}
+		if request.historyRepair != nil || request.diagnostics.pointerDrop != "" {
+			logger.FromContext(ctx).Info("openai.ws_continuity", zap.String("repair_outcome", "terminal"),
+				zap.Bool("delivered", completed), zap.Int("delivered_tools", len(r.pendingTools)))
 		}
 		r.commitLocalHistory(completed)
 		r.finish = nil
@@ -661,6 +711,9 @@ type openAIWSLocalHistory struct {
 	diagnostic   string // Fixed enum only; never retains caller content.
 	inputFailure string // Fixed reason for an unsupported source item.
 	outputBytes  int
+	outputStart  int
+	window       string
+	wire         [32]byte
 	tools        json.RawMessage
 	committed    []json.RawMessage
 	pending      []json.RawMessage
@@ -757,6 +810,13 @@ func (r *openAIWSAgentRecovery) stageLocalHistory(source []byte) {
 	if previous == "" {
 		r.localHistory.tools = nil
 	}
+	if r.continuity {
+		if window := openAIWSPayloadCodexWindowID(source); window != "" {
+			r.localHistory.window = window
+		} else if r.completedResponse == "" {
+			r.localHistory.window = openAIWSInitialWindow(r.c)
+		}
+	}
 	// Tools retain the socket's declarations. Instructions apply only to the
 	// current frame, including when omitted, and must never enter this history.
 	if value := gjson.GetBytes(source, "tools"); value.Exists() {
@@ -789,6 +849,11 @@ func (r *openAIWSAgentRecovery) commitLocalHistory(completed bool) {
 		}
 		return
 	}
+	if h.output.final == nil && len(h.output.pending) != 0 {
+		// Never replay a prefix that silently lost assistant output.
+		h.ready, h.committed, h.pending, h.diagnostic = false, nil, nil, "incomplete_output"
+		return
+	}
 	output := h.output.items
 	if h.output.final != nil {
 		output = h.output.final
@@ -818,6 +883,10 @@ func (r *openAIWSAgentRecovery) commitLocalHistory(completed bool) {
 	if ok {
 		h.diagnostic = "ready"
 		h.anchor = r.completedBridge
+		h.outputStart = len(h.pending)
+		if r.request != nil && r.request.delivery != nil {
+			h.wire = r.request.delivery.binding.wire
+		}
 	}
 	h.pending = nil
 	h.outputBytes = 0
@@ -867,6 +936,14 @@ func (r *openAIWSAgentRecovery) restoreUnsentHistory(err error) error {
 	if len(source) > openAIWSLocalHistoryLimit || previous.Type != gjson.String || strings.TrimSpace(previous.String()) == "" ||
 		strings.TrimSpace(h.anchor.response) == "" || previous.String() != h.anchor.response || gjson.GetBytes(source, "conversation").Exists() {
 		return err
+	}
+	// Admission can fail before the transport processes a window change.
+	// Never let the generic account-switch path splice in an old window.
+	if p := wsContinuity(r.ctx); r.continuity && (r.turnRepair != nil ||
+		(p.identity != CyberSessionExplicitBlockKey(h.anchor.key, r.c, source)) ||
+		(h.window != "" && openAIWSPayloadCodexWindowID(source) != "" && openAIWSPayloadCodexWindowID(source) != h.window)) {
+		reason = "continuity_boundary"
+		return openAIWSUnsentAgentTurn(openAIAgentRecoveryError("route_changed"), source, unsent.model, unsent.turn)
 	}
 	reason = "client_model"
 	if unsent.model != "" && unsent.model != h.clientModel {
@@ -1006,6 +1083,32 @@ func openAIWSHasOpaqueField(value gjson.Result, depth int) bool {
 type openAIWSLocalOutput struct {
 	items, final []json.RawMessage
 	seen         map[string]bool
+	pending      map[int64]bool
+}
+
+// A nonempty final output is authoritative. For an empty terminal, each
+// observed stream index still needs its own complete output_item.done.
+func (o *openAIWSLocalOutput) trackStream(event string, payload []byte) {
+	if event != "response.output_item.added" && event != "response.output_item.done" &&
+		event != "response.content_part.added" && !strings.HasSuffix(event, ".delta") {
+		return
+	}
+	index, err := strconv.ParseInt(gjson.GetBytes(payload, "output_index").Raw, 10, 64)
+	if event == "response.output_item.done" {
+		if err == nil && index >= 0 {
+			delete(o.pending, index)
+		}
+		return
+	}
+	if o.pending == nil {
+		o.pending = make(map[int64]bool)
+	}
+	// Match the socket's tool evidence bound. An ambiguous index or an
+	// excessive number of unfinished items requires an authoritative final.
+	if err != nil || index < 0 || (len(o.pending) >= 1024 && !o.pending[index]) {
+		index = -1
+	}
+	o.pending[index] = true
 }
 
 func (o *openAIWSLocalOutput) AddEvent(event string, payload []byte) {
@@ -1198,9 +1301,36 @@ func (s *OpenAIGatewayService) restartOpenAIWSClientReadableHistory(ctx context.
 	if keyID <= 0 || openAIReadableRecoveryUser(c, keyID) <= 0 || len(body) > openAIWSLocalHistoryLimit {
 		return ctx, body, false
 	}
-	items, valid := openAIWSPlainItems(body)
-	if !valid {
+	initial := openAIAgentRecoveryFromContext(ctx)
+	pilot := wsContinuity(ctx)
+	first := pilot.history && initial != nil && pilot.initial == initial
+	// A pending delivery, mismatched fingerprint, changed task or failed
+	// lookup may never be treated as an absent proof by the pilot.
+	if first && (initial.conflict || initial.lookupErr != nil || initial.toolProofStatus == openAIToolProofRejected) {
 		return ctx, body, false
+	}
+	items, failure := openAIWSReadableHistoryItems(body)
+	var repair *openAIWSHistoryRepair
+	if failure != "" {
+		if refusal.diagnostic != nil {
+			refusal.diagnostic.historyFailure = failure
+		}
+		if !first || initial.toolProofStatus != openAIToolProofMissing || initial.delivery != nil ||
+			initial.omittedHistory {
+			return ctx, body, false
+		}
+		items, failure = openAIWSReportedItems(body)
+		if failure != "" {
+			if refusal.diagnostic != nil {
+				refusal.diagnostic.historyFailure = failure
+				if failure == "task_missing" {
+					refusal.Reason = "tool_goal_required"
+					refusal.diagnostic.subreason = "task_missing"
+				}
+			}
+			return ctx, body, false
+		}
+		repair = &openAIWSHistoryRepair{source: openAIAgentRecoveryInputDigest(body)}
 	}
 	clean, err := setOpenAIWSPayloadInputSequence(body, items, true)
 	if err != nil || !openAI409HasReadableIntent(clean) {
@@ -1232,6 +1362,11 @@ func (s *OpenAIGatewayService) restartOpenAIWSClientReadableHistory(ctx context.
 	r := openAIAgentRecoveryFromContext(next)
 	r.omittedHistory = true
 	r.omittedSource = nil
+	if repair != nil {
+		r.historyRepair = repair
+		r.omittedSource, r.toolProofs = initial, initial.toolProofs
+		next = WithRecoveredContextPrivacy(next)
+	}
 	r.inputDigest = openAIAgentRecoveryInputDigest(clean)
 	r.replayControlsDigest = openAI409ControlsDigest(clean)
 	r.controlFingerprints = openAI409FingerprintControls(clean)

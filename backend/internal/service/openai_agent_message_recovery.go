@@ -50,6 +50,9 @@ type openAIAgentRecoveryState struct {
 }
 
 type openAIAgentRecoveryRequest struct {
+	httpRepair           *openAIHTTPRepair
+	historyRepair        *openAIWSHistoryRepair
+	toolProofStatus      openAIToolProofStatus
 	preferNativeAgent    bool // metadata alone is a preference, not a transport requirement
 	omitted400History    bool // one authorized, same-route HTTP 400 history replacement
 	retry400Route        *openAIAgentRecoveryBinding
@@ -186,6 +189,23 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 	if s == nil || keyID <= 0 || sessionHash == "" || model == "" {
 		return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 	}
+	if scope, ok := ctx.Value(openAIHTTPContinuityKey{}).(openAIHTTPContinuity); ok && scope.repair != nil {
+		// Keep the producer bound during ordinary scheduling, and freeze the
+		// audited input before any account-specific projection.
+		repair := scope.repair
+		request.httpRepair = repair
+		request.disableOwnerBinding = false
+		request.owner = &repair.owner
+		request.omittedHistory = true
+		request.replayControlsDigest = repair.controls
+		request.controlFingerprints = openAI409FingerprintControls(body)
+		if request.disallowLearning || request.previousResponseID != "" || request.shadowObservation != nil ||
+			repair.principal != request.toolKey(CyberSessionExplicitBlockKey(keyID, c, body)) ||
+			repair.input != openAIAgentRecoveryInputDigest(body) || repair.controls != openAI409ControlsDigest(body) {
+			request.lookupErr = openAIAgentRecoveryError("wire_changed")
+			return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
+		}
+	}
 	if hasAgentMessageHint && (!utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body)) {
 		request.conflict = true
 		request.diagnostics.subreason = "input_invalid"
@@ -292,6 +312,9 @@ func (r *openAIAgentRecoveryRequest) hasCompletedMixedOwners() bool {
 }
 
 func (r *openAIAgentRecoveryRequest) completedOwnerUnchanged(key [32]byte, actual openAIAgentRecoveryBinding, found bool) bool {
+	if r.toolProofStatus == openAIToolProofMissing {
+		return !found
+	}
 	if !r.requireCompletedOwners {
 		return true
 	}
@@ -847,8 +870,20 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 	if err := s.checkOpenAIAgentRecoveryRecords(ctx, request, binding); err != nil {
 		return noop, err
 	}
-	s.prepareOpenAIReadableShadow(ctx, request, body)
+	// A text projection contains client-reported tool data. It must not
+	// become a new readable shadow under an opaque response.
+	if request.httpRepair == nil {
+		s.prepareOpenAIReadableShadow(ctx, request, body)
+	}
 	delivery := newOpenAIAgentRecoveryDelivery(s, ctx, request, binding)
+	if request.httpRepair != nil {
+		if err := s.claimHTTPRepair(ctx, request, account, body); err != nil {
+			return noop, err
+		}
+	}
+	if _, ok := ctx.Value(openAIHTTPContinuityKey{}).(openAIHTTPContinuity); ok {
+		delivery.httpNative = s.ordinaryCodexOAuth(account, request.model) && gjson.GetBytes(body, "store").Type == gjson.False
+	}
 	request.delivery = delivery
 	return func(completed bool) {
 		delivery.finish(completed && ctx.Err() == nil)
@@ -1085,6 +1120,9 @@ func OpenAIAgentRecoveryNoReplay(ctx context.Context) bool {
 }
 
 func OpenAIAgentToolResultCanFailover(ctx context.Context, failure *UpstreamFailoverError) bool {
+	if r := openAIAgentRecoveryFromContext(ctx); r != nil && r.httpRepair != nil {
+		return false
+	}
 	if OpenAIAgentOmittedHistory(ctx) {
 		return ctx.Err() == nil && failure != nil && failure.recoveryQuotaRejected && failure.IsAccountQuotaExhausted()
 	}
@@ -1099,7 +1137,7 @@ func OpenAIAgentToolResultCanFailover(ctx context.Context, failure *UpstreamFail
 // a stream error nor a WS fallback can mint permission to replay readable work.
 func openAI409QuotaFailoverSafe(ctx context.Context, c *gin.Context, failure *UpstreamFailoverError, attempts int, transport OpenAIUpstreamTransport) bool {
 	r := openAIAgentRecoveryFromContext(ctx)
-	if r == nil || !r.omittedHistory || r.omitted400History || r.disallowLearning || ctx.Err() != nil ||
+	if r == nil || !r.omittedHistory || r.httpRepair != nil || r.omitted400History || r.disallowLearning || ctx.Err() != nil ||
 		attempts != 1 || transport != OpenAIUpstreamTransportHTTPSSE || failure == nil || !failure.RequestRejected ||
 		!failure.IsAccountQuotaExhausted() || openAIStreamClientOutputStarted(c, false) || OpenAIHeaderWaitDisconnected(c) {
 		return false

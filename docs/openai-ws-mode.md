@@ -56,6 +56,37 @@ v2 模式路由的解析优先级：分类型模式字符串 → 分类型布尔
 | 透传 | `passthrough` | 直接把客户端 WS 会话转发到上游 |
 | HTTP 桥接 | `http_bridge` | WS ingress 转 HTTP 上游，下游仍按 WS 返回 |
 
+### Codex 工具续接试点
+
+后台进入网关转发设置，单独保存试点。三个开关默认关闭，分组 ID 和 API Key ID 要同时命中。只填数字 ID，勿填密钥。设置保存在 `openai_ws_continuity`，管理员可用 `GET` 和 `PUT /api/v1/admin/settings/openai-ws-continuity` 查询和整体替换。下例为关闭状态。
+
+```json
+{"http_recovery":false,"turn_recovery":false,"history_recovery":false,"group_ids":[],"api_key_ids":[]}
+```
+
+| 开关 | 允许的恢复 | 依赖和边界 |
+| --- | --- | --- |
+| HTTP / SSE 工具续接 `http_recovery` | 原生 `POST /v1/responses` 的 JSON 和 SSE 共用。调用已在试点期间成功交付，后续请求缺原调用且整批结果完整、当前目标明确时，原账号以未核验的历史文本接收结果。原有完整历史优先保留 | 不要求开启 WS。依赖共享 Redis 和 409 加密历史省略。仅支持无状态请求，实际上游 `store=false`。不根据旧 ID 拼接任意任务 |
+| WebSocket 未发送轮次续接 `turn_recovery` | 同窗改指令时核对完整历史。切窗时断开旧指针，新任务只可补上紧邻上一轮已成功交付的整批调用 | 要求同一原生 `ctx_pool` 连接、用户、Key、组、会话、模型、账号配置和授权 |
+| WebSocket 首轮历史恢复 `history_recovery` | 来源证明确实缺失且整批无冲突时，可保留有明确任务的已配对结果。已完成的单查询搜索、可识别的 agent 消息转成未核验的历史文本 | 还需 `gateway.openai_ws.client_history_recovery_enabled`。不可读的密文可能丢失。未完成、冲突、待定或不支持的历史仍拒绝。历史文本不能授予新的工具证明 |
+
+三个开关只面向明确会话的普通 Codex OAuth，均须启用 409 加密历史省略。两项 WS 恢复还要求 WS v2 模式路由与 `store=false`，排除节点归属模式。混合可调度池、Excel BPS、SIWC、Prism、托管或影子账号、插件和协议桥接保留原有处理。`http_ready`、`pool_ready` 和 `history_ready` 只表示当前节点的配置前提。调度账号、审核、上下文、权限、计费资格与存储可用性仍在请求时检查。
+
+HTTP 仅对明确缺少原调用的 `function_call_output` 和 `custom_tool_call_output` 尝试恢复。要求通过原生 HTTP 链路交付过完整批次，单批最多 64 个不同调用。独立的 SSE 转 WS 加速、WS 转 HTTP 桥接和兼容路由不会生成这种 HTTP 交付记录。原有的完整调用、合法别名和 `item_reference` 仍按原协议处理。已交付的整批调用使用现有 Redis 交付记录，额外保留单向摘要，不新增工具参数或结果正文存储。
+
+仅在用户、Key、分组、会话、线程身份、模型、整批调用 ID 和种类、原账号及凭据均可核验时发送。提供 `previous_response_id` 时还需匹配本批交付响应及共享归属，移除指针后用当前目标续接，不向 OAuth 上游直接发送该指针。目标可以放在工具结果前后的一条用户消息里，只有结果时也可以放在本轮 `instructions` 里。缺少目标、只有“继续”或只有通用身份提示时，请补充目标并附已有结果。此时未消耗提交记录。目标识别采用文本规则，无法验证业务语义或客户端提供的结果是否真实。
+
+- 新范围对新 HTTP 请求和新 WS 连接生效，其他节点的入口缓存最长 15 秒。恢复发送前重新读取开关和分组范围，再用 Redis 原子复核凭据和占用提交记录。停用时关闭相应开关并保存，已发送的请求等待终态。不要清空归属、交付或防重记录。
+- 观察 `openai.http_continuity`、`openai.ws_continuity` 的 `admitted`，结合终态和用量核对交付。获准发送不代表用户已收到成功结果。诊断记录不含工具正文。
+- `encrypted_agent_recovery_tool_pair_mismatch` 表示无法核对完整调用与结果，请保留原调用和已有结果。`encrypted_agent_recovery_tool_goal_required` 表示需要当前目标。`encrypted_agent_recovery_result_unknown` 或 `encrypted_agent_recovery_tool_already_submitted` 表示需核对原响应，避免重复执行。
+- 共享防重摘要保留 30 分钟。它能阻止同一批修复并发提交，无法保证外部工具全局仅执行一次。WS 上游明确返回 `previous_response_not_found` 时结束当轮，释放旧连接，允许客户端提交完整的新请求。
+- 在 `backend` 下将独立 Redis 8 可执行文件放到 PATH 首位。测试会启动独立进程，无需提供现有 Redis 地址。运行以下两条命令，确认没有跳过依赖 Redis 的测试。第一条覆盖 HTTP 和 WS 的新分支，第二条复核旧的历史和未发送轮次。生产开关和发布需另外安排。
+
+```sh
+go test -tags unit -race -count=3 -v -run '^TestOpenAI(HTTP|WS)Continuity' ./internal/handler ./internal/service ./internal/handler/admin
+go test -tags unit,unsentdelta,historyshapes -count=1 -v -run '^TestOpenAIWS(ReadableHistoryShapeTakeover|ClientHistory|LossyHistory|UnsentDelta|HistoryReadable|HistoryUnsafe)' ./internal/handler ./internal/service
+```
+
 ## 四种模式
 
 ### `ctx_pool`（上下文池）

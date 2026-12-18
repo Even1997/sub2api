@@ -1605,6 +1605,30 @@ export async function updateStreamTimeoutSettings(
   return data;
 }
 
+export interface OpenAIWSContinuitySettings {
+  http_recovery: boolean;
+  turn_recovery: boolean;
+  history_recovery: boolean;
+  group_ids: number[];
+  api_key_ids: number[];
+}
+
+export interface OpenAIWSContinuityStatus extends OpenAIWSContinuitySettings {
+  http_ready: boolean;
+  pool_ready: boolean;
+  history_ready: boolean;
+}
+
+export async function getOpenAIWSContinuity(): Promise<OpenAIWSContinuityStatus> {
+  const { data } = await apiClient.get<OpenAIWSContinuityStatus>("/admin/settings/openai-ws-continuity");
+  return data;
+}
+
+export async function updateOpenAIWSContinuity(settings: OpenAIWSContinuitySettings): Promise<OpenAIWSContinuityStatus> {
+  const { data } = await apiClient.put<OpenAIWSContinuityStatus>("/admin/settings/openai-ws-continuity", settings);
+  return data;
+}
+
 // ==================== OpenAI Response Header Timeout ====================
 
 export interface OpenAIResponseHeaderTimeoutSettings {
@@ -1846,6 +1870,8 @@ export const settingsAPI = {
   updatePanelRateLimitSettings,
   getStreamTimeoutSettings,
   updateStreamTimeoutSettings,
+  getOpenAIWSContinuity,
+  updateOpenAIWSContinuity,
   getOpenAIResponseHeaderTimeoutSettings,
   updateOpenAIResponseHeaderTimeoutSettings,
   getAccountPerformanceSettings,

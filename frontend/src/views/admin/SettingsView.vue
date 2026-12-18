@@ -5739,6 +5739,7 @@
                 v-model="form.openai_409_omit_encrypted_history_enabled"
                 :user-id="authStore.user?.id"
               />
+              <OpenAIWSContinuitySettings />
               <EncryptedHistory400Settings
                 v-model="form.openai_400_omit_encrypted_history_enabled"
                 :user-id="authStore.user?.id"
@@ -9888,6 +9889,7 @@
 <script setup lang="ts">
 import ModelPlazaCurrencySettings from '@/components/settings/ModelPlazaCurrencySettings.vue'
 import { defaultPlazaCurrencySettings } from '@/utils/plazaCurrency'
+import OpenAIWSContinuitySettings from "@/components/settings/OpenAIWSContinuitySettings.vue";
 import EncryptedHistory409Settings from "@/components/settings/EncryptedHistory409Settings.vue";
 import EncryptedHistory400Settings from "@/components/settings/EncryptedHistory400Settings.vue";
 import { excelBPSImageLimits } from "@/utils/excelBPSImageLimits";

@@ -32,6 +32,11 @@ type OpenAIAgentRecoveryEpochCache interface {
 }
 
 type openAIAgentRecoveryDelivery struct {
+	httpNative   bool
+	httpResponse string
+	// Set only by a native WS manager. Expected values survive for one
+	// delivery, never for the entire conversation.
+	wsToolReceipts                                           map[string]string
 	toolFinal                                                map[string]bool
 	service                                                  *OpenAIGatewayService
 	ctx                                                      context.Context

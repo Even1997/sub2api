@@ -1,0 +1,1047 @@
+//go:build unit
+
+package handler
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
+	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	coderws "github.com/coder/websocket"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+const (
+	continuityBoth   = `{"turn_recovery":true,"history_recovery":true,"group_ids":[4301],"api_key_ids":[1851]}`
+	continuityGoal   = `{"role":"user","content":"Check the project status: task 472"}`
+	continuityCall   = `{"type":"function_call","call_id":"call_once","name":"lookup","arguments":"{\"project\":9007199254740993}","status":"completed"}`
+	continuityOutput = `{"type":"function_call_output","call_id":"call_once","output":"lookup marker 937"}`
+	continuityAnswer = `{"role":"assistant","content":"previous answer"}`
+)
+
+// All cases use the same disabled legacy moderation policy. Its constructor
+// starts long-lived workers and a 100k-entry queue. Keep one per test binary,
+// while prompt audit, identities, account stores and billing stay per socket.
+var continuityModeration = sync.OnceValue(func() *service.ContentModerationService {
+	settings := &contentModerationHandlerSettingRepo{values: map[string]string{service.SettingKeyRiskControlEnabled: "true"}}
+	return service.NewContentModerationService(settings, &contentModerationHandlerTestRepo{}, nil, nil, nil, nil, nil, nil)
+})
+
+type continuitySocket struct {
+	*openAIWSPassthroughHandlerHarness
+	mu       sync.Mutex
+	frames   []string
+	accounts *readableWSAccounts
+}
+
+func newContinuitySocket(t *testing.T, client *redis.Client, policy string, respond func(int) []string) *continuitySocket {
+	t.Helper()
+	return newContinuitySocketWithChecks(t, client, policy, respond, continuityChecks{})
+}
+
+type continuityChecks struct {
+	metadata, window string
+	limit            int
+	keys             *wsRevalidationKeyRepoStub
+	prompt           *recoveredWSAuditPrompt
+}
+
+func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy string, respond func(int) []string, checks continuityChecks) *continuitySocket {
+	t.Helper()
+	socket := &continuitySocket{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		conn, err := coderws.Accept(w, req, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		conn.SetReadLimit(16 << 20)
+		for {
+			_, frame, err := conn.Read(req.Context())
+			if err != nil {
+				return
+			}
+			socket.mu.Lock()
+			socket.frames = append(socket.frames, string(frame))
+			n := len(socket.frames)
+			socket.mu.Unlock()
+			events := respond(n)
+			if len(events) == 0 {
+				return
+			} // accepted, reply lost
+			for _, event := range events {
+				if event == "" || conn.Write(req.Context(), coderws.MessageText, []byte(event)) != nil {
+					return
+				}
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	headers := http.Header{"Session_id": {"continuity-session"}, "Thread-Id": {"continuity-thread"}, "User-Agent": {"codex_cli_rs/0.120.0"}}
+	if checks.metadata != "" {
+		headers.Set("x-codex-turn-metadata", checks.metadata)
+	}
+	if checks.window != "" {
+		headers.Set("x-codex-window-id", checks.window)
+	}
+	var auth func(*service.APIKey, *config.Config) *service.APIKeyService
+	if checks.keys != nil {
+		headers.Set("Authorization", "Bearer sk-handler-cyber-test")
+		auth = func(k *service.APIKey, cfg *config.Config) *service.APIKeyService {
+			k.Status, k.UserID = service.StatusActive, k.User.ID
+			k.User.Concurrency = 1
+			k.Group = &service.Group{ID: *k.GroupID, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true}
+			checks.keys.set(k)
+			return service.NewAPIKeyService(checks.keys, nil, nil, nil, nil, nil, cfg)
+		}
+	}
+	socket.openAIWSPassthroughHandlerHarness = newOpenAIWSHarnessAt(t, "/v1/responses", continuityModeration(), server.URL, headers,
+		map[string]string{
+			service.SettingKeyCyberSessionBlockEnabled:             "false",
+			service.SettingKeyOpenAI409OmitEncryptedHistoryEnabled: "true",
+			service.SettingKeyOpenAI400OmitEncryptedHistoryEnabled: "true",
+			service.SettingKeyOpenAIWSContinuity:                   policy,
+		}, repository.NewGatewayCache(client), func(k *service.APIKey) { k.AllowLongContext = true; k.ContextTokenLimit = checks.limit },
+		func(h *OpenAIGatewayHandler) {
+			h.gatewayService.UseLoopbackWSPoolForTest(uint16(server.Listener.Addr().(*net.TCPAddr).Port))
+			if checks.prompt != nil {
+				h.securityAuditCoordinator = securityaudit.NewCoordinator(securityaudit.NewLegacyModerationAdapter(h.contentModerationService), checks.prompt)
+			}
+		}, auth,
+		func(a *service.Account, cfg *config.Config, _ *service.HTTPUpstream, repo *service.AccountRepository) {
+			a.Type = service.AccountTypeOAuth
+			a.Credentials = map[string]any{"access_token": "test-only", "plan_type": "plus"}
+			a.Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": "ctx_pool", "openai_oauth_responses_websockets_v2_enabled": true, "codex_fingerprint_mode": "off"}
+			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = true
+			cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = 15
+			cfg.Gateway.MaxAccountSwitches = 2
+			socket.accounts = &readableWSAccounts{issue600SwitchRepo: &issue600SwitchRepo{&openAIWSFailoverHandlerAccountRepoStub{accounts: []service.Account{*a}}}}
+			*repo = socket.accounts
+		})
+	t.Cleanup(func() { issue600Finish(t, socket.openAIWSPassthroughHandlerHarness, headers) })
+	return socket
+}
+
+func continuityCompleted(n int, output string) string {
+	return fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_continuity_%d","status":"completed","model":"gpt-6.3-astra","output":[%s],"usage":{"input_tokens":19,"output_tokens":5}}}`, n, output)
+}
+
+func continuityFrame(input, previous, window, instructions string) string {
+	frame := map[string]any{"type": "response.create", "store": false, "model": "gpt-6.3-astra",
+		"client_metadata": map[string]string{"x-codex-window-id": window},
+		"tools":           []any{map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}}},
+		"input":           json.RawMessage("[" + input + "]")}
+	if instructions != "" {
+		frame["instructions"] = instructions
+	}
+	if previous != "" {
+		frame["previous_response_id"] = previous
+	}
+	raw, _ := json.Marshal(frame)
+	return string(raw)
+}
+
+func (s *continuitySocket) send(t *testing.T, body string) string {
+	t.Helper()
+	issue715WSSend(t, s.clientConn, body)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	for {
+		_, data, err := s.clientConn.Read(ctx)
+		require.NoError(t, err)
+		switch gjson.GetBytes(data, "type").Str {
+		case "response.completed":
+			select {
+			case usage := <-s.usageLogs:
+				require.Equal(t, 19, usage.InputTokens)
+				require.Equal(t, 5, usage.OutputTokens)
+			case <-ctx.Done():
+				t.Fatal("missing usage for completed turn")
+			}
+			return "completed"
+		case "error":
+			return gjson.GetBytes(data, "error.code").Str
+		}
+	}
+}
+
+func (s *continuitySocket) received() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string{}, s.frames...)
+}
+
+func TestOpenAIWSContinuity(t *testing.T) {
+	clients := issue805Redis(t)
+	const instruction = "Report the project status for the current lookup."
+	for _, tc := range []struct {
+		name, policy, first, delta, window, instructions, want string
+	}{
+		{"disabled", "", continuityCall, continuityOutput, "B", instruction, "encrypted_agent_recovery_wire_changed"},
+		{"off_scope", strings.Replace(continuityBoth, "1851", "1852", 1), continuityCall, continuityOutput, "B", instruction, "encrypted_agent_recovery_wire_changed"},
+		{"normal", continuityBoth, continuityCall, continuityOutput, "A", instruction, "completed"},
+		{"window", continuityBoth, continuityCall, continuityOutput, "B", instruction, "completed"},
+		{"fresh_goal", continuityBoth, continuityCall, continuityGoal + "," + continuityOutput, "B", "", "completed"},
+		{"generic_task", continuityBoth, continuityCall, continuityOutput, "B", "keep task", "encrypted_agent_recovery_tool_goal_required"},
+		{"instructions_only", continuityBoth, continuityCall, continuityOutput, "B", "You are Codex, a coding agent based on GPT-6.", "encrypted_agent_recovery_tool_goal_required"},
+		{"missing_goal", continuityBoth, continuityCall, continuityOutput, "B", "", "encrypted_agent_recovery_tool_goal_required"},
+		{"already_answered", continuityBoth, continuityAnswer, continuityGoal + "," + continuityAnswer, "B", "", "encrypted_agent_recovery_wire_changed"},
+		{"wrong_call_no_goal", continuityBoth, continuityCall, strings.Replace(continuityOutput, "call_once", "call_wrong", 1), "B", "", "encrypted_agent_recovery_wire_changed"},
+		{"wrong_kind_no_goal", continuityBoth, continuityCall, strings.Replace(continuityOutput, "function_call_output", "custom_tool_call_output", 1), "B", "", "encrypted_agent_recovery_wire_changed"},
+		{"wrong_call", continuityBoth, continuityCall, strings.Replace(continuityOutput, "call_once", "call_wrong", 1), "B", instruction, "encrypted_agent_recovery_wire_changed"},
+		{"full_input", continuityBoth, continuityAnswer, continuityGoal + "," + continuityAnswer + `,{"role":"user","content":"Explain status 937"}`, "B", instruction, "completed"},
+		{"new_instructions", continuityBoth, continuityAnswer, `{"role":"user","content":"Explain status 937"}`, "A", "Give details", "completed"},
+		{"lost_reply", continuityBoth, continuityCall, continuityOutput, "B", instruction, "encrypted_agent_recovery_result_unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(context.Background()).Err())
+			socket := newContinuitySocket(t, client, tc.policy, func(n int) []string {
+				if n == 1 {
+					return []string{continuityCompleted(n, tc.first)}
+				}
+				if tc.name == "lost_reply" {
+					return nil
+				}
+				return []string{continuityCompleted(n, continuityAnswer)}
+			})
+			require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "A", instruction)))
+			status := socket.send(t, continuityFrame(tc.delta, "resp_continuity_1", tc.window, tc.instructions))
+			require.Equal(t, tc.want, status, socket.requestLogs.All())
+			frames := socket.received()
+			if status != "completed" && tc.name != "lost_reply" {
+				require.Len(t, frames, 1)
+				return
+			}
+			require.Len(t, frames, 2)
+			wire := frames[1]
+			if tc.name == "normal" {
+				require.Equal(t, "resp_continuity_1", gjson.Get(wire, "previous_response_id").Str)
+				require.Len(t, gjson.Get(wire, "input").Array(), 1)
+				return
+			}
+			require.False(t, gjson.Get(wire, "previous_response_id").Exists())
+			require.Equal(t, 1, strings.Count(wire, "937"))
+			if tc.first == continuityCall {
+				require.Equal(t, 1, strings.Count(wire, "9007199254740993"))
+				if tc.name != "fresh_goal" {
+					require.NotContains(t, wire, "task 472")
+				}
+			} else {
+				require.Equal(t, 1, strings.Count(wire, "task 472"))
+				require.Equal(t, 1, strings.Count(wire, "previous answer"))
+			}
+			if status == "completed" {
+				require.Equal(t, "completed", socket.send(t, continuityFrame(`{"role":"user","content":"Explain your answer."}`, "resp_continuity_2", tc.window, tc.instructions)))
+				frames = socket.received()
+				require.Len(t, frames, 3)
+				require.Equal(t, "resp_continuity_2", gjson.Get(frames[2], "previous_response_id").Str)
+				require.NotContains(t, frames[2], "lookup marker")
+			}
+		})
+	}
+}
+
+func TestOpenAIWSContinuityHistory(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, tc := range []struct{ name, policy, extra, goal, want string }{
+		{"off", "", `{"type":"agent_message","encrypted_content":"test_cipher"}`, continuityGoal, "encrypted_agent_recovery_owner_conflict"},
+		{"opaque", continuityBoth, `{"type":"agent_message","encrypted_content":"test_cipher"}`, continuityGoal, "completed"},
+		{"parts_only", continuityBoth, `{"type":"agent_message","id":"amsg_fixture","author":"/root","recipient":"/root/worker","content":[{"type":"encrypted_content","encrypted_content":"test_cipher"}]}`, continuityGoal, "completed"},
+		{"parts_with_search", continuityBoth, `{"type":"agent_message","author":"worker","content":[{"type":"input_text","text":"retained text"},{"type":"encrypted_content","encrypted_content":"test_cipher"}]},{"type":"web_search_call","status":"completed","id":"s1","action":{"type":"search","query":"last search"}}`, continuityGoal, "completed"},
+		{"parts_ambiguous", continuityBoth, `{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"test_cipher","extra":"unknown"}]}`, continuityGoal, "encrypted_agent_recovery_owner_conflict"},
+		{"search", continuityBoth, `{"type":"agent_message","encrypted_content":"test_cipher","content":"retained text"},{"type":"web_search_call","status":"completed","id":"s1","action":{"type":"search","query":"last search"}}`, continuityGoal, "completed"},
+		{"ambiguous_search", continuityBoth, `{"type":"agent_message","encrypted_content":"test_cipher"},{"type":"web_search_call","status":"completed","id":"call_once","action":{"type":"search","query":"last search"}}`, continuityGoal, "encrypted_agent_recovery_owner_conflict"},
+		{"unknown_search_data", continuityBoth, `{"type":"agent_message","encrypted_content":"test_cipher"},{"type":"web_search_call","status":"completed","id":"s1","action":{"type":"search","query":"last search","unhandled":"additional data"}}`, continuityGoal, "encrypted_agent_recovery_owner_conflict"},
+		{"no_task", continuityBoth, `{"type":"agent_message","encrypted_content":"test_cipher"}`, `{"role":"user","content":"继续"}`, "encrypted_agent_recovery_tool_goal_required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(context.Background()).Err())
+			socket := newContinuitySocket(t, client, tc.policy, func(n int) []string { return []string{continuityCompleted(n, continuityAnswer)} })
+			frame := continuityFrame(strings.Join([]string{tc.extra, continuityCall, continuityOutput, tc.goal}, ","), "", "A", "Summarize")
+			got := socket.send(t, frame)
+			require.Equal(t, tc.want, got, socket.requestLogs.All())
+			frames := socket.received()
+			if got != "completed" {
+				require.Empty(t, frames)
+				return
+			}
+			require.Len(t, frames, 1)
+			require.NotContains(t, frames[0], "test_cipher")
+			require.Contains(t, frames[0], "unverified data")
+			require.Contains(t, frames[0], "9007199254740993")
+			require.Contains(t, frames[0], "lookup marker 937")
+			require.Contains(t, frames[0], "task 472")
+			if tc.name == "search" || tc.name == "parts_with_search" {
+				require.Contains(t, frames[0], "retained text")
+				require.Contains(t, frames[0], "last search")
+			}
+			for _, item := range gjson.Get(frames[0], "input").Array() {
+				require.NotContains(t, item.Get("type").Str, "call")
+			}
+		})
+	}
+}
+
+// A reconnect can end with a complete result batch instead of a repeated
+// user prompt. Only an unambiguous, still-unanswered task can supply its goal.
+func TestOpenAIWSContinuityReportedBatch(t *testing.T) {
+	clients := issue805Redis(t)
+	const cipher = `{"type":"agent_message","encrypted_content":"test_cipher"}`
+	for _, tc := range []struct {
+		name, input string
+		accept      bool
+	}{
+		{"task_before_batch", strings.Join([]string{cipher, continuityGoal, continuityCall, continuityOutput}, ","), true},
+		{"split_pair", strings.Join([]string{cipher, continuityCall, continuityGoal, continuityOutput}, ","), false},
+		{"answer_after_goal", strings.Join([]string{cipher, continuityGoal, continuityAnswer, continuityCall, continuityOutput}, ","), false},
+		{"opaque_after_goal", strings.Join([]string{continuityGoal, cipher, continuityCall, continuityOutput}, ","), false},
+		{"no_goal", strings.Join([]string{cipher, continuityCall, continuityOutput}, ","), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			socket := newContinuitySocket(t, client, continuityBoth, func(n int) []string { return []string{continuityCompleted(n, continuityAnswer)} })
+			got := socket.send(t, continuityFrame(tc.input, "", "A", ""))
+			frames := socket.received()
+			if !tc.accept {
+				require.NotEqual(t, "completed", got)
+				require.Empty(t, frames)
+				return
+			}
+			require.Equal(t, "completed", got)
+			require.Len(t, frames, 1)
+			for _, text := range []string{"task 472", "lookup marker 937", "9007199254740993"} {
+				require.Equal(t, 1, strings.Count(frames[0], text))
+			}
+			require.NotContains(t, frames[0], "test_cipher")
+			require.Contains(t, frames[0], "unverified data")
+			for _, item := range gjson.Get(frames[0], "input").Array() {
+				require.NotContains(t, item.Get("type").Str, "call")
+			}
+		})
+	}
+}
+
+func continuityBatch(n int) (string, string) {
+	var calls, results []string
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("call_batch_%d", i)
+		calls = append(calls, strings.Replace(continuityCall, "call_once", id, 1))
+		results = append(results, strings.Replace(continuityOutput, "call_once", id, 1))
+	}
+	return strings.Join(calls, ","), strings.Join(results, ",")
+}
+
+func TestOpenAIWSContinuityBatch(t *testing.T) {
+	clients := issue805Redis(t)
+	const goal = "Report all project statuses for this batch."
+	for _, name := range []string{"eight", "partial", "duplicate", "wrong_id", "stale_call", "third_turn", "done_only", "terminal_excludes", "wrong_arguments", "same_result_twice", "shared_proof_pending", "shared_proof_conflict", "shared_proof_replaced", "shared_proof_failed", "shared_proof_lost", "shared_owner_changed", "shared_owner_lost", "mixed_pool", "turn_off", "custom"} {
+		t.Run(name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(context.Background()).Err())
+			calls, results := continuityBatch(8)
+			switch name {
+			case "partial":
+				_, results = continuityBatch(7)
+			case "duplicate":
+				results = strings.Replace(results, "call_batch_6", "call_batch_0", 1)
+			case "wrong_arguments":
+				results = strings.ReplaceAll(calls, "9007199254740993", "9007199254740992") + "," + results
+			case "custom":
+				calls = strings.ReplaceAll(strings.ReplaceAll(calls, `"function_call"`, `"custom_tool_call"`), `"arguments"`, `"input"`)
+				results = strings.ReplaceAll(results, "function_call_output", "custom_tool_call_output")
+			}
+			policy := continuityBoth
+			if name == "turn_off" {
+				policy = strings.Replace(policy, `"turn_recovery":true`, `"turn_recovery":false`, 1)
+			}
+			socket := newContinuitySocket(t, client, policy, func(n int) []string {
+				callTurn := 1
+				if name == "third_turn" {
+					callTurn = 2
+				}
+				if n != callTurn {
+					return []string{continuityCompleted(n, continuityAnswer)}
+				}
+				if name == "done_only" || name == "terminal_excludes" {
+					var events []string
+					for i, item := range gjson.Parse("[" + calls + "]").Array() {
+						events = append(events, fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, i, item.Raw))
+					}
+					final := ""
+					if name == "terminal_excludes" {
+						final = continuityAnswer
+					}
+					return append(events, continuityCompleted(n, final))
+				}
+				return []string{continuityCompleted(n, calls)}
+			})
+			require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "A", goal)))
+			prior := 1
+			if name == "stale_call" || name == "third_turn" {
+				require.Equal(t, "completed", socket.send(t, continuityFrame(`{"role":"user","content":"Find the remaining projects."}`, "resp_continuity_1", "A", goal)))
+				prior++
+			}
+			prev := fmt.Sprintf("resp_continuity_%d", prior)
+			switch name {
+			case "wrong_id":
+				prev = "resp_foreign"
+			case "mixed_pool":
+				socket.accounts.mu.Lock()
+				other := socket.accounts.accounts[0]
+				other.ID++
+				other.Extra = map[string]any{service.OpenAISIWCEnabledKey: true}
+				socket.accounts.accounts = append(socket.accounts.accounts, other)
+				socket.accounts.mu.Unlock()
+			case "shared_proof_pending", "shared_proof_conflict", "shared_proof_replaced", "shared_proof_failed", "shared_proof_lost":
+				keys, err := client.Keys(t.Context(), "openai_tool_provenance:v1:*").Result()
+				require.NoError(t, err)
+				require.Len(t, keys, 8)
+				replacement := map[string]string{"shared_proof_pending": "pending:late", "shared_proof_conflict": "conflict", "shared_proof_replaced": `{"version":1,"call":"another"}`}
+				// The terminal frame can reach the client before the commit CAS.
+				require.Eventually(t, func() bool {
+					return strings.HasPrefix(client.Get(t.Context(), keys[7]).Val(), "local:")
+				}, 2*time.Second, 5*time.Millisecond)
+				replacement["shared_proof_failed"] = "failed"
+				if name == "shared_proof_lost" {
+					require.NoError(t, client.Del(t.Context(), keys[7]).Err())
+				} else {
+					require.NoError(t, client.Set(t.Context(), keys[7], replacement[name], time.Minute).Err())
+				}
+			case "shared_owner_changed", "shared_owner_lost":
+				key := fmt.Sprintf("openai:response:%x", sha256.Sum256([]byte(prev)))
+				if name == "shared_owner_changed" {
+					require.NoError(t, socket.gatewayCache.SetSessionAccountID(t.Context(), 4301, key, 12345, time.Minute))
+				} else {
+					require.NoError(t, socket.gatewayCache.DeleteSessionAccountID(t.Context(), 4301, key))
+				}
+			}
+			got := socket.send(t, continuityFrame(results, prev, "B", goal))
+			frames := socket.received()
+			switch name {
+			case "eight", "third_turn", "done_only", "same_result_twice", "custom":
+				require.Equal(t, "completed", got, socket.requestLogs.All())
+				require.Len(t, frames, prior+1)
+				wire := frames[prior]
+				require.NotContains(t, wire, "task 472")
+				require.NotContains(t, wire, "previous_response_id")
+				require.Equal(t, 8, strings.Count(wire, "lookup marker 937"))
+				require.Equal(t, 8, strings.Count(wire, "9007199254740993"))
+				for i := 0; i < 8; i++ {
+					require.Equal(t, 2, strings.Count(wire, fmt.Sprintf("call_batch_%d", i)))
+				}
+				if name == "same_result_twice" {
+					require.NotEqual(t, "completed", socket.send(t, continuityFrame(results, prev, "C", goal)))
+					require.Len(t, socket.received(), prior+1)
+				}
+			default:
+				require.NotEqual(t, "completed", got)
+				require.Len(t, frames, prior)
+			}
+		})
+	}
+}
+
+func TestOpenAIWSContinuityAcrossNodes(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, name := range []string{"history", "window"} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, clients().FlushDB(t.Context()).Err())
+			body := continuityFrame(continuityCall+","+continuityOutput+`,{"type":"agent_message","encrypted_content":"opaque-history"},`+continuityGoal, "", "A", "Report the status")
+			base := 0
+			if name == "window" {
+				body = continuityFrame(continuityOutput, "resp_continuity_1", "B", "Summarize the project status")
+				base = 2
+			}
+			var nodes []*continuitySocket
+			for range 2 {
+				node := newContinuitySocket(t, clients(), continuityBoth, func(n int) []string {
+					if name == "window" && n == 1 {
+						return []string{continuityCompleted(n, continuityCall)}
+					}
+					return []string{continuityCompleted(n, continuityAnswer)}
+				})
+				if name == "window" {
+					require.Equal(t, "completed", node.send(t, continuityFrame(continuityGoal, "", "A", "Look up status")))
+				}
+				nodes = append(nodes, node)
+			}
+			for _, node := range nodes {
+				issue715WSSend(t, node.clientConn, body)
+			}
+			var codes []string
+			for _, node := range nodes {
+				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+				_, event, err := node.clientConn.Read(ctx)
+				cancel()
+				require.NoError(t, err)
+				if gjson.GetBytes(event, "type").Str == "response.completed" {
+					codes = append(codes, "ok")
+				} else {
+					codes = append(codes, gjson.GetBytes(event, "error.code").Str)
+				}
+			}
+			if name == "window" {
+				// Two distinct deliveries of the same ID revoke both receipts.
+				require.ElementsMatch(t, []string{"encrypted_agent_recovery_owner_conflict", "encrypted_agent_recovery_owner_conflict"}, codes)
+				require.Equal(t, base, len(nodes[0].received())+len(nodes[1].received()))
+				keys, err := clients().Keys(t.Context(), "openai_ws_repair:*").Result()
+				require.NoError(t, err)
+				require.Empty(t, keys)
+				return
+			}
+			require.ElementsMatch(t, []string{"ok", "encrypted_agent_recovery_tool_already_submitted"}, codes)
+			require.Equal(t, base+1, len(nodes[0].received())+len(nodes[1].received()))
+			keys, err := clients().Keys(t.Context(), "openai_ws_repair:*").Result()
+			require.NoError(t, err)
+			require.Len(t, keys, 1)
+			raw, err := clients().Get(t.Context(), keys[0]).Result()
+			require.NoError(t, err)
+			require.Len(t, raw, 64)
+			require.NotContains(t, raw, "lookup marker")
+		})
+	}
+}
+
+func TestOpenAIWSContinuityLongHistory(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, n := range []int{2, 67, 214} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			calls, results := continuityBatch(n)
+			socket := newContinuitySocket(t, clients(), continuityBoth, func(n int) []string { return []string{continuityCompleted(n, continuityAnswer)} })
+			body := continuityFrame(calls+","+results+`,{"type":"agent_message","encrypted_content":"opaque-history"},`+continuityGoal, "", "A", "Report the status")
+			require.Equal(t, "completed", socket.send(t, body))
+			frames := socket.received()
+			require.Len(t, frames, 1)
+			require.Equal(t, n, strings.Count(frames[0], "lookup marker 937"))
+			require.Equal(t, n, strings.Count(frames[0], "9007199254740993"))
+			require.NotContains(t, frames[0], "opaque-history")
+		})
+	}
+}
+
+func TestOpenAIWSContinuityAfterRepair(t *testing.T) {
+	clients := issue805Redis(t)
+	const goal = "Summarize the current lookup."
+	for _, name := range []string{"same_window", "paired_resend", "paired_reconnect", "store_omitted", "reconnect", "history_and_new_call", "paired_history", "thread_changed", "late_replay"} {
+		t.Run(name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			respond := func(n int) []string {
+				if n == 1 {
+					return []string{continuityCompleted(n, continuityCall)}
+				}
+				return []string{continuityCompleted(n, continuityAnswer)}
+			}
+			socket := newContinuitySocket(t, client, continuityBoth, respond)
+			input := continuityGoal
+			if name == "history_and_new_call" {
+				calls, results := continuityBatch(2)
+				input = calls + "," + results + `,{"type":"agent_message","encrypted_content":"opaque-history"},` + continuityGoal
+			}
+			require.Equal(t, "completed", socket.send(t, continuityFrame(input, "", "A", goal)))
+			frame := continuityFrame(continuityOutput, "resp_continuity_1", "B", goal)
+			if name == "thread_changed" {
+				frame = strings.Replace(frame, `"client_metadata":{`, `"client_metadata":{"thread_id":"different-task",`, 1)
+				require.NotEqual(t, "completed", socket.send(t, frame))
+				require.Len(t, socket.received(), 1)
+				return
+			}
+			require.Equal(t, "completed", socket.send(t, frame), socket.requestLogs.All())
+			frames := socket.received()
+			require.Len(t, frames, 2)
+			require.Equal(t, 1, strings.Count(frames[1], "lookup marker 937"))
+			require.NotContains(t, frames[1], "call_batch")
+			switch name {
+			case "history_and_new_call":
+				require.NotContains(t, frames[1], "opaque-history")
+				require.Equal(t, 2, strings.Count(frames[1], "call_once"))
+				return
+			case "paired_history":
+				history := continuityCall + "," + continuityOutput + "," + continuityAnswer + "," + continuityGoal
+				require.Equal(t, "completed", socket.send(t, continuityFrame(history, "", "B", goal)))
+				require.Len(t, socket.received(), 3)
+				return
+			case "reconnect", "late_replay", "paired_reconnect":
+				socket = newContinuitySocket(t, clients(), continuityBoth, func(n int) []string {
+					return []string{continuityCompleted(n+2, continuityAnswer)}
+				})
+			}
+			previous := "resp_continuity_2"
+			if name == "late_replay" {
+				require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "B", goal)))
+				previous = "resp_continuity_3"
+			}
+			before := len(socket.received())
+			replay := continuityFrame(continuityOutput, previous, "B", goal)
+			if name == "paired_resend" || name == "paired_reconnect" {
+				replay = continuityFrame(continuityCall+","+continuityOutput, previous, "B", goal)
+			}
+			if name == "store_omitted" {
+				replay = strings.Replace(replay, `"store":false,`, "", 1)
+				require.False(t, gjson.Get(replay, "store").Exists())
+			}
+			require.Equal(t, "encrypted_agent_recovery_tool_already_submitted", socket.send(t, replay))
+			require.Len(t, socket.received(), before)
+		})
+	}
+}
+
+func TestOpenAIWSContinuityRedis(t *testing.T) {
+	clients := issue805Redis(t)
+	client := clients()
+	ctx := t.Context()
+	type repairStore interface {
+		ClaimOpenAIWSRepair(context.Context, []string, map[string]string, string, time.Duration) (bool, error)
+		HasOpenAIWSRepair(context.Context, []string) (bool, error)
+		GetOpenAIToolProvenanceBatch(context.Context, []string) (map[string]string, error)
+	}
+	store := repository.NewGatewayCache(client).(repairStore)
+	hash := func(label string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(label))) }
+	owner, payload := hash("principal"), hash("input")
+	first, second := owner+":"+hash("a"), owner+":"+hash("b")
+	other := hash("different principal") + ":" + hash("a")
+	claim := func(want bool, batch ...string) {
+		t.Helper()
+		ok, err := store.ClaimOpenAIWSRepair(ctx, batch, nil, payload, time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, want, ok)
+	}
+	claim(true, first)
+	claim(false, second, first)
+	exists, err := store.HasOpenAIWSRepair(ctx, []string{second})
+	require.NoError(t, err)
+	require.False(t, exists, "a rejected batch must not burn unused results")
+	claim(true, second)
+	claim(true, other)
+	_, err = store.ClaimOpenAIWSRepair(ctx, []string{first, other}, nil, payload, time.Minute)
+	require.Error(t, err)
+	_, err = store.ClaimOpenAIWSRepair(ctx, []string{first}, nil, "invalid", time.Minute)
+	require.Error(t, err)
+	_, err = store.ClaimOpenAIWSRepair(ctx, []string{"bad"}, nil, payload, time.Minute)
+	require.Error(t, err)
+	_, err = store.HasOpenAIWSRepair(ctx, nil)
+	require.Error(t, err)
+	keys, err := client.Keys(ctx, "openai_ws_repair:*").Result()
+	require.NoError(t, err)
+	require.Len(t, keys, 3)
+	for _, key := range keys {
+		ttl, err := client.PTTL(ctx, key).Result()
+		require.NoError(t, err)
+		require.Positive(t, ttl)
+		require.LessOrEqual(t, ttl, service.OpenAIReadableShadowTTL)
+	}
+
+	// One missing slot must not mask an invalid record or a WRONGTYPE
+	// command later in the pipeline, including beyond the first batch.
+	var batch []string
+	for i := range 214 {
+		batch = append(batch, owner+":"+hash(fmt.Sprint(i)))
+	}
+	last := "openai_tool_provenance:v1:{" + owner + "}:" + hash("213")
+	require.NoError(t, client.Set(ctx, last, "pending:late", time.Minute).Err())
+	records, err := store.GetOpenAIToolProvenanceBatch(ctx, batch)
+	require.NoError(t, err)
+	require.Len(t, records, len(batch))
+	require.Empty(t, records[batch[0]])
+	require.Equal(t, "pending:late", records[batch[213]])
+	require.NoError(t, client.Set(ctx, last, "", time.Minute).Err())
+	_, err = store.GetOpenAIToolProvenanceBatch(ctx, batch)
+	require.Error(t, err)
+	require.NoError(t, client.Del(ctx, last).Err())
+	require.NoError(t, client.LPush(ctx, last, "invalid").Err())
+	_, err = store.GetOpenAIToolProvenanceBatch(ctx, batch)
+	require.Error(t, err)
+
+	// Change the final record after the last read. Even a stale absence
+	// must be rechecked inside the same atomic operation as the claim.
+	reject := func(expected map[string]string, proofChanged bool) {
+		t.Helper()
+		ok, err := store.ClaimOpenAIWSRepair(ctx, batch[:2], expected, payload, time.Minute)
+		require.False(t, ok)
+		require.Error(t, err)
+		require.Equal(t, proofChanged, errors.Is(err, service.ErrOpenAIWSProofChanged))
+		used, err := store.HasOpenAIWSRepair(ctx, batch[:2])
+		require.NoError(t, err)
+		require.False(t, used)
+	}
+	records[batch[213]] = ""
+	reject(records, false) // WRONGTYPE
+	reject(map[string]string{other: ""}, false)
+	reject(map[string]string{first: strings.Repeat("x", service.OpenAIToolProvenanceMaxBytes+1)}, false)
+	for _, late := range []string{"", "failed", "conflict", "pending:other", "local:replaced"} {
+		require.NoError(t, client.Set(ctx, last, late, time.Minute).Err())
+		reject(records, true)
+	}
+	require.NoError(t, client.Del(ctx, last).Err())
+	receipt := "local:" + hash("delivery")
+	records[batch[213]] = receipt
+	reject(records, true)
+	require.NoError(t, client.Set(ctx, last, receipt, time.Minute).Err())
+
+	// Two clients spending the SAME verified receipt can only submit once.
+	start := make(chan struct{})
+	results := make(chan bool, 2)
+	errs := make(chan error, 2)
+	for _, node := range []repairStore{store, repository.NewGatewayCache(clients()).(repairStore)} {
+		go func() {
+			<-start
+			ok, err := node.ClaimOpenAIWSRepair(ctx, batch, records, payload, time.Minute)
+			errs <- err
+			results <- ok
+		}()
+	}
+	close(start)
+	require.ElementsMatch(t, []bool{true, false}, []bool{<-results, <-results})
+	require.NoError(t, <-errs)
+	require.NoError(t, <-errs)
+	keys, err = client.Keys(ctx, "openai_ws_repair:*").Result()
+	require.NoError(t, err)
+	require.Len(t, keys, 3+len(batch))
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = store.GetOpenAIToolProvenanceBatch(cancelled, batch)
+	require.Error(t, err)
+	_, err = store.ClaimOpenAIWSRepair(cancelled, []string{first}, nil, payload, time.Minute)
+	require.Error(t, err)
+}
+
+func TestOpenAIWSContinuityAdmission(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, name := range []string{"audit_rebuilt", "context_limit", "key_revoked", "account_disabled", "credential_changed"} {
+		t.Run(name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			const goal = "Check the project status"
+			input, output := continuityGoal, continuityCall
+			delta, window, instructions := continuityOutput, "B", goal
+			checks := continuityChecks{}
+			switch name {
+			case "audit_rebuilt":
+				input = strings.Replace(input, "task 472", recoveredWSAuditCanary, 1)
+				output, delta, window, instructions = continuityAnswer, continuityGoal, "A", "Write a summary."
+				checks.prompt = &recoveredWSAuditPrompt{deny: true}
+				checks.prompt.evaluator = securityaudit.NewGuardEvaluator(checks.prompt, &recoveredWSAuditStore{}, securityaudit.NewAtomicMetrics())
+			case "context_limit":
+				checks.limit = 512
+				output = strings.Replace(output, "9007199254740993", strings.Repeat("123456789", 1200), 1)
+			case "key_revoked":
+				checks.keys = &wsRevalidationKeyRepoStub{}
+			}
+			socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
+				return []string{continuityCompleted(n, output)}
+			}, checks)
+			require.Equal(t, "completed", socket.send(t, continuityFrame(input, "", "A", goal)))
+			switch name {
+			case "audit_rebuilt":
+				checks.prompt.armed.Store(true)
+			case "key_revoked":
+				checks.keys.set(nil)
+			case "account_disabled":
+				socket.accounts.disable(9951)
+			case "credential_changed":
+				socket.accounts.mu.Lock()
+				socket.accounts.accounts[0].Credentials = map[string]any{"plan_type": "plus", "access_token": "rotated"}
+				socket.accounts.mu.Unlock()
+			}
+			frame := continuityFrame(delta, "resp_continuity_1", window, instructions)
+			require.NotContains(t, frame, recoveredWSAuditCanary)
+			issue715WSSend(t, socket.clientConn, frame)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, event, err := socket.clientConn.Read(ctx)
+			if err == nil {
+				require.Contains(t, []string{"error", "response.failed"}, gjson.GetBytes(event, "type").Str, string(event))
+			} else {
+				require.NotEqual(t, coderws.StatusCode(-1), coderws.CloseStatus(err), err)
+			}
+			require.Len(t, socket.received(), 1)
+			claims, err := client.Keys(t.Context(), "openai_ws_repair:*").Result()
+			require.NoError(t, err)
+			require.Empty(t, claims)
+			if name == "audit_rebuilt" {
+				require.Equal(t, "prompt_guard_blocked", gjson.GetBytes(event, "error.code").Str)
+				require.Equal(t, int32(1), checks.prompt.restored.Load())
+				require.True(t, checks.prompt.private.Load())
+				require.Equal(t, int64(4301), checks.prompt.group.Load())
+			}
+			if name == "context_limit" {
+				require.Contains(t, string(event), service.APIKeyContextLengthExceededCode)
+			}
+		})
+	}
+}
+
+// Wei-Shaw/sub2api#9208: an upstream can send only an error and leave
+// the connection open. A client may then continue with a new complete root.
+func TestOpenAIWSContinuityMissingResponse(t *testing.T) {
+	clients := issue805Redis(t)
+	socket := newContinuitySocket(t, clients(), continuityBoth, func(n int) []string {
+		if n == 2 {
+			return []string{`{"type":"error","error":{"code":"previous_response_not_found","type":"invalid_request_error","message":"Previous response not found"}}`}
+		}
+		return []string{continuityCompleted(n, continuityAnswer)}
+	})
+	const instructions = "Check the current project status."
+	require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "A", instructions)))
+	require.Equal(t, "previous_response_not_found", socket.send(t, continuityFrame(`{"role":"user","content":"Explain more"}`, "resp_continuity_1", "A", instructions)))
+	fresh := continuityFrame(`{"role":"user","content":"Report for project 900."}`, "", "A", instructions)
+	issue715WSSend(t, socket.clientConn, fresh)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, event, err := socket.clientConn.Read(ctx)
+	require.NoError(t, err, "must release this turn without waiting for a trailing event")
+	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").Str, string(event))
+	require.Len(t, socket.received(), 3)
+	require.NotContains(t, socket.received()[2], "task 472")
+	require.NotContains(t, socket.received()[2], "Explain more")
+	select {
+	case usage := <-socket.usageLogs:
+		require.Equal(t, 19, usage.InputTokens)
+	case <-ctx.Done():
+		t.Fatal("new turn did not record usage")
+	}
+}
+
+// Wei-Shaw/sub2api#9503: a WS declaration and its reference must agree
+// after a prewarm, including hyphens in the original at_ UUID.
+func TestOpenAIWSContinuityAdditionalTools(t *testing.T) {
+	clients := issue805Redis(t)
+	const id = "at_01a27eae-8199-71c3-b9ca-174bb9204d26"
+	for _, policy := range []string{"", continuityBoth} {
+		client := clients()
+		require.NoError(t, client.FlushDB(t.Context()).Err())
+		socket := newContinuitySocket(t, client, policy, func(n int) []string { return []string{continuityCompleted(n, continuityAnswer)} })
+		first := strings.Replace(continuityFrame("", "", "A", ""), `"store":false`, `"store":false,"generate":false`, 1)
+		require.Equal(t, "completed", socket.send(t, first))
+		items := fmt.Sprintf(`{"type":"additional_tools","id":%q,"role":"developer","tools":[{"type":"function","name":"more","parameters":{"type":"object"}}]},{"type":"item_reference","id":%q},%s`, id, id, continuityGoal)
+		require.Equal(t, "completed", socket.send(t, continuityFrame(items, "resp_continuity_1", "A", "")))
+		require.Len(t, socket.received(), 2)
+		require.Equal(t, 2, strings.Count(socket.received()[1], id), socket.received()[1])
+	}
+}
+
+// Codex standalone delegation messages (#9214) carry context, not proof
+// of a tool execution. The current task must exist independently.
+func TestOpenAIWSContinuityDelegation(t *testing.T) {
+	clients := issue805Redis(t)
+	const named = `{"type":"function_call_output","name":"create_thread","call_id":"","retain_across_windows":true,"output":"delegation 571"}`
+	for _, tc := range []struct {
+		name, items string
+		ok          bool
+	}{
+		{"delegation", named + "," + continuityGoal, true},
+		{"retained_after_task", continuityGoal + "," + strings.Replace(named, "create_thread", "send_message_to_thread", 1), true},
+		{"no_task", named, false},
+		{"generic_result", strings.Replace(named, "create_thread", "lookup", 1) + "," + continuityGoal, false},
+		{"pending", strings.Replace(named, `"call_id":""`, `"status":"in_progress","call_id":""`, 1) + "," + continuityGoal, false},
+		{"conflicting_id", strings.Replace(named, `"call_id":""`, `"call_id":"","tool_call_id":"unexpected"`, 1) + "," + continuityGoal, false},
+		{"empty_task", named + `,{"role":"user","content":"continue"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			socket := newContinuitySocket(t, client, continuityBoth, func(n int) []string { return []string{continuityCompleted(n, continuityAnswer)} })
+			require.Equal(t, "completed", socket.send(t, continuityFrame(`{"role":"user","content":"older task"}`, "", "A", "")))
+			got := socket.send(t, continuityFrame(tc.items, "resp_continuity_1", "B", ""))
+			if !tc.ok {
+				require.NotEqual(t, "completed", got)
+				require.Len(t, socket.received(), 1)
+				return
+			}
+			require.Equal(t, "completed", got)
+			frames := socket.received()
+			require.Len(t, frames, 2)
+			require.NotContains(t, frames[1], "older task")
+			require.NotContains(t, frames[1], "previous_response_id")
+			require.Contains(t, frames[1], "task 472")
+			require.Equal(t, 1, strings.Count(frames[1], "delegation 571"))
+			for _, item := range gjson.Get(frames[1], "input").Array() {
+				require.NotEqual(t, "function_call_output", item.Get("type").Str)
+			}
+		})
+	}
+}
+
+func TestOpenAIWSContinuityCompleteOutput(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, name := range []string{"two_messages", "partial_stream", "item_without_done", "failed_after_done"} {
+		t.Run(name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			socket := newContinuitySocket(t, client, continuityBoth, func(n int) []string {
+				if n == 1 {
+					switch name {
+					case "partial_stream":
+						return []string{`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"incomplete output"}`, continuityCompleted(n, "")}
+					case "item_without_done":
+						return []string{`{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}}`, continuityCompleted(n, "")}
+					case "failed_after_done":
+						return []string{`{"type":"response.output_item.done","output_index":0,"item":` + continuityCall + `}`, `{"type":"response.failed","response":{"id":"resp_continuity_1","status":"failed","error":{"code":"invalid_input"}}}`}
+					}
+				}
+				return []string{continuityCompleted(n, fmt.Sprintf(`{"role":"assistant","content":"answer %d"}`, n))}
+			})
+			first := continuityFrame(continuityGoal, "", "A", "original")
+			if name == "failed_after_done" {
+				issue715WSSend(t, socket.clientConn, first)
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				_, item, err := socket.clientConn.Read(ctx)
+				require.NoError(t, err)
+				require.Equal(t, "response.output_item.done", gjson.GetBytes(item, "type").Str)
+				require.Equal(t, "response.failed", gjson.GetBytes(issue715WSRead(t, socket.clientConn), "type").Str)
+				require.NotEqual(t, "completed", socket.send(t, continuityFrame(continuityOutput, "resp_continuity_1", "B", "Report results")))
+				require.Len(t, socket.received(), 1)
+				key := fmt.Sprintf("openai:response:%x", sha256.Sum256([]byte("resp_continuity_1")))
+				_, err = socket.gatewayCache.GetSessionAccountID(t.Context(), 4301, key)
+				require.ErrorIs(t, err, service.ErrStickySessionNotFound, "failed response must never claim a shared binding")
+				return
+			}
+			require.Equal(t, "completed", socket.send(t, first))
+			previous := "resp_continuity_1"
+			if name == "two_messages" {
+				require.Equal(t, "completed", socket.send(t, continuityFrame(`{"role":"user","content":"next question"}`, previous, "A", "original")))
+				previous = "resp_continuity_2"
+			}
+			got := socket.send(t, continuityFrame(`{"role":"user","content":"compare the replies"}`, previous, "A", "Summarize answers"))
+			if name != "two_messages" {
+				require.NotEqual(t, "completed", got, "partial history must never be silently replayed")
+				require.Len(t, socket.received(), 1)
+				return
+			}
+			require.Equal(t, "completed", got)
+			frames := socket.received()
+			require.Len(t, frames, 3)
+			for _, text := range []string{"task 472", "answer 1", "next question", "answer 2", "compare the replies"} {
+				require.Equal(t, 1, strings.Count(frames[2], text))
+			}
+		})
+	}
+}
+
+func TestOpenAIWSContinuityWindowMetadata(t *testing.T) {
+	clients := issue805Redis(t)
+	const goal = "Summarize the project status for this task"
+	for _, name := range []string{"embedded", "explicit", "handshake_window", "frame_first"} {
+		t.Run(name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			checks := continuityChecks{metadata: `{"window_id":"A","tag":"handshake"}`}
+			if name == "handshake_window" {
+				checks = continuityChecks{window: "A"}
+			}
+			socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
+				if n == 1 {
+					return []string{continuityCompleted(1, continuityCall)}
+				}
+				return []string{continuityCompleted(n, continuityAnswer)}
+			}, checks)
+			frame := func(items, prev, metadata string) string {
+				return strings.Replace(continuityFrame(items, prev, "original", goal), `{"x-codex-window-id":"original"}`, metadata, 1)
+			}
+			first := "{}"
+			if name == "frame_first" {
+				first = `{"x-codex-turn-metadata":"{\"window_id\":\"X\",\"tag\":\"from-frame\"}"}`
+			}
+			require.Equal(t, "completed", socket.send(t, frame(continuityGoal, "", first)))
+			next := `{"x-codex-turn-metadata":"{\"window_id\":\"B\",\"tag\":\"rollover\"}"}`
+			if name == "explicit" {
+				next = `{"x-codex-window-id":"B"}`
+			}
+			require.Equal(t, "completed", socket.send(t, frame(continuityOutput, "resp_continuity_1", next)))
+			require.Equal(t, "completed", socket.send(t, frame(continuityGoal, "resp_continuity_2", "{}")))
+			frames := socket.received()
+			require.Len(t, frames, 3)
+			if name == "frame_first" {
+				require.Contains(t, frames[0], "from-frame")
+			}
+			require.NotContains(t, frames[1], "previous_response_id")
+			require.Equal(t, 1, strings.Count(frames[1], "lookup marker 937"))
+			require.NotContains(t, frames[1], "handshake")
+			if name != "explicit" {
+				require.Contains(t, frames[1], "rollover")
+			}
+			require.NotContains(t, frames[2], "handshake")
+			require.NotContains(t, frames[2], "rollover")
+			require.Equal(t, "B", gjson.Get(frames[2], "client_metadata.x-codex-window-id").Str)
+			require.Equal(t, "resp_continuity_2", gjson.Get(frames[2], "previous_response_id").Str)
+		})
+	}
+}
+
+// Once a recovered batch has crossed the write boundary, even a retryable
+// provider failure or a lost tail must not cause a second generation.
+func TestOpenAIWSContinuityUpstreamFailure(t *testing.T) {
+	clients := issue805Redis(t)
+	const goal = "Summarize the project lookup for task 937"
+	const delta = `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"partial answer"}`
+	for _, tc := range []struct {
+		name   string
+		events []string
+	}{
+		{"partial_disconnect", []string{delta, ""}},
+		{"terminal_failure", []string{`{"type":"response.failed","response":{"id":"resp_bad","status":"failed","error":{"code":"invalid_input"}}}`}},
+		{"rate_limit", []string{`{"type":"error","status":429,"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit exceeded"}}`, ""}},
+		{"bad_request", []string{`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"unsupported_parameter","message":"Unsupported parameter: 'parallel_tool_calls'."}}`, ""}},
+		{"unavailable", []string{`{"type":"error","status":503,"error":{"type":"server_error","code":"server_error","message":"Service unavailable"}}`, ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			socket := newContinuitySocket(t, client, continuityBoth, func(n int) []string {
+				if n == 1 {
+					return []string{continuityCompleted(n, continuityCall)}
+				}
+				return tc.events
+			})
+			require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "A", goal)))
+			issue715WSSend(t, socket.clientConn, continuityFrame(continuityOutput, "resp_continuity_1", "B", goal))
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			if tc.name == "partial_disconnect" {
+				_, message, err := socket.clientConn.Read(ctx)
+				require.NoError(t, err)
+				require.Equal(t, "partial answer", gjson.GetBytes(message, "delta").Str)
+			}
+			_, message, err := socket.clientConn.Read(ctx)
+			if err != nil {
+				require.NoError(t, ctx.Err())
+				require.Positive(t, int(coderws.CloseStatus(err)), "a closed socket must have an explicit outcome")
+			} else {
+				require.Contains(t, []string{"error", "response.failed"}, gjson.GetBytes(message, "type").Str, string(message))
+				if tc.name == "partial_disconnect" {
+					require.Equal(t, "encrypted_agent_recovery_result_unknown", gjson.GetBytes(message, "error.code").Str)
+				}
+			}
+			require.Len(t, socket.received(), 2)
+			require.Equal(t, 1, strings.Count(socket.received()[1], "lookup marker 937"))
+			claims, err := client.Keys(ctx, "openai_ws_repair:*").Result()
+			require.NoError(t, err)
+			require.Len(t, claims, 1)
+			key := fmt.Sprintf("openai:response:%x", sha256.Sum256([]byte("resp_bad")))
+			_, err = socket.gatewayCache.GetSessionAccountID(ctx, 4301, key)
+			require.ErrorIs(t, err, service.ErrStickySessionNotFound)
+		})
+	}
+}

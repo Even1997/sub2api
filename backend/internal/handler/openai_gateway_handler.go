@@ -951,9 +951,34 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	// 解析渠道级模型映射
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+	forwardModel := openAIChannelForwardModel(channelMapping, reqModel)
+	if sessionHashComputed && !imageIntent && !videoRead && !nativeV2 && !legacyCompact && !mustDiscardUnownedPointer {
+		next, clean, changed, err := h.gatewayService.PrepareOpenAIHTTPContinuity(c.Request.Context(), c, body, sessionHash, forwardModel)
+		if err != nil {
+			h.handleOpenAIAgentRecoveryError(c, err, streamStarted)
+			return
+		}
+		c.Request = c.Request.WithContext(next)
+		if changed {
+			body = clean
+			previousResponseID = ""
+			if err := h.gatewayService.CheckAPIKeyLongContext(next, apiKey, body, reqModel, service.MapAPIKeyModel(apiKey, reqModel), forwardModel); err != nil {
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+				h.handleStreamingAwareErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", service.APIKeyContextLengthExceededCode, err.Error(), streamStarted, false)
+				return
+			}
+			if h.rejectIfCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatResponses) {
+				return
+			}
+			// The ordinary HTTP audit can already be cached by middleware.
+			if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, body, "http_recovered"); decision != nil && !decision.AllowNextStage {
+				h.openAISecurityAuditError(c, decision)
+				return
+			}
+		}
+	}
 	forwardBody := openAIModelMappedBody(body, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
 	seedOpenAIForwardImageIntentHint(c, channelMapping.Mapped, imageIntent)
-	forwardModel := openAIChannelForwardModel(channelMapping, reqModel)
 	c.Request = c.Request.WithContext(service.WithOpenAIForwardModel(
 		c.Request.Context(),
 		forwardModel,
@@ -1047,7 +1072,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	var lastAdmissionErr error
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	var passthroughFailoverState openAIPassthroughFailoverState
-	omittedEncryptedHistory := false
 	upstreamAttempted := false
 
 	// 生图意图的 /v1/responses 请求必须调度到确实支持 Responses API 的账号，否则
@@ -1066,6 +1090,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	c.Request = c.Request.WithContext(service.WithOpenAIEncryptedReasoningAffinity(c.Request.Context(), body))
 	c.Request = c.Request.WithContext(h.gatewayService.WithOpenAIAgentMessageRecovery(c.Request.Context(), c, body, sessionHash, forwardModel))
+	omittedEncryptedHistory := service.OpenAIAgentOmittedHistory(c.Request.Context())
 	applyReadableRebuild := func(next context.Context, clean []byte, stage string) error {
 		// Keep the channel model mapping, but detach provider state atomically
 		// from both body copies, the selection argument and recovery context.
@@ -3655,6 +3680,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID),
 	)
 	ctx = h.gatewayService.WithOpenAIWSAgentRecovery(ctx, c, firstMessage, sessionHash, wsForwardModel)
+	if requestPlatform == service.PlatformOpenAI && (apiKey.Group == nil || apiKey.Group.Platform == service.PlatformOpenAI) {
+		ctx = h.gatewayService.WithOpenAIWSContinuity(ctx, c, firstMessage)
+	}
 	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
 	if next, clean, changed, rebuildErr := h.gatewayService.PrepareOpenAI409ReadableContinuation(ctx, c, firstMessage, sessionHash, wsForwardModel); rebuildErr != nil {
 		h.handleOpenAIWSAgentRecoveryError(ctx, wsConn, rebuildErr, c)
@@ -4030,10 +4058,45 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Client identity continues to resolve from the immutable original frame.
 		var rebuiltAuditBody []byte
 		hooks := &service.OpenAIWSIngressHooks{
-			ClientLifecycleContext:      clientLifecycleCtx,
-			InitialRequestModel:         reqModel,
-			InitialTurnStartedAt:        firstTurnStartedAt,
-			InitialFrameArrivedAt:       firstFrameArrivedAt,
+			ClientLifecycleContext: clientLifecycleCtx,
+			InitialRequestModel:    reqModel,
+			InitialTurnStartedAt:   firstTurnStartedAt,
+			InitialFrameArrivedAt:  firstFrameArrivedAt,
+			CheckRecoveredTurn: func(turn int, payload []byte, model string) error {
+				permissions := openAIWSQueueTurnPermissions(model, payload)
+				permissions.Models = service.APIKeyModelCandidates(apiKey, permissions.Models)
+				turnCtx := service.WithAPIKeyQueueRequestPermissions(c.Request.Context(), permissions)
+				if err := h.concurrencyHelper.RevalidateTurnAuth(turnCtx); err != nil {
+					return mapOpenAIWSTurnAdmissionError(err)
+				}
+				if err := h.checkRegionalBillingEligibility(turnCtx, apiKey, subscription); err != nil {
+					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "billing check failed", err)
+				}
+				if err := h.gatewayService.CheckAPIKeyLongContext(turnCtx, apiKey, payload, model, service.MapAPIKeyModel(apiKey, model), gjson.GetBytes(payload, "model").Str); err != nil {
+					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, apiKeyLongContextWSCloseReason(err), err)
+				}
+				stage := "subsequent_turn"
+				if turn == 1 {
+					stage = "first_turn"
+				}
+				if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, model, payload, stage); decision != nil && !decision.AllowNextStage {
+					writeSecurityAuditWSError(turnCtx, wsConn, decision)
+					return service.NewOpenAIWSClientCloseError(securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision), errOpenAIWSLocalAdmissionRejected)
+				}
+				if decision := checkSelectedUpstreamAudit(c, turnCtx, account); decision != nil && !decision.AllowNextStage {
+					writeSecurityAuditWSError(turnCtx, wsConn, decision)
+					return service.NewOpenAIWSClientCloseError(securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision), errOpenAIWSLocalAdmissionRejected)
+				}
+				cyberTurnBodiesMu.Lock()
+				identity := cyberTurnBodies[turn].identity
+				cyberTurnBodiesMu.Unlock()
+				if h.gatewayService.FindCyberSessionBlockedForIdentityAndBody(turnCtx, apiKey.ID, identity, payload) != "" {
+					writeCyberSessionBlockedWSError(turnCtx, wsConn)
+					return newOpenAIWSLocalAdmissionCloseError(cyberSessionBlockedClientMsg)
+				}
+				setCyberTurnBody(turn, payload, identity)
+				return nil
+			},
 			MaxReasoningEffort:          maxReasoningEffort,
 			MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
 			ReasoningEffortMappings:     reasoningEffortMappings,
