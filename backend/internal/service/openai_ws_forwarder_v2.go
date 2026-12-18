@@ -67,6 +67,16 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if s == nil || account == nil {
 		return nil, wrapOpenAIWSFallback("invalid_state", errors.New("service or account is nil"))
 	}
+	// A forced WS session (e.g. an Astra anchor) can override the original
+	// HTTP/SSE decision. It must still honor the active plugin binding.
+	if decision.desktop.route == nil {
+		if route := s.pluginManager.openAIOAuthRoute(account); route != nil {
+			if !s.nativeWSRoute(account, originalModel, route) {
+				return nil, errDesktopWSUnavailable
+			}
+			decision.desktop = desktopWSBinding{s.pluginManager, route}
+		}
+	}
 	turnStateOwner := s.codexTurnStateOwner(ctx, account)
 	ctx = withCodexTurnStateOwner(ctx, turnStateOwner)
 	ctx = withOpenAITransportMode(ctx, "ctx_pool")
@@ -299,6 +309,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 
 	lease, err := s.getOpenAIWSConnPool().Acquire(acquireCtx, openAIWSAcquireRequest{
+		desktop:        decision.desktop,
 		AnchorScope:    anchorScope,
 		TurnStateOwner: turnStateOwner,
 		Account:        account,
@@ -542,6 +553,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 		if err := s.priorityLatencyBeforeSend(ctx, account); err != nil {
 			return err
+		}
+		if !decision.desktop.valid(account) {
+			lease.MarkBroken()
+			return errDesktopWSUnavailable
 		}
 		if err := lease.WriteJSONWithContextTimeout(ctx, value, s.openAIWSWriteTimeout()); err != nil {
 			lease.MarkBroken()

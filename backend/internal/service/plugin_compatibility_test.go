@@ -53,7 +53,7 @@ func TestCodexDesktopTransportManifestSupportsSub2API212(t *testing.T) {
 	require.True(t, result.Compatible)
 	assert.False(t, result.Tested)
 	assert.Equal(t, "untested", result.Status)
-	assert.Equal(t, "0.1.1", manifest.Version)
+	assert.Equal(t, "0.2.0", manifest.Version)
 }
 
 func TestEvaluatePluginCompatibility(t *testing.T) {

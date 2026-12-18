@@ -1571,11 +1571,16 @@ func normalizeOpenAIResponsesWebSocketCompatibilityBody(body []byte, account *Ac
 }
 
 func normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(cfg *config.Config, body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
+	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIWSCompatibilityOptions(cfg, body, responsesLite))
+}
+
+func openAIWSCompatibilityOptions(cfg *config.Config, body []byte, responsesLite bool) openAIResponsesCompatibilityOptions {
 	protected := cfg != nil && cfg.Gateway.DisableEncryptedAgentOwnerBinding && len(openAIAgentRecoveryItemDigests(body)) > 0
-	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite, PreserveInput: protected})
+	return openAIResponsesCompatibilityOptions{Config: cfg, ResponsesLite: responsesLite, PreserveInput: protected}
 }
 
 type openAIResponsesCompatibilityOptions struct {
+	PendingToolResults                 bool
 	Config                             *config.Config
 	ResponsesLite                      bool
 	PreserveHTTPNamespaceSearchHistory bool
@@ -1666,7 +1671,7 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			changed = changed || webSearchChanged
 		}
 	}
-	needsOrphanCleanup := account != nil && account.IsOpenAIOAuthLike() &&
+	needsOrphanCleanup := !opts.PendingToolResults && account != nil && account.IsOpenAIOAuthLike() &&
 		gjson.Get(openAIWSPayloadStringView(normalized), "input").IsArray() && openAIResponsesMayNeedOrphanCleanup(normalized)
 	if needsOrphanCleanup || openAIResponsesInputMayNeedTruncation(normalized) {
 		var reqBody map[string]any

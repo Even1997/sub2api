@@ -8,6 +8,11 @@ import (
 )
 
 const (
+	// Optional Forward extension negotiated through GetInfo. With this RPC
+	// metadata, Start is a Responses Upgrade request. After status 101,
+	// BodyChunk carries a duplex byte stream until cancellation or EOF.
+	ResponsesWSUpgrade = "openai.oauth.responses_ws_upgrade.v1"
+	ForwardModeKey     = "sub2api-forward-mode"
 	// ProtocolVersion 是宿主与插件进程握手协议版本。
 	ProtocolVersion = 1
 	// TransportAPIVersion 是 OpenAI OAuth 出站传输契约版本。

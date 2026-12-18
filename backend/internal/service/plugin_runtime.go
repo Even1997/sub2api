@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,13 +27,15 @@ import (
 )
 
 type pluginRuntime struct {
-	installation *PluginInstallation
-	client       *hcplugin.Client
-	api          pluginv1.TransportPluginClient
-	inFlight     atomic.Int64
-	draining     atomic.Bool
-	done         chan struct{}
-	doneOnce     sync.Once
+	installation  *PluginInstallation
+	client        *hcplugin.Client
+	api           pluginv1.TransportPluginClient
+	inFlight      atomic.Int64
+	draining      atomic.Bool
+	configEnabled atomic.Bool
+	wsUpgrade     bool
+	done          chan struct{}
+	doneOnce      sync.Once
 }
 
 func startPluginRuntime(ctx context.Context, installation *PluginInstallation, startTimeout time.Duration, socketDir string, hostServices pluginv1.HostServiceServer) (*pluginRuntime, error) {
@@ -94,6 +97,7 @@ func startPluginRuntime(ctx context.Context, installation *PluginInstallation, s
 		runtime.kill()
 		return nil, errors.New("插件运行时信息与已校验清单不一致")
 	}
+	runtime.wsUpgrade = slices.Contains(info.Capabilities, pluginv1.ResponsesWSUpgrade)
 	health, err := api.Health(infoCtx, &pluginv1.HealthRequest{})
 	if err != nil || !health.Healthy {
 		runtime.kill()
@@ -178,7 +182,8 @@ func (r *pluginRuntime) validateAndApplyNormalizedConfig(ctx context.Context, co
 	if normalized == nil {
 		return nil, errors.New("插件返回的规范化配置根节点必须是对象")
 	}
-	if _, ok := normalized.(map[string]any); !ok {
+	settings, ok := normalized.(map[string]any)
+	if !ok {
 		return nil, errors.New("插件返回的规范化配置根节点必须是对象")
 	}
 	configJSON, err = json.Marshal(normalized)
@@ -192,6 +197,8 @@ func (r *pluginRuntime) validateAndApplyNormalizedConfig(ctx context.Context, co
 	if !applied.Applied {
 		return nil, fmt.Errorf("插件拒绝应用配置: %s", applied.Message)
 	}
+	enabled, _ := settings["enabled"].(bool)
+	r.configEnabled.Store(enabled)
 	return configJSON, nil
 }
 

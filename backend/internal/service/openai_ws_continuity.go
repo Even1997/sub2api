@@ -60,15 +60,24 @@ func (p openAIWSContinuity) matches(r *openAIAgentRecoveryRequest) bool {
 }
 
 func (s *OpenAIGatewayService) ordinaryCodexOAuth(a *Account, model string) bool {
+	return ordinaryCodexOAuthAccount(a, model) && !s.IsOpenAIOAuthRoutedToPlugin(a)
+}
+
+func ordinaryCodexOAuthAccount(a *Account, model string) bool {
 	return a != nil && a.ID > 0 && a.IsOpenAIOAuth() && !a.IsShadow() &&
 		!a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity() && !a.IsExcelOAuth() &&
 		a.Extra["openai_excel_bps"] != true && !a.IsExcelBPSEnabled() && !accountHasPrismBrowser(a) && openAIAgentHistoryAccount(a, model) &&
-		!a.OpenAIRequestProxyEnabled() && !s.IsOpenAIOAuthRoutedToPlugin(a)
+		!a.OpenAIRequestProxyEnabled()
 }
 
 func (s *OpenAIGatewayService) continuityRoute(a *Account, model string) bool {
+	return s.nativeWSRoute(a, model, s.pluginManager.openAIOAuthRoute(a))
+}
+
+func (s *OpenAIGatewayService) nativeWSRoute(a *Account, model string, route *pluginRoute) bool {
 	return s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled && !s.wsNodeOwnerEnabled() &&
-		s.ordinaryCodexOAuth(a, model) &&
+		ordinaryCodexOAuthAccount(a, model) &&
+		(route == nil || (s.cfg.Plugins.CodexDesktopNativeWS && a.IsOpenAIResponsesWebSocketV2Enabled() && route.desktopTransportReady())) &&
 		a.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault) == OpenAIWSIngressModeCtxPool &&
 		s.getOpenAIWSProtocolResolver().Resolve(a).Transport == OpenAIUpstreamTransportResponsesWebsocketV2
 }

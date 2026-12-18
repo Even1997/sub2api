@@ -121,6 +121,7 @@ type PluginConfig struct {
 	MaxUploadBytes              int64             `mapstructure:"max_upload_bytes"`
 	MaxUncompressedBytes        int64             `mapstructure:"max_uncompressed_bytes"`
 	StartTimeoutSeconds         int               `mapstructure:"start_timeout_seconds"`
+	CodexDesktopNativeWS        bool              `mapstructure:"codex_desktop_native_ws"`
 	OpenAIOAuthAccountAllowlist []int64           `mapstructure:"openai_oauth_account_allowlist"`
 }
 
@@ -2793,6 +2794,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_codex_outbound_diagnostics.max_backups", 3)
 	viper.SetDefault("gateway.openai_codex_outbound_diagnostics.max_age_days", 3)
 	viper.SetDefault("gateway.openai_codex_outbound_diagnostics.sample_rate", 1.0)
+	viper.SetDefault("plugins.codex_desktop_native_ws", false)
 	viper.SetDefault("plugins.openai_oauth_account_allowlist", []int64{})
 	viper.SetDefault("gateway.codex_image_generation_bridge_enabled", false)
 	viper.SetDefault("gateway.codex_quota_overdraft_enabled", false)

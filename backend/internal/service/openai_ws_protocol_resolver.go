@@ -17,6 +17,7 @@ const (
 
 // OpenAIWSProtocolDecision 表示协议决策结果。
 type OpenAIWSProtocolDecision struct {
+	desktop   desktopWSBinding
 	Transport OpenAIUpstreamTransport
 	Reason    string
 }

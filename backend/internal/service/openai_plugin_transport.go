@@ -8,6 +8,21 @@ import (
 	"time"
 )
 
+func (route *pluginRoute) desktopTransportReady() bool {
+	rt := route.runtime
+	return route.unavailable == "" && rt != nil && rt.wsUpgrade && rt.installation != nil &&
+		rt.installation.PluginKey == codexDesktopTransportPluginID && rt.installation.Manifest.ID == codexDesktopTransportPluginID &&
+		rt.installation.SignatureStatus == PluginSignatureTrusted && rt.configEnabled.Load() &&
+		!rt.draining.Load() && rt.client != nil && !rt.client.Exited()
+}
+
+// A v1 HTTP-only plugin keeps bridge priority. A negotiated upgrade
+// still traverses the bound plugin and never grants HTTP delivery proofs.
+func (s *OpenAIGatewayService) pluginRequiresHTTP(a *Account, body []byte, route *pluginRoute) bool {
+	return route != nil && (s.cfg == nil || !s.cfg.Plugins.CodexDesktopNativeWS ||
+		!s.nativeWSRoute(a, extractOpenAITopLevelStringFieldFast(body, "model"), route))
+}
+
 func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 	s.pluginManager = manager
 }

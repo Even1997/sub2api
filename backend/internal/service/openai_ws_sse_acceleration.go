@@ -27,12 +27,12 @@ func (a *Account) IsOpenAIOAuthWSSSEAccelerationEnabled() bool {
 }
 
 // resolveOpenAIHTTPWSSSEDecision preserves the existing account/global WS gates.
-// Passthrough and plugin accounts retain their own request transformation and
-// transport contracts rather than silently switching to the native forwarder.
+// Keep passthrough and HTTP-only plugin bindings on their original transport.
 func (s *OpenAIGatewayService) resolveOpenAIHTTPWSSSEDecision(
 	c *gin.Context, account *Account, body []byte, decision OpenAIWSProtocolDecision,
 ) OpenAIWSProtocolDecision {
 	clientTransport := GetOpenAIClientTransport(c)
+	route := s.pluginManager.openAIOAuthRoute(account)
 	if clientTransport == OpenAIClientTransportHTTP &&
 		decision.Transport == OpenAIUpstreamTransportResponsesWebsocketV2 &&
 		account.IsOpenAIOAuthWSSSEAccelerationEnabled() && !account.IsOpenAIPassthroughEnabled() &&
@@ -41,7 +41,7 @@ func (s *OpenAIGatewayService) resolveOpenAIHTTPWSSSEDecision(
 		!isOpenAICompatMessagesBridgeBody(body) &&
 		gjson.GetBytes(body, "stream").Type == gjson.True &&
 		strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) == "" &&
-		(s.pluginManager == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(account)) {
+		!s.pluginRequiresHTTP(account, body, route) {
 		// Decide before the WS transform can inject search and manufacture an
 		// unsupported namespace allowlist. Only bypass optional HTTP acceleration;
 		// native WS clients and explicit session anchors retain their contracts.
@@ -52,6 +52,9 @@ func (s *OpenAIGatewayService) resolveOpenAIHTTPWSSSEDecision(
 					return openAIWSHTTPDecision(openAINamespaceSearchHTTPReason)
 				}
 			}
+		}
+		if route != nil {
+			decision.desktop = desktopWSBinding{s.pluginManager, route}
 		}
 		decision.Reason = openAIOAuthWSSSEAccelerationReason
 		return decision

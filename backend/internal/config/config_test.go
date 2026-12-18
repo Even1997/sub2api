@@ -811,6 +811,18 @@ func TestLoadOpenAIWSClientFirstMessageTimeoutFromEnv(t *testing.T) {
 	require.Equal(t, 120, cfg.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds)
 }
 
+func TestLoadCodexDesktopNativeWS(t *testing.T) {
+	for _, value := range []string{"", "true", "false"} {
+		t.Run(value, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("PLUGINS_CODEX_DESKTOP_NATIVE_WS", value)
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, value == "true", cfg.Plugins.CodexDesktopNativeWS)
+		})
+	}
+}
+
 func TestLoadOpenAIWSForceHTTPFromEnv(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("GATEWAY_OPENAI_WS_FORCE_HTTP", "true")

@@ -70,6 +70,7 @@ func (e *openAIWSDialError) Unwrap() error {
 }
 
 type openAIWSAcquireRequest struct {
+	desktop         desktopWSBinding
 	timezoneBinding *requestTimezoneBinding
 	timezoneMode    string
 	// Private experiment connections must never serve a different client scope.
@@ -94,6 +95,7 @@ type openAIWSAcquireRequest struct {
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
+	desktop             *pluginRoute
 	timezoneMode        string
 	timezoneHeaders     [3]string
 	anchorScope         string
@@ -1171,6 +1173,11 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 		now := time.Now()
 		lease.idleBefore = lease.conn.idleDuration(now)
 		lease.ageBefore = lease.conn.age(now)
+		if !req.desktop.valid(req.Account) {
+			lease.MarkBroken()
+			lease.Release()
+			return nil, errDesktopWSUnavailable
+		}
 		if req.CheckBinding != nil {
 			if checkErr := req.CheckBinding(ctx, lease.conn.turnBinding); checkErr != nil {
 				lease.MarkBroken()
@@ -1194,6 +1201,9 @@ func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireReque
 	}
 
 retryAcquire:
+	if !req.desktop.valid(req.Account) {
+		return nil, errDesktopWSUnavailable
+	}
 	accountID := req.Account.ID
 	compatibility := req.handshakeCompatibility()
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
@@ -2187,6 +2197,12 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	if req.Account != nil {
 		accountIDForCapture = req.Account.ID
 	}
+	if req.desktop.route != nil {
+		if !req.desktop.valid(req.Account) {
+			return nil, errDesktopWSUnavailable
+		}
+		ctx = context.WithValue(ctx, desktopWSContextKey{}, req.desktop.route)
+	}
 	finishCapture := captureOpenAIWSHandshake(ctx, accountIDForCapture, req.WSURL)
 	conn, status, handshakeHeaders, err := p.clientDialer.Dial(ctx, req.WSURL, headers, req.ProxyURL)
 	captureErr := err
@@ -2414,6 +2430,7 @@ func (r openAIWSAcquireRequest) handshakeCompatibility() openAIWSHandshakeCompat
 		key.turnStateOwner = r.TurnStateOwner
 	}
 	key.anchorScope = r.AnchorScope
+	key.desktop = r.desktop.route
 	return key
 }
 

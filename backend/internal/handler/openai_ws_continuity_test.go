@@ -55,6 +55,7 @@ func newContinuitySocket(t *testing.T, client *redis.Client, policy string, resp
 }
 
 type continuityChecks struct {
+	desktop          bool
 	metadata, window string
 	limit            int
 	keys             *wsRevalidationKeyRepoStub
@@ -120,6 +121,9 @@ func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy st
 		}, repository.NewGatewayCache(client), func(k *service.APIKey) { k.AllowLongContext = true; k.ContextTokenLimit = checks.limit },
 		func(h *OpenAIGatewayHandler) {
 			h.gatewayService.UseLoopbackWSPoolForTest(uint16(server.Listener.Addr().(*net.TCPAddr).Port))
+			if checks.desktop {
+				h.gatewayService.UseDesktopWSForTest()
+			}
 			if checks.prompt != nil {
 				h.securityAuditCoordinator = securityaudit.NewCoordinator(securityaudit.NewLegacyModerationAdapter(h.contentModerationService), checks.prompt)
 			}
@@ -186,6 +190,57 @@ func (s *continuitySocket) received() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string{}, s.frames...)
+}
+
+func TestDesktopTransportVerifiedResults(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, test := range []struct{ name, input, window string }{
+		{"match", continuityOutput, "A"},
+		{"implicit_model", continuityOutput, "A"},
+		{"window_header", continuityOutput, "A"},
+		{"wrong_call", strings.Replace(continuityOutput, "call_once", "call_wrong", 1), "A"},
+		{"wrong_kind", strings.Replace(continuityOutput, "function_call_output", "custom_tool_call_output", 1), "A"},
+		{"duplicate", continuityOutput + "," + continuityOutput, "A"},
+		{"window", continuityOutput, "B"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			checks := continuityChecks{desktop: true}
+			if test.name == "window_header" {
+				checks.window = "A"
+			}
+			socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
+				if n == 1 {
+					return []string{continuityCompleted(n, continuityCall)}
+				}
+				return []string{continuityCompleted(n, continuityAnswer)}
+			}, checks)
+			require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "A", "")))
+			frame := continuityFrame(test.input, "", test.window, "")
+			if test.name == "implicit_model" {
+				frame = strings.Replace(frame, `"model":"gpt-6.3-astra",`, "", 1)
+				require.False(t, gjson.Get(frame, "model").Exists())
+			}
+			if test.name == "window_header" {
+				frame = strings.Replace(frame, `"client_metadata":{"x-codex-window-id":"A"},`, "", 1)
+				require.False(t, gjson.Get(frame, "client_metadata").Exists())
+			}
+			status := socket.send(t, frame)
+			if test.name != "match" && test.name != "implicit_model" && test.name != "window_header" {
+				require.NotEqual(t, "completed", status)
+				require.Len(t, socket.received(), 1)
+				return
+			}
+			require.Equal(t, "completed", status)
+			frames := socket.received()
+			require.Len(t, frames, 2)
+			require.Equal(t, "resp_continuity_1", gjson.Get(frames[1], "previous_response_id").Str)
+			require.Equal(t, 1, strings.Count(frames[1], "lookup marker 937"))
+			require.Equal(t, "encrypted_agent_recovery_tool_already_submitted", socket.send(t, continuityFrame(continuityOutput, "resp_continuity_1", "A", "")))
+			require.Len(t, socket.received(), 2)
+		})
+	}
 }
 
 func TestOpenAIWSContinuity(t *testing.T) {

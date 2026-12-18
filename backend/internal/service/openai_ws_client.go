@@ -173,7 +173,11 @@ func (d *coderOpenAIWSClientDialer) Dial(
 			rewriteRequestTimezoneHeaders(opts.HTTPHeader, wrapped.requestTimezone)
 		}
 	}
-	if proxy := strings.TrimSpace(proxyURL); proxy != "" {
+	desktop, _ := ctx.Value(desktopWSContextKey{}).(*pluginRoute)
+	if desktop != nil {
+		opts.HTTPClient = &http.Client{Transport: desktopWSUpgradeTransport{route: desktop, accountID: upstreamroute.AccountIDFromContext(ctx), proxy: proxyURL},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	} else if proxy := strings.TrimSpace(proxyURL); proxy != "" {
 		proxyClient, err := d.proxyHTTPClient(proxy)
 		if err != nil {
 			if region != "" {
@@ -183,7 +187,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 		}
 		opts.HTTPClient = proxyClient
 	}
-	if regionalEligible && d.upstreamRoutes != nil {
+	if desktop == nil && regionalEligible && d.upstreamRoutes != nil {
 		base := opts.HTTPClient
 		if base == nil {
 			base = http.DefaultClient

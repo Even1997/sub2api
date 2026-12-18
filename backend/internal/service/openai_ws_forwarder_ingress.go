@@ -694,8 +694,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	// a later bridge/ctx_pool account retry.
 	ingressReader := openAIWSGetIngressReader(c, clientConn)
 	ingressReader.setWaitFrameMode(false)
-	forceHTTPBridge := account.Platform == PlatformGrok ||
-		(s.pluginManager != nil && s.pluginManager.ShouldRouteOpenAIOAuth(account))
+	pluginRoute := s.pluginManager.openAIOAuthRoute(account)
+	pluginBridge := s.pluginRequiresHTTP(account, firstClientMessage, pluginRoute)
+	forceHTTPBridge := account.Platform == PlatformGrok || pluginBridge
 
 	// Resolve exactly once before dispatching passthrough/native/bridge. Legacy
 	// forced bridges retain precedence; shadow never changes the active path.
@@ -968,8 +969,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			normalized = next
 		}
 		normalized = s.normalizeRequestTimezone(ctx, account, normalized, "ws")
+		// Defer orphan cleanup only for result-only frames that must pass
+		// the socket's delivery checks below before they can leave this parser.
 		responsesLite := isOpenAIResponsesLiteWebSocketPayload(normalized)
-		if compatibilityBody, compatibilityChanged, compatibilityErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, normalized, account, responsesLite); compatibilityErr != nil {
+		opts := openAIWSCompatibilityOptions(s.cfg, normalized, responsesLite)
+		opts.PendingToolResults = turn > 1 && turnPilot && agentRecovery.continuity && pluginRoute != nil &&
+			!values[3].Exists() && desktopResultOnlyFrame(clientPayloadRaw)
+		if compatibilityBody, compatibilityChanged, compatibilityErr := normalizeOpenAIResponsesCompatibilityBodyWithOptions(normalized, account, opts); compatibilityErr != nil {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", compatibilityErr)
 		} else if compatibilityChanged {
 			normalized = compatibilityBody
@@ -1197,6 +1203,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 		normalized = policyApplied
+		if opts.PendingToolResults {
+			anchored, err := agentRecovery.anchorDesktopResults(account, clientPayloadRaw, normalized, clientWindowID, originalModel)
+			if err != nil {
+				return openAIWSClientPayload{}, openAIWSAgentRecoveryClose(err)
+			}
+			normalized = anchored
+		}
 		ingressSessionOriginalModel = originalModel
 
 		return openAIWSClientPayload{
@@ -1389,7 +1402,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		switch {
 		case account.Platform == PlatformGrok:
 			bridgeReason = "platform_http_bridge"
-		case s.pluginManager != nil && s.pluginManager.ShouldRouteOpenAIOAuth(account):
+		case pluginBridge:
 			bridgeReason = "plugin_http_bridge"
 		case ingressMode == OpenAIWSIngressModeHTTPBridge:
 			bridgeReason = "account_mode_http_bridge"
@@ -1749,7 +1762,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return pinErr
 	}
 	defer releaseHarvest()
+	if pluginRoute != nil {
+		wsDecision.desktop = desktopWSBinding{s.pluginManager, pluginRoute}
+	}
 	baseAcquireReq := openAIWSAcquireRequest{
+		desktop:        wsDecision.desktop,
 		TurnStateOwner: turnStateOwner,
 		Account:        account,
 		WSURL:          wsURL,
@@ -2018,6 +2035,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if err := s.priorityLatencyBeforeSend(priorityLatencyCtx, account); err != nil {
 				return nil, err
 			}
+		}
+		if !baseAcquireReq.desktop.valid(latest) {
+			lease.MarkBroken()
+			return nil, errDesktopWSUnavailable
 		}
 		checkedPayload := payload
 		if repair {

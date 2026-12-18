@@ -15,7 +15,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Single-use permission for one pointer removal on this socket. No client
+// Single-use permission for one pointer change on this socket. No client
 // field can grant it. Bind the entire frame, including model and control fields.
 type openAIWSTurnRepair struct {
 	anchor                openAIWSBridgeResponseAnchor
@@ -106,16 +106,10 @@ func (r *openAIWSAgentRecovery) prepareTurnRepair(a *Account, source, before, wi
 			return withoutPrevious, nil
 		}
 		if len(ids) != 0 {
-			d := r.request.delivery
-			if d == nil || len(d.wsToolReceipts) != len(ids) {
+			proofs = r.batchReceipts(ids)
+			if proofs == nil {
 				return nil, openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_changed", r.request)
 			}
-			for _, id := range ids {
-				if d.wsToolReceipts[r.request.toolKey(id)] == "" {
-					return nil, openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_changed", r.request)
-				}
-			}
-			proofs = d.wsToolReceipts
 			root, err = setOpenAIWSPayloadInputSequence(root, all, true)
 		}
 	}
@@ -185,7 +179,6 @@ func openAIWSDelegationRoot(root []byte) ([]byte, bool) {
 }
 
 func (r *openAIWSAgentRecovery) windowItems(delta []json.RawMessage, source []byte) ([]json.RawMessage, []string, string) {
-	h := &r.localHistory
 	var goal bool
 	var outputs, supplied []json.RawMessage
 	var prefix []json.RawMessage
@@ -219,6 +212,28 @@ func (r *openAIWSAgentRecovery) windowItems(delta []json.RawMessage, source []by
 		}
 		return delta, nil, ""
 	}
+	calls, ids, reason := r.deliveredBatch(outputs, supplied)
+	if reason != "" {
+		return nil, nil, reason
+	}
+	// Do not guess missing instructions from a previous window. Codex may
+	// send the current task in instructions together with a result-only delta.
+	if !goal && (len(prefix) != 0 || !openAIExplicitInstructionGoal(gjson.GetBytes(source, "instructions"))) {
+		return nil, nil, "task_missing"
+	}
+	return combineOpenAIWSReplayItems(combineOpenAIWSReplayItems(prefix, calls), outputs), ids, ""
+}
+
+// Standard agent identity prompts are not task summaries.
+func openAIExplicitInstructionGoal(instructions gjson.Result) bool {
+	text := strings.ToLower(strings.TrimSpace(instructions.Str))
+	return instructions.Type == gjson.String && openAIWSExplicitGoal(instructions) &&
+		!strings.HasPrefix(text, "you are codex") && !strings.HasPrefix(text, "you are chatgpt") &&
+		!strings.HasPrefix(text, "you are a helpful assistant")
+}
+
+func (r *openAIWSAgentRecovery) deliveredBatch(outputs, supplied []json.RawMessage) ([]json.RawMessage, []string, string) {
+	h := &r.localHistory
 	var calls []json.RawMessage
 	var ids []string
 	expected := make(map[string]string, len(outputs))
@@ -252,27 +267,85 @@ func (r *openAIWSAgentRecovery) windowItems(delta []json.RawMessage, source []by
 		}
 		delete(expected, id)
 	}
-	// Do not guess missing instructions from a previous window. Codex may
-	// send the current task in instructions together with a result-only delta.
-	if !goal && (len(prefix) != 0 || !openAIExplicitInstructionGoal(gjson.GetBytes(source, "instructions"))) {
-		return nil, nil, "task_missing"
-	}
-	return combineOpenAIWSReplayItems(combineOpenAIWSReplayItems(prefix, calls), outputs), ids, ""
+	return calls, ids, ""
 }
 
-// Standard agent identity prompts are not task summaries.
-func openAIExplicitInstructionGoal(instructions gjson.Result) bool {
-	text := strings.ToLower(strings.TrimSpace(instructions.Str))
-	return instructions.Type == gjson.String && openAIWSExplicitGoal(instructions) &&
-		!strings.HasPrefix(text, "you are codex") && !strings.HasPrefix(text, "you are chatgpt") &&
-		!strings.HasPrefix(text, "you are a helpful assistant")
+func (r *openAIWSAgentRecovery) batchReceipts(ids []string) map[string]string {
+	d := r.request.delivery
+	if d == nil || len(ids) == 0 || len(d.wsToolReceipts) != len(ids) {
+		return nil
+	}
+	for _, id := range ids {
+		if d.wsToolReceipts[r.request.toolKey(id)] == "" {
+			return nil
+		}
+	}
+	return d.wsToolReceipts
+}
+
+func desktopResultOnlyFrame(source []byte) bool {
+	input := parseRawJSONView(source).Get("input")
+	if !input.IsArray() {
+		return false
+	}
+	found := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		kind := item.Get("type").Str
+		found = (kind == "function_call_output" || kind == "custom_tool_call_output") && item.Get("call_id").Str != ""
+		return found
+	})
+	return found
+}
+
+// Only the last completed batch on this socket can supply a missing pointer.
+// Preserve the original client frame for admission, audit and unsent handling.
+func (r *openAIWSAgentRecovery) anchorDesktopResults(a *Account, source, body []byte, window, model string) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h, p := &r.localHistory, wsContinuity(r.ctx)
+	items, ok := openAIWSPlainItems(source)
+	if !ok || len(items) == 0 || !r.continuity || !p.turn || !p.matches(r.request) || !h.ready || !r.responsePublished ||
+		r.finish != nil || r.readable != nil || r.protected != nil || r.request.delivery == nil ||
+		h.anchor.response == "" || h.anchor != r.completedBridge || h.anchor != openAIWSBridgeAnchor(r.request, a, h.anchor.response) ||
+		(window != "" && window != h.window) || model != h.clientModel ||
+		gjson.GetBytes(source, "previous_response_id").Exists() || gjson.GetBytes(body, "previous_response_id").Exists() ||
+		openAI409ControlsDigest(source) != openAI409ControlsDigest(body) ||
+		p.identity != CyberSessionExplicitBlockKey(h.anchor.key, r.c, source) ||
+		!openAIWSContinuityFrame(source) || !openAIWSContinuityFrame(body) ||
+		openAIAgentRecoveryInputDigest(source) != openAIAgentRecoveryInputDigest(body) {
+		return nil, openAIAgentRecoveryError("route_changed")
+	}
+	if session := explicitOpenAIRequestSessionID(r.c, source); session != "" {
+		hash, _ := deriveOpenAISessionHashes(session)
+		if hash != h.anchor.session {
+			return nil, openAIAgentRecoveryError("route_changed")
+		}
+	}
+	_, ids, why := r.deliveredBatch(items, nil)
+	proofs := r.batchReceipts(ids)
+	if why != "" || proofs == nil {
+		return nil, openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_changed", r.request)
+	}
+	anchored, err := setPreviousResponseIDToRawPayload(body, h.anchor.response)
+	if err != nil {
+		return nil, err
+	}
+	r.turnRepair = &openAIWSTurnRepair{anchor: h.anchor, wire: h.wire, source: sha256.Sum256(source),
+		payload: sha256.Sum256(anchored), proofs: proofs, reason: "desktop_missing_previous"}
+	return anchored, nil
 }
 
 // Only native, still-authorized sockets may spend this exact projection.
-// Check the old response account while the original pointer is still present.
+// Check the shared owner for both explicit and inferred response IDs.
 func (r *openAIWSAgentRecovery) verifyTurnRepair(ctx context.Context, account *Account, source, payload []byte, req *http.Request, mode string) error {
 	p := r.turnRepair
 	previous := r.request.previousResponseID
+	if p.reason == "desktop_missing_previous" {
+		if previous != "" || !r.service.IsOpenAIOAuthRoutedToPlugin(account) {
+			return openAIAgentRecoveryError("route_changed")
+		}
+		previous = gjson.GetBytes(payload, "previous_response_id").Str
+	}
 	address := *req.URL
 	address.Fragment = "agent-recovery-" + mode
 	wire := openAIAgentRecoveryWireDigest(address.String(), req.Header, gjson.GetBytes(payload, "model").Str)

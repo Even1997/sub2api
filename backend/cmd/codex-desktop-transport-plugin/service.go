@@ -18,11 +18,12 @@ import (
 	"github.com/Wei-Shaw/sub2api/cmd/codex-desktop-transport-plugin/portrait"
 	pluginv1 "github.com/Wei-Shaw/sub2api/pkg/pluginapi/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 const (
 	pluginID      = "even.sub2api.codex-desktop-transport"
-	pluginVersion = "0.1.1"
+	pluginVersion = "0.2.0"
 	capabilityID  = "openai.oauth.outbound_transport.v1"
 )
 
@@ -37,6 +38,8 @@ type pluginConfig struct {
 type transportService struct {
 	pluginv1.UnimplementedTransportPluginServer
 	enabled         atomic.Bool
+	wsActive        atomic.Int64
+	wsUpgrades      atomic.Uint64
 	observedPath    atomic.Pointer[string]
 	observedOn      atomic.Bool
 	pinProfile      atomic.Pointer[string]
@@ -55,12 +58,13 @@ func (s *transportService) GetInfo(context.Context, *pluginv1.GetInfoRequest) (*
 		PluginVersion:       pluginVersion,
 		ProtocolVersion:     pluginv1.ProtocolVersion,
 		TransportApiVersion: pluginv1.TransportAPIVersion,
-		Capabilities:        []string{capabilityID},
+		Capabilities:        []string{capabilityID, pluginv1.ResponsesWSUpgrade},
 	}, nil
 }
 
 func (s *transportService) Health(context.Context, *pluginv1.HealthRequest) (*pluginv1.HealthResponse, error) {
-	return &pluginv1.HealthResponse{Healthy: true, Message: "ready"}, nil
+	status, _ := json.Marshal(map[string]any{"responses_ws_supported": true, "responses_ws_active": s.wsActive.Load(), "responses_ws_upgrades": s.wsUpgrades.Load()})
+	return &pluginv1.HealthResponse{Healthy: true, Message: "ready", StatusJson: string(status)}, nil
 }
 
 func (s *transportService) ValidateConfig(_ context.Context, request *pluginv1.ValidateConfigRequest) (*pluginv1.ValidateConfigResponse, error) {
@@ -193,6 +197,13 @@ func (s *transportService) Forward(stream grpc.BidiStreamingServer[pluginv1.Forw
 	}
 	if !s.enabled.Load() {
 		return sendTransportError(stream, "TRANSPORT_DISABLED", "codex-desktop transport is disabled", false)
+	}
+
+	if mode := metadata.ValueFromIncomingContext(stream.Context(), pluginv1.ForwardModeKey); len(mode) != 0 {
+		if len(mode) != 1 || mode[0] != pluginv1.ResponsesWSUpgrade {
+			return sendTransportError(stream, "INVALID_REQUEST", "unsupported forwarding mode", false)
+		}
+		return s.forwardResponsesWS(stream, start)
 	}
 
 	ctx, cancel := context.WithCancel(stream.Context())

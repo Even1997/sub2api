@@ -27,11 +27,12 @@ import (
 )
 
 const (
-	pluginConfigMaxBytes  = 4 * 1024 * 1024
-	pluginUIAssetMaxBytes = 32 * 1024 * 1024
-	pluginReconcilePeriod = time.Second
-	pluginHealthTimeout   = 5 * time.Second
-	pluginUITokenPrefix   = "sub2api:plugin-ui:v1:"
+	codexDesktopTransportPluginID = "even.sub2api.codex-desktop-transport"
+	pluginConfigMaxBytes          = 4 * 1024 * 1024
+	pluginUIAssetMaxBytes         = 32 * 1024 * 1024
+	pluginReconcilePeriod         = time.Second
+	pluginHealthTimeout           = 5 * time.Second
+	pluginUITokenPrefix           = "sub2api:plugin-ui:v1:"
 )
 
 type pluginRoute struct {
@@ -593,7 +594,7 @@ func (m *PluginManager) Enable(ctx context.Context, id int64, acceptUntested boo
 			return installation, nil
 		}
 	}
-	if installation.Manifest.ID == "even.sub2api.codex-rs-transport" || installation.Manifest.ID == "even.sub2api.codex-desktop-transport" {
+	if installation.Manifest.ID == "even.sub2api.codex-rs-transport" || installation.Manifest.ID == codexDesktopTransportPluginID {
 		configJSON, cfgErr := m.decryptConfig(installation)
 		if cfgErr == nil && !pluginJSONEnabled(configJSON) {
 			return nil, fmt.Errorf("%s 配置 enabled=false，无法启用出站能力", installation.Manifest.ID)
@@ -967,10 +968,7 @@ func (m *PluginManager) ReadUIAsset(ctx context.Context, id int64, relative stri
 }
 
 func (m *PluginManager) RoundTripOpenAIOAuth(ctx context.Context, request *http.Request, proxyURL string, account *Account) (*http.Response, bool, error) {
-	if !m.ShouldRouteOpenAIOAuth(account) {
-		return nil, false, nil
-	}
-	route := m.route.Load()
+	route := m.openAIOAuthRoute(account)
 	if route == nil {
 		return nil, false, nil
 	}
@@ -1007,17 +1005,22 @@ func (m *PluginManager) RoundTripOpenAIOAuth(ctx context.Context, request *http.
 	return response, true, nil
 }
 
-// ShouldRouteOpenAIOAuth 判断该账号是否命中当前 OpenAI OAuth 插件绑定。
-// WebSocket 入口用它把命中的账号切换到 HTTP Bridge，避免绕过 v1 HTTP 插件协议。
+// ShouldRouteOpenAIOAuth reports the HTTP binding, including unavailable plugins.
 func (m *PluginManager) ShouldRouteOpenAIOAuth(account *Account) bool {
-	if m == nil || account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
-		return false
-	}
-	if !accountInOpenAIOAuthAllowlist(m.cfg, account.ID) {
-		return false
+	return m.openAIOAuthRoute(account) != nil
+}
+
+// Match and inspect a single binding snapshot, even during a plugin swap.
+func (m *PluginManager) openAIOAuthRoute(account *Account) *pluginRoute {
+	if m == nil || account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
+		!accountInOpenAIOAuthAllowlist(m.cfg, account.ID) {
+		return nil
 	}
 	route := m.route.Load()
-	return route != nil && route.rolloutPercent > 0 && int(stablePluginBucket(account.ID)) < route.rolloutPercent
+	if route == nil || route.rolloutPercent <= 0 || int(stablePluginBucket(account.ID)) >= route.rolloutPercent {
+		return nil
+	}
+	return route
 }
 
 func accountInOpenAIOAuthAllowlist(cfg *config.Config, accountID int64) bool {

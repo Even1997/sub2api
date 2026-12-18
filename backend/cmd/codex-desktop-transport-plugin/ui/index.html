@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Codex Desktop rustls Transport</title>
+  <title>Codex Desktop Transport</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -17,9 +17,15 @@
     header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
     h1 { margin: 0; font-size: 20px; }
     .version { color: color-mix(in srgb, CanvasText 62%, transparent); font: 12px/1.4 ui-monospace, monospace; }
-    .profile { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; margin: 24px 0; }
+    .profile { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; margin: 24px 0; }
     .profile span { color: color-mix(in srgb, CanvasText 68%, transparent); }
-    .profile strong { text-align: right; }
+    .profile strong { text-align: right; overflow-wrap: anywhere; }
+    @media (max-width: 480px) {
+      main { padding: 16px; }
+      .profile { grid-template-columns: 1fr; gap: 6px; }
+      .profile strong { text-align: left; margin-bottom: 8px; }
+      .actions { flex-wrap: wrap; }
+    }
     .setting { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 16px; }
     label.pin { display: block; margin-top: 16px; }
     input[type="text"] { min-height: 34px; margin-top: 6px; width: 100%; max-width: 220px; }
@@ -32,12 +38,13 @@
 <body>
   <main>
     <header>
-      <h1>Codex Desktop Schannel Transport</h1>
-      <span class="version">v0.1.1</span>
+      <h1>Codex Desktop Transport</h1>
+      <span class="version">v0.2.0</span>
     </header>
     <div class="profile">
-      <span>TLS</span><strong>Schannel TLS 1.2 HelloCustom (Desktop 26.1013.4894 / engine 0.163.0-alpha.10.2)</strong>
+      <span>HTTP TLS</span><strong>Schannel TLS 1.2 HelloCustom (Desktop 26.1013.4894 / engine 0.163.0-alpha.10.2)</strong>
       <span>HTTP</span><strong>HTTP/1.1 per-request</strong>
+      <span>WebSocket</span><strong>Standard TLS · requires gateway support and an enabled WS account</strong>
       <span>Portrait</span><strong>P2 filled; P3–P6 fallback</strong>
     </div>
     <label class="pin">Pin profile
@@ -52,7 +59,7 @@
     </div>
     <div class="actions">
       <button id="save" type="button">Save</button>
-      <button id="test" type="button">Test configuration</button>
+      <button id="test" type="button">Save and test HTTP</button>
     </div>
     <output id="status">Loading configuration...</output>
   </main>

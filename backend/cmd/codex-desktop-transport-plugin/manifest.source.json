@@ -2,8 +2,8 @@
   "schema_version": 1,
   "id": "even.sub2api.codex-desktop-transport",
   "name": "Codex Desktop Schannel OpenAI Transport",
-  "version": "0.1.1",
-  "description": "OpenAI OAuth outbound transport that replays the Windows Codex Desktop bundled codex.exe Schannel TLS 1.2 ClientHello over per-request HTTP/1.1.",
+  "version": "0.2.0",
+  "description": "OpenAI OAuth HTTP/1.1 transport with optional Responses WebSocket forwarding over standard TLS.",
   "author": "Even",
   "requires": {
     "sub2api": ">=0.1.179 <3.0.0",
