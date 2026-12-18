@@ -11,39 +11,20 @@ const stored = ref<OpenAIWSContinuityStatus>()
 const http = ref(false)
 const turn = ref(false)
 const history = ref(false)
-const groups = ref('')
-const keys = ref('')
 const loading = ref(true)
 const saving = ref(false)
 const error = ref('')
 const saved = ref(false)
 
-function parseIds(value: string) {
-  if (!value.trim()) return []
-  const parts = value.trim().split(/[\s,，]+/)
-  if (parts.some(id => !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id)))) return null
-  return [...new Set(parts.map(Number))]
-}
-
-const scope = computed(() => {
-  const group_ids = parseIds(groups.value)
-  const api_key_ids = parseIds(keys.value)
-  if (!group_ids || !api_key_ids || ((http.value || turn.value || history.value) && (!group_ids.length || !api_key_ids.length))) return null
-  return { group_ids, api_key_ids, http_recovery: http.value, turn_recovery: turn.value, history_recovery: history.value }
-})
-
 const dirty = computed(() => {
   const p = stored.value
-  return p && (http.value !== p.http_recovery || turn.value !== p.turn_recovery || history.value !== p.history_recovery ||
-    groups.value !== p.group_ids.join(', ') || keys.value !== p.api_key_ids.join(', '))
+  return p && (http.value !== p.http_recovery || turn.value !== p.turn_recovery || history.value !== p.history_recovery)
 })
 
 function apply(p: OpenAIWSContinuityStatus) {
   http.value = p.http_recovery
   turn.value = p.turn_recovery
   history.value = p.history_recovery
-  groups.value = p.group_ids.join(', ')
-  keys.value = p.api_key_ids.join(', ')
   stored.value = p
 }
 
@@ -61,12 +42,16 @@ async function load() {
 }
 
 async function save() {
-  if (!scope.value || !stored.value || saving.value || !dirty.value) return
+  if (!stored.value || saving.value || !dirty.value) return
   saving.value = true
   error.value = ''
   saved.value = false
   try {
-    apply(await adminAPI.settings.updateOpenAIWSContinuity(scope.value))
+    apply(await adminAPI.settings.updateOpenAIWSContinuity({
+      http_recovery: http.value,
+      turn_recovery: turn.value,
+      history_recovery: history.value,
+    }))
     saved.value = true
   } catch {
     error.value = 'saveFailed'
@@ -112,27 +97,13 @@ onMounted(load)
         </div>
         <Toggle id="ws-continuity-history" v-model="history" :aria-label="label('history')" aria-describedby="ws-continuity-history-hint" />
       </div>
-      <div>
-        <div class="grid gap-3 sm:grid-cols-2">
-          <label class="text-sm text-gray-700 dark:text-gray-300">
-            {{ label('groups') }}
-            <input id="ws-continuity-groups" v-model="groups" class="input mt-1 w-full" autocomplete="off" aria-describedby="ws-continuity-scope" @keydown.enter.prevent="save" />
-          </label>
-          <label class="text-sm text-gray-700 dark:text-gray-300">
-            {{ label('keys') }}
-            <input id="ws-continuity-keys" v-model="keys" class="input mt-1 w-full" autocomplete="off" aria-describedby="ws-continuity-scope" @keydown.enter.prevent="save" />
-          </label>
-        </div>
-        <p id="ws-continuity-scope" class="mt-1.5 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ label('scope') }}</p>
-        <p v-if="!scope" role="alert" class="text-xs text-red-600 dark:text-red-400">{{ label('invalid') }}</p>
-      </div>
       <p v-if="http && !stored.http_ready" role="status" class="text-xs text-amber-700 dark:text-amber-300">{{ label('httpBlocked') }}</p>
       <p v-if="(turn || history) && !stored.pool_ready" role="status" class="text-xs text-amber-700 dark:text-amber-300">{{ label('poolBlocked') }}</p>
       <p v-else-if="history && !stored.history_ready" role="status" class="break-words text-xs text-amber-700 dark:text-amber-300">{{ label('historyBlocked') }}</p>
       <div class="flex flex-wrap items-center justify-end gap-3">
         <p v-if="saved && !dirty" role="status" class="mr-auto text-xs text-green-700 dark:text-green-400">{{ label('saved') }}</p>
         <button type="button" class="btn btn-secondary btn-sm" :disabled="dirty" @click="load">{{ t('common.refresh') }}</button>
-        <button type="button" class="btn btn-primary btn-sm" data-testid="ws-continuity-save" :disabled="!scope || !dirty || saving" @click="save">
+        <button type="button" class="btn btn-primary btn-sm" data-testid="ws-continuity-save" :disabled="!dirty || saving" @click="save">
           {{ saving ? t('common.saving') : label('save') }}
         </button>
       </div>

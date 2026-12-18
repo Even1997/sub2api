@@ -30,7 +30,7 @@ func continuityService() (*OpenAIGatewayService, *panelRateLimitSettingRepo) {
 	cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = true
 	repo := &panelRateLimitSettingRepo{values: map[string]string{
 		SettingKeyOpenAI409OmitEncryptedHistoryEnabled: "true",
-		SettingKeyOpenAIWSContinuity:                   `{"turn_recovery":true,"history_recovery":true,"group_ids":[33],"api_key_ids":[22]}`,
+		SettingKeyOpenAIWSContinuity:                   `{"turn_recovery":true,"history_recovery":true}`,
 	}}
 	return &OpenAIGatewayService{cfg: cfg, accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{*continuityAccount()}}, settingService: NewSettingService(repo, cfg)}, repo
 }
@@ -52,6 +52,14 @@ func TestOpenAIWSContinuityPolicy(t *testing.T) {
 	p := wsContinuity(enabled)
 	require.True(t, p.turn && p.history)
 	require.True(t, s.continuityStillAllowed(enabled, r, false))
+	for _, ids := range [][2]int64{{34, 23}, {0, 24}, {33, 25}} {
+		other := *r
+		other.groupID, other.keyID = ids[0], ids[1]
+		next := s.WithOpenAIWSContinuity(context.WithValue(ctx, openAIAgentRecoveryContextKey{}, &other), c, nil)
+		require.True(t, s.continuityStillAllowed(next, &other, false))
+		require.True(t, s.continuityStillAllowed(next, &other, true))
+		require.False(t, s.continuityStillAllowed(enabled, &other, true))
+	}
 	original := s.accountRepo
 	for _, flag := range []string{"openai_excel_bps", OpenAISIWCEnabledKey} {
 		exclusive := continuityAccount()
@@ -77,12 +85,12 @@ func TestOpenAIWSContinuityPolicy(t *testing.T) {
 		require.False(t, s.continuityStillAllowed(enabled, &other, false))
 		require.NotEqual(t, r.toolKey("same_call"), other.toolKey("same_call"))
 	}
-	require.NoError(t, s.settingService.SetOpenAIWSContinuity(ctx, OpenAIWSContinuitySettings{HistoryRecovery: true, GroupIDs: []int64{33}, APIKeyIDs: []int64{22}}))
+	require.NoError(t, s.settingService.SetOpenAIWSContinuity(ctx, OpenAIWSContinuitySettings{HistoryRecovery: true}))
 	require.False(t, s.continuityStillAllowed(enabled, r, false), "live emergency stop")
 	require.True(t, s.continuityStillAllowed(enabled, r, true))
 	after := connect()
 	require.False(t, wsContinuity(after).turn)
-	require.NoError(t, s.settingService.SetOpenAIWSContinuity(ctx, OpenAIWSContinuitySettings{TurnRecovery: true, GroupIDs: []int64{33}, APIKeyIDs: []int64{22}}))
+	require.NoError(t, s.settingService.SetOpenAIWSContinuity(ctx, OpenAIWSContinuitySettings{TurnRecovery: true}))
 	require.False(t, s.continuityStillAllowed(after, r, false), "never opt old sockets in")
 	require.True(t, wsContinuity(connect()).turn)
 	c.Request.Header.Del("Session_id")
@@ -109,21 +117,17 @@ func TestOpenAIWSContinuityPolicyCache(t *testing.T) {
 	var group sync.WaitGroup
 	for range 32 {
 		group.Go(func() {
-			if !s.settingService.openAIWSContinuityPolicy(t.Context()).matches(33, 22) {
-				t.Error("eligible scope not loaded")
+			if !s.settingService.openAIWSContinuityPolicy(t.Context()).TurnRecovery {
+				t.Error("global switch not loaded")
 			}
 		})
 	}
 	group.Wait()
 	require.Equal(t, 1, repo.getValueCalls)
-	p := s.settingService.openAIWSContinuityPolicy(t.Context())
-	require.False(t, p.matches(33, 99))
-	require.False(t, p.matches(99, 22))
-	require.False(t, p.matches(0, 0))
-	for _, raw := range []string{"", "invalid", "null", `{"history_recovery":true,"group_ids":[33],"api_key_ids":[]}`, `{"history_recovery":true,"group_ids":[33],"api_key_ids":[-1,22]}`} {
+	for _, raw := range []string{"", "invalid", "null", `{"turn_recovery":"yes"}`, `{"history_recovery":true,"http_recovery":1}`} {
 		s, repo := continuityService()
 		repo.values[SettingKeyOpenAIWSContinuity] = raw
-		require.False(t, s.settingService.openAIWSContinuityPolicy(t.Context()).matches(33, 22))
+		require.Zero(t, s.settingService.openAIWSContinuityPolicy(t.Context()))
 	}
 }
 
@@ -239,7 +243,7 @@ func TestOpenAIWSContinuityHistoryPrefix(t *testing.T) {
 }
 
 func BenchmarkOpenAIWSContinuityPolicy(b *testing.B) {
-	for _, name := range []string{"disabled", "scoped"} {
+	for _, name := range []string{"disabled", "enabled"} {
 		b.Run(name, func(b *testing.B) {
 			s, repo := continuityService()
 			if name == "disabled" {
@@ -249,8 +253,7 @@ func BenchmarkOpenAIWSContinuityPolicy(b *testing.B) {
 			s.settingService.openAIWSContinuityPolicy(ctx)
 			b.ReportAllocs()
 			for b.Loop() {
-				p := s.settingService.openAIWSContinuityPolicy(ctx)
-				_ = p.matches(33, 22)
+				_ = s.settingService.openAIWSContinuityPolicy(ctx)
 			}
 		})
 	}

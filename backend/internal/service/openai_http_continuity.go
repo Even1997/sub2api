@@ -53,7 +53,7 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 	}
 	key := getAPIKeyIDFromContext(c)
 	r := &openAIAgentRecoveryRequest{userID: openAIAgentRecoveryHTTPUser(c, key), keyID: key, groupID: getOpenAIGroupIDFromContext(c), session: session, model: model}
-	if r.userID <= 0 || !p.matches(r.groupID, key) || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx) || explicitOpenAIRequestSessionID(c, body) == "" {
+	if r.userID <= 0 || key <= 0 || r.groupID < 0 || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx) || explicitOpenAIRequestSessionID(c, body) == "" {
 		return ctx, body, false, nil
 	}
 	reader, ok := s.cache.(openAIToolBatchReader)
@@ -311,7 +311,7 @@ func (s *OpenAIGatewayService) claimHTTPRepair(ctx context.Context, r *openAIAge
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	p, err := s.settingService.GetOpenAIWSContinuity(ctx)
-	if err != nil || !p.HTTPRecovery || !p.matches(r.groupID, r.keyID) || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) ||
+	if err != nil || !p.HTTPRecovery || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) ||
 		!s.ordinaryCodexOAuth(a, r.model) || !s.httpContinuityPool(ctx, r) || !r.omittedHistory || !r.ownerBindingRequired() || !sameOpenAIAgentRecoveryRoute(*r.owner, r.httpRepair.owner) {
 		return openAIAgentRecoveryError("route_changed")
 	}

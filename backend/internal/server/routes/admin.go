@@ -808,7 +808,7 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		// 流超时处理配置
 		adminSettings.GET("/stream-timeout", h.Admin.Setting.GetStreamTimeoutSettings)
 		adminSettings.PUT("/stream-timeout", h.Admin.Setting.UpdateStreamTimeoutSettings)
-		// Codex WS 工具续接试点
+		// Codex 工具续接全局开关
 		adminSettings.GET("/openai-ws-continuity", h.Admin.Setting.GetOpenAIWSContinuity)
 		adminSettings.PUT("/openai-ws-continuity", h.Admin.Setting.UpdateOpenAIWSContinuity)
 		// OpenAI/Codex 响应头超时配置

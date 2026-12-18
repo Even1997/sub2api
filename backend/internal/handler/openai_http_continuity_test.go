@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	httpContinuityPolicy = `{"http_recovery":true,"group_ids":[3132],"api_key_ids":[99]}`
+	httpContinuityPolicy = `{"http_recovery":true}`
 	httpContinuityGoal   = `{"role":"user","content":"Summarize the lookup for task 472."}`
 )
 
@@ -270,6 +270,31 @@ func TestOpenAIHTTPContinuityBatch(t *testing.T) {
 	}
 }
 
+// Identical session, thread and call IDs can belong to different people.
+// An enabled switch applies to all of them without sharing receipts or claims.
+func TestOpenAIHTTPContinuityGlobal(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, id := range []struct{ group, key, user int64 }{
+		{3132, 99, 100}, {3131, 99, 100}, {3131, 101, 102}, {3131, 103, 102},
+	} {
+		identity := func(c *gin.Context) {
+			key := c.Keys[string(middleware.ContextKeyAPIKey)].(*service.APIKey)
+			key.ID, key.UserID, key.User.ID = id.key, id.user, id.user
+			*key.GroupID, key.Group.ID = id.group, id.group
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: id.user})
+		}
+		upstream := &continuityHTTPUpstream{first: continuityCall}
+		first, _ := newHTTPContinuity(t, clients(), upstream, httpContinuityPolicy)
+		second, _ := newHTTPContinuity(t, clients(), upstream, httpContinuityPolicy)
+		require.Equal(t, 200, httpContinuityRequest(t, first, false, continuityGoal, identity).Code)
+		result := httpContinuityRequest(t, second, true, continuityOutput+","+httpContinuityGoal, identity)
+		require.Equal(t, 200, result.Code, result.Body.String())
+		require.Contains(t, result.Body.String(), "continued")
+		require.Equal(t, 409, httpContinuityRequest(t, first, false, continuityOutput+","+httpContinuityGoal, identity).Code)
+		require.Len(t, upstream.bodies, 2)
+	}
+}
+
 func TestOpenAIHTTPContinuityScope(t *testing.T) {
 	clients := issue805Redis(t)
 	for _, name := range []string{"disabled", "ws_only", "group", "key", "user", "session", "thread", "model", "other_client", "lite", "other_route", "mixed", "siwc", "excel", "token", "account", "store", "missing_session", "no_prior", "failed_write", "short_write", "cancel", "only_http"} {
@@ -319,10 +344,6 @@ func TestOpenAIHTTPContinuityScope(t *testing.T) {
 				accounts[0].Credentials["access_token"] = "new-identity"
 			case "account":
 				accounts[0].ID = 3
-			case "key":
-				policy = strings.Replace(policy, "[99]", "[99,100]", 1)
-			case "group":
-				policy = strings.Replace(policy, "[3132]", "[3132,3131]", 1)
 			}
 			next, _ := newHTTPContinuity(t, clients(), u, policy, accounts...)
 			result := httpContinuityRequest(t, next, true, continuityOutput+","+httpContinuityGoal, func(c *gin.Context) {

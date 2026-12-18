@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	continuityBoth   = `{"turn_recovery":true,"history_recovery":true,"group_ids":[4301],"api_key_ids":[1851]}`
+	continuityBoth   = `{"turn_recovery":true,"history_recovery":true}`
 	continuityGoal   = `{"role":"user","content":"Check the project status: task 472"}`
 	continuityCall   = `{"type":"function_call","call_id":"call_once","name":"lookup","arguments":"{\"project\":9007199254740993}","status":"completed"}`
 	continuityOutput = `{"type":"function_call_output","call_id":"call_once","output":"lookup marker 937"}`
@@ -195,7 +195,7 @@ func TestOpenAIWSContinuity(t *testing.T) {
 		name, policy, first, delta, window, instructions, want string
 	}{
 		{"disabled", "", continuityCall, continuityOutput, "B", instruction, "encrypted_agent_recovery_wire_changed"},
-		{"off_scope", strings.Replace(continuityBoth, "1851", "1852", 1), continuityCall, continuityOutput, "B", instruction, "encrypted_agent_recovery_wire_changed"},
+		{"http_only", httpContinuityPolicy, continuityCall, continuityOutput, "B", instruction, "encrypted_agent_recovery_wire_changed"},
 		{"normal", continuityBoth, continuityCall, continuityOutput, "A", instruction, "completed"},
 		{"window", continuityBoth, continuityCall, continuityOutput, "B", instruction, "completed"},
 		{"fresh_goal", continuityBoth, continuityCall, continuityGoal + "," + continuityOutput, "B", "", "completed"},

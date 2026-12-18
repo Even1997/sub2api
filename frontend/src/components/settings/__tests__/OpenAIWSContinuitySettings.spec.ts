@@ -8,11 +8,11 @@ vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key.split('.'
 
 const settings = {
   http_recovery: false, turn_recovery: false, history_recovery: false,
-  group_ids: [], api_key_ids: [], http_ready: true, pool_ready: true, history_ready: true,
+  http_ready: true, pool_ready: true, history_ready: true,
 }
 const save = '[data-testid="ws-continuity-save"]'
 
-describe('Codex continuity scope', () => {
+describe('Global Codex continuity switches', () => {
   beforeEach(() => {
     get.mockReset().mockResolvedValue(settings)
     put.mockReset().mockImplementation(async payload => ({ ...settings, ...payload }))
@@ -23,49 +23,40 @@ describe('Codex continuity scope', () => {
     const view = mount(OpenAIWSContinuitySettings)
     await flushPromises()
     await view.get('#ws-continuity-http').trigger('click')
-    expect(view.get(save).attributes('disabled')).toBeDefined()
+    expect(view.get(save).attributes('disabled')).toBeUndefined()
     expect(view.text()).not.toContain('poolBlocked')
     expect(view.text()).not.toContain('httpBlocked')
-    await view.get('#ws-continuity-groups').setValue('12')
-    await view.get('#ws-continuity-keys').setValue('93')
     await view.get(save).trigger('click')
     await flushPromises()
-    expect(put).toHaveBeenCalledWith({ http_recovery: true, turn_recovery: false, history_recovery: false, group_ids: [12], api_key_ids: [93] })
+    expect(put).toHaveBeenCalledWith({ http_recovery: true, turn_recovery: false, history_recovery: false })
     expect(view.get('#ws-continuity-http').attributes('aria-checked')).toBe('true')
   })
 
   it('shows HTTP prerequisites separately from WS', async () => {
-    get.mockResolvedValue({ ...settings, http_recovery: true, group_ids: [7], api_key_ids: [5], http_ready: false, pool_ready: false })
+    get.mockResolvedValue({ ...settings, http_recovery: true, http_ready: false, pool_ready: false })
     const view = mount(OpenAIWSContinuitySettings)
     await flushPromises()
     expect(view.text()).toContain('httpBlocked')
     expect(view.text()).not.toContain('poolBlocked')
   })
 
-  it('never saves an empty scope, non-ID or secret and submits both lists once', async () => {
+  it('enables both WS switches globally without any group or key fields', async () => {
     const view = mount(OpenAIWSContinuitySettings)
     await flushPromises()
-    expect(view.get('#ws-continuity-turn').attributes('aria-checked')).toBe('false')
-    await view.get('#ws-continuity-turn').trigger('click')
+    expect(view.find('input[type=text], input:not([type])').exists()).toBe(false)
     expect(view.get(save).attributes('disabled')).toBeDefined()
-    await view.get('#ws-continuity-groups').setValue('7，7, 8')
-    for (const id of ['sk-secret', '0', '-2', '3.2', '9007199254740993', '2e7', '']) {
-      await view.get('#ws-continuity-keys').setValue(id)
-      await view.get('#ws-continuity-keys').trigger('keydown.enter')
-      expect(view.get(save).attributes('disabled')).toBeDefined()
-      expect(put).not.toHaveBeenCalled()
-    }
-    await view.get('#ws-continuity-keys').setValue('17 19')
+    await view.get('#ws-continuity-turn').trigger('click')
+    await view.get('#ws-continuity-history').trigger('click')
     await view.get(save).trigger('click')
     await flushPromises()
     expect(put).toHaveBeenCalledTimes(1)
-    expect(put).toHaveBeenCalledWith({ http_recovery: false, turn_recovery: true, history_recovery: false, group_ids: [7, 8], api_key_ids: [17, 19] })
+    expect(put).toHaveBeenCalledWith({ http_recovery: false, turn_recovery: true, history_recovery: true })
     expect(view.get('[role=status]').text()).toBe('saved')
     expect(view.get(save).attributes('disabled')).toBeDefined()
   })
 
   it('reports missing prerequisites, allows shutdown and keeps edits on a failed save', async () => {
-    get.mockResolvedValue({ ...settings, history_recovery: true, group_ids: [10], api_key_ids: [18], history_ready: false })
+    get.mockResolvedValue({ ...settings, history_recovery: true, history_ready: false })
     const view = mount(OpenAIWSContinuitySettings)
     await flushPromises()
     expect(view.text()).toContain('historyBlocked')
@@ -77,7 +68,7 @@ describe('Codex continuity scope', () => {
     expect(view.get('#ws-continuity-history').attributes('aria-checked')).toBe('false')
     await view.get(save).trigger('click')
     await flushPromises()
-    expect(put).toHaveBeenLastCalledWith({ http_recovery: false, turn_recovery: false, history_recovery: false, group_ids: [10], api_key_ids: [18] })
+    expect(put).toHaveBeenLastCalledWith({ http_recovery: false, turn_recovery: false, history_recovery: false })
     expect(view.text()).toContain('saved')
   })
 

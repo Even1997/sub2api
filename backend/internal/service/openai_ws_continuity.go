@@ -22,13 +22,13 @@ type openAIWSContinuity struct {
 // authority to rebuild: actual account, adapter and wire checks occur later.
 func (s *OpenAIGatewayService) WithOpenAIWSContinuity(ctx context.Context, c *gin.Context, body []byte) context.Context {
 	r := openAIAgentRecoveryFromContext(ctx)
-	if r == nil || r.userID <= 0 || r.session == "" || r.model == "" || r.disallowLearning ||
+	if r == nil || r.userID <= 0 || r.keyID <= 0 || r.groupID < 0 || r.session == "" || r.model == "" || r.disallowLearning ||
 		s.cfg == nil || !s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled || s.wsNodeOwnerEnabled() ||
 		!openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator")) {
 		return ctx
 	}
 	p := s.settingService.openAIWSContinuityPolicy(ctx)
-	if (!p.TurnRecovery && !p.HistoryRecovery) || !p.matches(r.groupID, r.keyID) || explicitOpenAIRequestSessionID(c, body) == "" ||
+	if (!p.TurnRecovery && !p.HistoryRecovery) || explicitOpenAIRequestSessionID(c, body) == "" ||
 		!s.settingService.IsOpenAI409OmitEncryptedHistoryEnabledCached(ctx) {
 		return ctx
 	}
@@ -73,13 +73,16 @@ func (s *OpenAIGatewayService) continuityRoute(a *Account, model string) bool {
 		s.getOpenAIWSProtocolResolver().Resolve(a).Transport == OpenAIUpstreamTransportResponsesWebsocketV2
 }
 
-// Only scoped connections enter this check. Never route a sanitized
-// first frame to a protected credential or a different adapter.
+// Check the same pool as the scheduler, including ungrouped keys.
 func (s *OpenAIGatewayService) continuityPool(ctx context.Context, r *openAIAgentRecoveryRequest, allowed func(*Account, string) bool) bool {
 	if s.accountRepo == nil && s.schedulerSnapshot == nil {
 		return false
 	}
-	accounts, err := s.listSchedulableAccounts(ctx, &r.groupID, PlatformOpenAI)
+	var groupID *int64
+	if r.groupID > 0 {
+		groupID = &r.groupID
+	}
+	accounts, err := s.listSchedulableAccounts(ctx, groupID, PlatformOpenAI)
 	if err != nil || len(accounts) == 0 {
 		return false
 	}
@@ -101,7 +104,7 @@ func (s *OpenAIGatewayService) continuityStillAllowed(ctx context.Context, r *op
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	live, err := s.settingService.GetOpenAIWSContinuity(ctx)
-	return err == nil && live.matches(r.groupID, r.keyID) &&
+	return err == nil &&
 		((history && live.HistoryRecovery) || (!history && live.TurnRecovery)) &&
 		s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) && s.continuityPool(ctx, r, s.continuityRoute)
 }

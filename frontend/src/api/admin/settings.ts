@@ -1609,8 +1609,6 @@ export interface OpenAIWSContinuitySettings {
   http_recovery: boolean;
   turn_recovery: boolean;
   history_recovery: boolean;
-  group_ids: number[];
-  api_key_ids: number[];
 }
 
 export interface OpenAIWSContinuityStatus extends OpenAIWSContinuitySettings {

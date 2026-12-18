@@ -16,14 +16,19 @@ func (h *SettingHandler) GetOpenAIWSContinuity(c *gin.Context) {
 }
 
 func (h *SettingHandler) UpdateOpenAIWSContinuity(c *gin.Context) {
-	var p service.OpenAIWSContinuitySettings
-	if err := c.ShouldBindJSON(&p); err != nil || p.GroupIDs == nil || p.APIKeyIDs == nil {
-		response.BadRequest(c, "Expected group_ids and api_key_ids arrays and boolean recovery settings")
+	var input struct {
+		HTTP    *bool `json:"http_recovery"`
+		Turn    *bool `json:"turn_recovery"`
+		History *bool `json:"history_recovery"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil || (input.HTTP == nil && input.Turn == nil && input.History == nil) {
+		response.BadRequest(c, "Expected at least one boolean recovery setting")
 		return
 	}
-	if err := p.Validate(); err != nil {
-		response.BadRequest(c, err.Error())
-		return
+	p := service.OpenAIWSContinuitySettings{
+		HTTPRecovery:    input.HTTP != nil && *input.HTTP,
+		TurnRecovery:    input.Turn != nil && *input.Turn,
+		HistoryRecovery: input.History != nil && *input.History,
 	}
 	if err := h.settingService.SetOpenAIWSContinuity(c.Request.Context(), p); err != nil {
 		response.ErrorFrom(c, err)

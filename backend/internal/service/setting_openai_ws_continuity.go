@@ -4,37 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"sync"
 	"time"
 )
 
-// Both lists must match. No empty or wildcard scope can enable recovery.
+// Switches are global. Each recovery still verifies the original request identity.
 type OpenAIWSContinuitySettings struct {
-	HTTPRecovery    bool    `json:"http_recovery"`
-	TurnRecovery    bool    `json:"turn_recovery"`
-	HistoryRecovery bool    `json:"history_recovery"`
-	GroupIDs        []int64 `json:"group_ids"`
-	APIKeyIDs       []int64 `json:"api_key_ids"`
-}
-
-func (p OpenAIWSContinuitySettings) Validate() error {
-	for _, ids := range [][]int64{p.GroupIDs, p.APIKeyIDs} {
-		if (p.HTTPRecovery || p.TurnRecovery || p.HistoryRecovery) && len(ids) == 0 {
-			return errors.New("both group_ids and api_key_ids are required for recovery")
-		}
-		for _, id := range ids {
-			if id <= 0 {
-				return errors.New("group and API key IDs must be positive")
-			}
-		}
-	}
-	return nil
-}
-
-func (p OpenAIWSContinuitySettings) matches(group, key int64) bool {
-	return (p.HTTPRecovery || p.TurnRecovery || p.HistoryRecovery) && group > 0 && key > 0 &&
-		slices.Contains(p.GroupIDs, group) && slices.Contains(p.APIKeyIDs, key)
+	HTTPRecovery    bool `json:"http_recovery"`
+	TurnRecovery    bool `json:"turn_recovery"`
+	HistoryRecovery bool `json:"history_recovery"`
 }
 
 type openAIWSContinuityCache struct {
@@ -44,7 +22,7 @@ type openAIWSContinuityCache struct {
 }
 
 func (s *SettingService) GetOpenAIWSContinuity(ctx context.Context) (OpenAIWSContinuitySettings, error) {
-	p := OpenAIWSContinuitySettings{GroupIDs: []int64{}, APIKeyIDs: []int64{}}
+	var p OpenAIWSContinuitySettings
 	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAIWSContinuity)
 	if errors.Is(err, ErrSettingNotFound) || (err == nil && value == "") {
 		return p, nil
@@ -55,15 +33,10 @@ func (s *SettingService) GetOpenAIWSContinuity(ctx context.Context) (OpenAIWSCon
 	if err = json.Unmarshal([]byte(value), &p); err != nil {
 		return OpenAIWSContinuitySettings{}, err
 	}
-	return p, p.Validate()
+	return p, nil
 }
 
 func (s *SettingService) SetOpenAIWSContinuity(ctx context.Context, p OpenAIWSContinuitySettings) error {
-	if err := p.Validate(); err != nil {
-		return err
-	}
-	p.GroupIDs = append([]int64{}, p.GroupIDs...)
-	p.APIKeyIDs = append([]int64{}, p.APIKeyIDs...)
 	data, err := json.Marshal(p)
 	if err != nil {
 		return err

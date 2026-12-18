@@ -44,25 +44,28 @@ func TestOpenAIWSContinuityAdmin(t *testing.T) {
 	require.True(t, p.Get("http_ready").Bool())
 	require.True(t, p.Get("pool_ready").Bool())
 	require.False(t, p.Get("history_ready").Bool())
-	require.Equal(t, "[]", p.Get("api_key_ids").Raw)
-	for _, raw := range []string{`{}`, `null`, `{"http_recovery":true,"group_ids":[],"api_key_ids":[1]}`, `{"turn_recovery":true,"group_ids":[],"api_key_ids":[1]}`, `{"history_recovery":true,"group_ids":[1],"api_key_ids":[]}`, `{"group_ids":[0],"api_key_ids":[18]}`, `{"group_ids":[1],"api_key_ids":[-1]}`, `{"group_ids":[1],"api_key_ids":["sk-test"]}`} {
+	require.False(t, p.Get("api_key_ids").Exists())
+	require.False(t, p.Get("group_ids").Exists())
+	for _, raw := range []string{`{}`, `null`, `{"http_recovery":null}`, `{"turn_recovery":"sk-test"}`, `{"history_recovery":1}`, `{"group_ids":[1],"api_key_ids":[2]}`} {
 		rec := request(http.MethodPut, raw)
 		require.Equal(t, http.StatusBadRequest, rec.Code, raw)
 		require.NotContains(t, rec.Body.String(), "sk-test")
 		require.Empty(t, repo.values[service.SettingKeyOpenAIWSContinuity])
 	}
 	cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = true
-	rec := request(http.MethodPut, `{"turn_recovery":true,"history_recovery":false,"group_ids":[7],"api_key_ids":[9]}`)
+	rec := request(http.MethodPut, `{"turn_recovery":true,"history_recovery":false}`)
 	require.Equal(t, http.StatusOK, rec.Code)
 	p = get()
 	require.True(t, p.Get("turn_recovery").Bool())
 	require.True(t, p.Get("history_ready").Bool())
 	require.False(t, p.Get("history_recovery").Bool())
-	require.Equal(t, int64(9), p.Get("api_key_ids.0").Int())
+	require.False(t, p.Get("api_key_ids").Exists())
+	require.False(t, p.Get("group_ids").Exists())
+	require.JSONEq(t, `{"http_recovery":false,"turn_recovery":true,"history_recovery":false}`, repo.values[service.SettingKeyOpenAIWSContinuity])
 	cfg.Runtime.WSNodeOwner.Enabled = true
 	require.False(t, get().Get("pool_ready").Bool())
 	cfg.Gateway.OpenAIWS.Enabled = false
-	rec = request(http.MethodPut, `{"http_recovery":true,"group_ids":[7],"api_key_ids":[9]}`)
+	rec = request(http.MethodPut, `{"http_recovery":true}`)
 	require.Equal(t, http.StatusOK, rec.Code)
 	p = get()
 	require.True(t, p.Get("http_recovery").Bool())
@@ -71,7 +74,8 @@ func TestOpenAIWSContinuityAdmin(t *testing.T) {
 	require.False(t, p.Get("turn_recovery").Bool())
 	repo.values[service.SettingKeyOpenAI409OmitEncryptedHistoryEnabled] = "false"
 	require.False(t, get().Get("http_ready").Bool())
-	rec = request(http.MethodPut, `{"turn_recovery":false,"history_recovery":false,"group_ids":[],"api_key_ids":[]}`)
+	rec = request(http.MethodPut, `{"turn_recovery":false,"history_recovery":false}`)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.False(t, get().Get("turn_recovery").Bool())
+	require.False(t, get().Get("http_recovery").Bool())
 }
