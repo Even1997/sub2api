@@ -268,6 +268,10 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 		r.finish(false)
 		r.finish = nil
 	}
+	var last *openAIAgentRecoveryDelivery
+	if r.responsePublished && r.request != nil {
+		last = r.request.delivery
+	}
 	r.itemDone = nil
 	r.pendingTools = nil
 	r.responsePublished = false
@@ -361,10 +365,18 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 	if (r.request.owner != nil || r.request.preservesHistory()) && r.request.disallowLearning {
 		return openAIAgentRecoveryError("route_changed")
 	}
-	if r.continuity && r.turnRepair == nil && r.request.toolResult && mode == "ctx_pool" &&
+	var pairedProofs map[string]string
+	if policy := wsContinuity(ctx); r.continuity && policy.turn && policy.matches(r.request) && r.turnRepair == nil && r.request.toolResult && mode == "ctx_pool" &&
 		r.service.continuityRoute(account, model) {
-		if err := r.service.checkReplayedResults(ctx, r.request, source); err != nil {
+		check, err := r.service.checkSubmittedToolResults(ctx, r.request, source, last != nil)
+		if err != nil {
 			return err
+		}
+		if check.next != nil {
+			pairedProofs, err = r.verifyPairedBatch(ctx, account, last, check.next, source, payload)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	previous := gjson.GetBytes(source, "previous_response_id").String()
@@ -458,7 +470,11 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 	if err != nil {
 		return err
 	}
-	if err := r.claimRepair(ctx, payload); err != nil {
+	if pairedProofs != nil && (r.request.delivery == nil || !sameOpenAIAgentRecoveryRoute(last.binding, r.request.delivery.binding)) {
+		finish(false)
+		return openAIAgentRecoveryError("route_changed")
+	}
+	if err := r.claimRepair(ctx, payload, pairedProofs); err != nil {
 		finish(false)
 		return err
 	}

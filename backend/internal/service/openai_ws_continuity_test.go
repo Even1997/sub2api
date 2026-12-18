@@ -290,3 +290,73 @@ func BenchmarkOpenAIWSContinuityConnection(b *testing.B) {
 		})
 	}
 }
+
+type slowContinuityRepo struct {
+	*panelRateLimitSettingRepo
+	started, release chan struct{}
+	once             sync.Once
+}
+
+func (r *slowContinuityRepo) GetValue(ctx context.Context, key string) (string, error) {
+	value, err := r.panelRateLimitSettingRepo.GetValue(ctx, key)
+	first := false
+	r.once.Do(func() { first = true; close(r.started) })
+	if !first {
+		return value, err
+	}
+	select {
+	case <-r.release:
+		return value, err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func TestOpenAIWSContinuityCacheCancellation(t *testing.T) {
+	for _, cancelLeader := range []bool{true, false} {
+		s, repo := continuityService()
+		blocked := &slowContinuityRepo{panelRateLimitSettingRepo: repo, started: make(chan struct{}), release: make(chan struct{})}
+		s.settingService.settingRepo = blocked
+		ctx, cancel := context.WithCancel(t.Context())
+		leader, waiter := t.Context(), ctx
+		if cancelLeader {
+			leader, waiter = waiter, leader
+		}
+		out := make(chan OpenAIWSContinuitySettings, 2)
+		go func() { out <- s.settingService.openAIWSContinuityPolicy(leader) }()
+		<-blocked.started
+		go func() { out <- s.settingService.openAIWSContinuityPolicy(waiter) }()
+		cancel()
+		select {
+		case p := <-out:
+			require.Zero(t, p)
+		case <-time.After(500 * time.Millisecond):
+			t.Error("canceled request blocked by settings read")
+		}
+		close(blocked.release)
+		require.True(t, (<-out).TurnRecovery, "cancellation must not poison the cache")
+		require.True(t, s.settingService.openAIWSContinuityPolicy(t.Context()).TurnRecovery)
+		require.Equal(t, 1, repo.getValueCalls)
+	}
+}
+
+func TestOpenAIWSContinuityCacheAdminSave(t *testing.T) {
+	s, repo := continuityService()
+	blocked := &slowContinuityRepo{panelRateLimitSettingRepo: repo, started: make(chan struct{}), release: make(chan struct{})}
+	s.settingService.settingRepo = blocked
+	out := make(chan OpenAIWSContinuitySettings, 1)
+	go func() { out <- s.settingService.openAIWSContinuityPolicy(t.Context()) }()
+	<-blocked.started
+	// First read already captured "enabled". The save must wake its waiters
+	// and make that old result ineligible for publication.
+	require.NoError(t, s.settingService.SetOpenAIWSContinuity(t.Context(), OpenAIWSContinuitySettings{}))
+	select {
+	case p := <-out:
+		require.Zero(t, p)
+	case <-time.After(500 * time.Millisecond):
+		t.Error("admin save did not release waiting request")
+	}
+	close(blocked.release)
+	require.Zero(t, s.settingService.openAIWSContinuityPolicy(t.Context()))
+	require.Equal(t, 2, repo.getValueCalls)
+}

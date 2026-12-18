@@ -86,30 +86,38 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 		return ctx, body, false, nil
 	}
 	r.diagnostics.tools = counts
-	if err := s.checkSubmittedToolResults(checkCtx, r, body); err != nil {
+	check, err := s.checkSubmittedToolResults(checkCtx, r, body, true)
+	if err != nil {
 		return ctx, body, false, err
 	}
 	input := root.Get("input")
 	if !input.IsArray() {
 		return ctx, body, false, nil
 	}
-	if hasContext, covered := openAIHTTPResultContext(input); hasContext {
+	if check.hasContext && check.next == nil {
 		if previous.Exists() {
 			return ctx, body, false, nil
 		}
 		// Matching Codex aliases (e.g. call_ and fc_) remain legal. An unrelated
 		// call must never let the adapter silently strip an orphan result.
-		if !covered {
+		if check.unpaired {
 			return ctx, body, false, openAIRecoveryDiagnosticError("tool_pair_mismatch", "tool_unpaired", r)
 		}
 		return context.WithValue(ctx, openAIHTTPContinuityKey{}, scope), body, false, nil
 	}
-	if len(body) > openAIWSLocalHistoryLimit || !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) || counts.results > 64 || counts.duplicate != 0 || counts.invalid != 0 || counts.incomplete != 0 {
-		return ctx, body, false, openAIRecoveryDiagnosticError("tool_pair_mismatch", "tool_invalid", r)
-	}
-	items, kinds, goal := openAIHTTPReportedOutputs(r, input)
-	if len(kinds) == 0 {
-		return ctx, body, false, openAIRecoveryDiagnosticError("tool_pair_mismatch", "tool_unpaired", r)
+	var items []json.RawMessage
+	var kinds, fingerprints map[string]string
+	var goal bool
+	if check.next != nil {
+		kinds, fingerprints = check.next.kinds, check.next.fingerprints
+	} else {
+		if len(body) > openAIWSLocalHistoryLimit || !utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) || counts.results > 64 || counts.duplicate != 0 || counts.invalid != 0 || counts.incomplete != 0 {
+			return ctx, body, false, openAIRecoveryDiagnosticError("tool_pair_mismatch", "tool_invalid", r)
+		}
+		items, kinds, goal = openAIHTTPReportedOutputs(r, input)
+		if len(kinds) == 0 {
+			return ctx, body, false, openAIRecoveryDiagnosticError("tool_pair_mismatch", "tool_unpaired", r)
+		}
 	}
 	keys := make([]string, 0, len(kinds))
 	for k := range kinds {
@@ -119,8 +127,11 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 	if err != nil {
 		return ctx, body, false, err
 	}
-	owner, valid := openAIHTTPReceiptOwner(proofs, kinds, scope.identity, root.Get("model").Str, previous.Str)
+	owner, valid := openAIHTTPReceiptOwner(proofs, kinds, fingerprints, scope.identity, root.Get("model").Str, previous.Str)
 	if !valid {
+		if check.next != nil {
+			return ctx, body, false, openAIRecoveryDiagnosticError("tool_already_submitted", "tool_duplicate", r)
+		}
 		return ctx, body, false, openAIRecoveryDiagnosticError("tool_pair_mismatch", "tool_provenance_unknown", r)
 	}
 	if previous.Exists() {
@@ -128,12 +139,19 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 			return ctx, body, false, err
 		}
 	}
-	if !goal && !(len(items) == len(kinds) && openAIExplicitInstructionGoal(root.Get("instructions"))) {
-		return ctx, body, false, openAIRecoveryDiagnosticError("tool_goal_required", "readable_intent_missing", r)
-	}
-	clean, err := setOpenAIWSPayloadInputSequence(body, items, true)
-	if err == nil && previous.Exists() {
-		clean, err = sjson.DeleteBytes(clean, "previous_response_id")
+	// Paired history stays native. Only an output-only delta needs a
+	// readable task and a non-executable representation of the result.
+	clean := body
+	if check.next != nil {
+		clean = check.next.input
+	} else {
+		if !goal && !(len(items) == len(kinds) && openAIExplicitInstructionGoal(root.Get("instructions"))) {
+			return ctx, body, false, openAIRecoveryDiagnosticError("tool_goal_required", "readable_intent_missing", r)
+		}
+		clean, err = setOpenAIWSPayloadInputSequence(body, items, true)
+		if err == nil && previous.Exists() {
+			clean, err = sjson.DeleteBytes(clean, "previous_response_id")
+		}
 	}
 	if err != nil || len(clean) > openAIWSLocalHistoryLimit {
 		return ctx, body, false, openAIAgentRecoveryError("readable_history_unsupported")
@@ -143,33 +161,6 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 		input: openAIAgentRecoveryInputDigest(clean), controls: openAI409ControlsDigest(clean),
 	}
 	return context.WithValue(WithRecoveredContextPrivacy(ctx), openAIHTTPContinuityKey{}, scope), clean, true, nil
-}
-
-// A native tool_call, local_shell_call or MCP call can already provide
-// context for a function_call_output. Never mistake it for a missing call.
-func openAIHTTPResultContext(input gjson.Result) (hasContext, covered bool) {
-	calls := make(map[string]bool)
-	refs := make(map[string]bool)
-	covered = true
-	for _, item := range input.Array() {
-		kind, id := item.Get("type").Str, item.Get("call_id").Str
-		switch {
-		case kind == "item_reference":
-			hasContext = true
-			refs[item.Get("id").Str] = true
-		case isCodexToolCallContextItemType(kind):
-			hasContext = true
-			if id == "" {
-				id = item.Get("id").Str
-			}
-			calls[normalizeCodexCallIDForItemType(kind, id)] = true
-		case kind == "function_call_output" || kind == "custom_tool_call_output":
-			if id == "" || (!refs[id] && !calls[normalizeCodexCallIDForItemType(strings.TrimSuffix(kind, "_output"), id)]) {
-				covered = false
-			}
-		}
-	}
-	return hasContext, covered
 }
 
 // The client may supply a task before or after one complete batch. Tool
@@ -271,7 +262,7 @@ func awaitHTTPToolReceipts(ctx context.Context, reader openAIToolBatchReader, ke
 	}
 }
 
-func openAIHTTPReceiptOwner(proofs, kinds map[string]string, identity, model, previous string) (openAIAgentRecoveryBinding, bool) {
+func openAIHTTPReceiptOwner(proofs, kinds, fingerprints map[string]string, identity, model, previous string) (openAIAgentRecoveryBinding, bool) {
 	var zero openAIAgentRecoveryBinding
 	if len(proofs) == 0 || len(proofs) != len(kinds) {
 		return zero, false
@@ -286,6 +277,7 @@ func openAIHTTPReceiptOwner(proofs, kinds map[string]string, identity, model, pr
 	}
 	parts := strings.SplitN(receipt, ":", 5)
 	if len(parts) != 5 || len(parts[1]) != 128 || len(parts[2]) != 64 ||
+		(fingerprints != nil && parts[1][64:] != openAIToolHash(fingerprints)) ||
 		(previous != "" && openAIToolHash(previous) != parts[2]) ||
 		parts[3] != openAIToolHash([]any{parts[1], parts[2], parts[4], identity, model, kinds}) {
 		return zero, false

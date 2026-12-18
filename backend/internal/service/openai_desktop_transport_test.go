@@ -188,6 +188,14 @@ func TestDesktopTransportSSE(t *testing.T) {
 				}
 			}
 			res, err := s.Forward(t.Context(), c, a, []byte(wsSSETestRequest))
+			if name == "unauthorized" {
+				var failover *UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
+				require.True(t, failover.ShouldRetryNextAccount())
+				require.False(t, failover.RetryableOnSameAccount)
+				require.False(t, c.Writer.Written())
+				require.True(t, s.isOpenAIAccountRuntimeBlocked(a))
+			}
 			if wantHTTP == 1 {
 				require.NoError(t, err)
 				require.False(t, res.OpenAIWSMode)
@@ -244,4 +252,35 @@ func TestDesktopWSAnchorCannotBypassHTTPOnlyPlugin(t *testing.T) {
 	}, false, false, "gpt-6-astra", "gpt-6-astra", time.Now(), 1, "", nil)
 	require.ErrorIs(t, err, errDesktopWSUnavailable)
 	require.Zero(t, p.calls.Load())
+}
+
+func TestDesktopTransportUnauthorizedRetryGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		initial     bool
+	}{
+		{"later", wsSSETestRequest, false},
+		{"pointer", `{"input":"continue","previous_response_id":"resp_old"}`, true},
+		{"tools", `{"input":[{"type":"function_call_output","call_id":"call_a","output":"done"}]}`, true},
+		{"file", `{"input":[{"role":"user","content":[{"type":"input_image","file_id":"file-1"}]}]}`, true},
+		{"encrypted", `{"input":[{"role":"user","content":"continue","encrypted_content":"opaque"}]}`, true},
+		{"history", `{"input":[{"role":"assistant","content":"previous answer"},{"role":"user","content":"next question"}]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := continuityService()
+			a := wsSSETestAccount()
+			invalidator := &tokenCacheInvalidatorRecorder{}
+			s.rateLimitService = &RateLimitService{tokenCacheInvalidator: invalidator}
+			failure := s.oauthWSHandshakeFailure(t.Context(), a, "gpt-5.1", tc.initial, []byte(tc.input))
+			require.NotNil(t, failure)
+			require.False(t, failure.ShouldRetryNextAccount())
+			require.True(t, s.isOpenAIAccountRuntimeBlocked(a))
+			require.Equal(t, []*Account{a}, invalidator.accounts)
+		})
+	}
+	s, _ := continuityService()
+	a := wsSSETestAccount()
+	a.Extra[OpenAISIWCEnabledKey] = true
+	require.Nil(t, s.oauthWSHandshakeFailure(t.Context(), a, "gpt-5.1", true, []byte(wsSSETestRequest)))
+	require.False(t, s.isOpenAIAccountRuntimeBlocked(a))
 }

@@ -19,6 +19,7 @@ type openAIWSContinuityCache struct {
 	sync.Mutex
 	policy  OpenAIWSContinuitySettings
 	expires time.Time
+	refresh chan struct{}
 }
 
 func (s *SettingService) GetOpenAIWSContinuity(ctx context.Context) (OpenAIWSContinuitySettings, error) {
@@ -47,6 +48,10 @@ func (s *SettingService) SetOpenAIWSContinuity(ctx context.Context, p OpenAIWSCo
 	// Invalidate instead of publishing a value after a racing admin save.
 	s.wsContinuity.Lock()
 	s.wsContinuity.expires = time.Time{}
+	if done := s.wsContinuity.refresh; done != nil {
+		close(done) // Wake waiters without waiting for a stale read.
+		s.wsContinuity.refresh = nil
+	}
 	s.wsContinuity.Unlock()
 	return nil
 }
@@ -57,14 +62,45 @@ func (s *SettingService) openAIWSContinuityPolicy(ctx context.Context) OpenAIWSC
 		return OpenAIWSContinuitySettings{}
 	}
 	c := &s.wsContinuity
-	c.Lock()
-	defer c.Unlock()
-	if time.Now().Before(c.expires) {
-		return c.policy
+	for {
+		c.Lock()
+		if time.Now().Before(c.expires) {
+			p := c.policy
+			c.Unlock()
+			return p
+		}
+		done := c.refresh
+		if done == nil {
+			done = make(chan struct{})
+			c.refresh = done
+			go s.refreshOpenAIWSContinuity(context.WithoutCancel(ctx), done)
+		}
+		c.Unlock()
+		select {
+		case <-ctx.Done():
+			return OpenAIWSContinuitySettings{}
+		case <-done:
+			if ctx.Err() != nil {
+				return OpenAIWSContinuitySettings{}
+			}
+		}
 	}
+}
+
+// A shared read owns its timeout. A departing caller cannot disable recovery
+// for other sessions, and an admin save invalidates the old generation.
+func (s *SettingService) refreshOpenAIWSContinuity(ctx context.Context, done chan struct{}) {
 	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	p, err := s.GetOpenAIWSContinuity(readCtx)
+	c := &s.wsContinuity
+	c.Lock()
+	defer c.Unlock()
+	if c.refresh != done {
+		return
+	}
+	close(done)
+	c.refresh = nil
 	if err != nil {
 		c.policy = OpenAIWSContinuitySettings{}
 		c.expires = time.Now().Add(time.Second)
@@ -72,7 +108,6 @@ func (s *SettingService) openAIWSContinuityPolicy(ctx context.Context) OpenAIWSC
 		c.policy = p
 		c.expires = time.Now().Add(15 * time.Second)
 	}
-	return c.policy
 }
 
 // The panel distinguishes configured switches from server prerequisites.

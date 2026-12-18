@@ -838,3 +838,91 @@ func TestOpenAIHTTPContinuityAfterGoal(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIHTTPContinuityNextBatch(t *testing.T) {
+	clients := issue805Redis(t)
+	calls, results := continuityBatch(2)
+	u := &continuityHTTPUpstream{reply: func(n int) (*http.Response, error) {
+		switch n {
+		case 1:
+			return continuityHTTPCompleted(n, continuityCall), nil
+		case 2:
+			return continuityHTTPCompleted(n, calls), nil
+		}
+		return continuityHTTPCompleted(n, continuityAnswer), nil
+	}}
+	h, _ := newHTTPContinuity(t, clients(), u, httpContinuityPolicy)
+	next, _ := newHTTPContinuity(t, clients(), u, httpContinuityPolicy)
+	require.Equal(t, 200, httpContinuityRequest(t, h, true, continuityGoal).Code)
+	require.Equal(t, 200, httpContinuityRequest(t, h, false, httpContinuityGoal+","+continuityOutput).Code)
+	prefix := httpContinuityGoal + "," + continuityCall + "," + continuityOutput + ","
+	one, result := continuityBatch(1)
+	inverted := strings.NewReplacer("batch_0", "batch_1", "batch_1", "batch_0").Replace(results)
+	full := prefix + calls + "," + inverted
+	for _, input := range []string{
+		prefix + one + "," + result,
+		prefix + strings.ReplaceAll(one+","+result, "call_batch_0", "call_extra") + "," + calls + "," + results,
+		prefix + strings.ReplaceAll(calls, "lookup", "other") + "," + results,
+		prefix + strings.ReplaceAll(calls+","+results, "batch_1", "unexpected"),
+		prefix + calls + "," + result + "," + result,
+		prefix + calls + "," + results + "," + result,
+		httpContinuityGoal + "," + continuityOutput + "," + calls + "," + results,
+	} {
+		rec := httpContinuityRequest(t, next, true, input)
+		require.GreaterOrEqual(t, rec.Code, 400, input)
+	}
+	require.Len(t, u.bodies, 2)
+	start := make(chan struct{})
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	for _, gateway := range []*OpenAIGatewayHandler{h, next} {
+		go func() {
+			<-start
+			input := full
+			if gateway == next {
+				input = prefix + calls + "," + strings.ReplaceAll(inverted, "call_batch_", "fc_batch_")
+			}
+			responses <- httpContinuityRequest(t, gateway, true, input)
+		}()
+	}
+	close(start)
+	a, b := <-responses, <-responses
+	require.ElementsMatch(t, []int{200, 409}, []int{a.Code, b.Code}, a.Body.String()+b.Body.String())
+	require.Len(t, u.bodies, 3)
+	require.Equal(t, 3, strings.Count(u.bodies[2], "lookup marker 937"))
+	require.NotContains(t, u.bodies[2], "Client-reported tool result")
+	require.NotContains(t, u.bodies[2], "fc_batch_")
+	require.Equal(t, 409, httpContinuityRequest(t, next, false, full).Code)
+	require.Equal(t, 409, httpContinuityRequest(t, h, false, httpContinuityGoal+","+results).Code)
+	require.Len(t, u.bodies, 3)
+}
+
+func TestOpenAIHTTPContinuityHistoryAliases(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, custom := range []bool{false, true} {
+		client := clients()
+		require.NoError(t, client.FlushDB(t.Context()).Err())
+		call, result, alias := continuityCall, continuityOutput, "fc_once"
+		if custom {
+			call = strings.NewReplacer("function_call", "custom_tool_call", "arguments", "input").Replace(call)
+			result, alias = strings.ReplaceAll(result, "function_call_output", "custom_tool_call_output"), "ctc_once"
+		}
+		aliasCall := strings.ReplaceAll(call, "call_once", alias)
+		aliasResult := strings.ReplaceAll(result, "call_once", alias)
+		u := &continuityHTTPUpstream{first: call}
+		h, _ := newHTTPContinuity(t, client, u, httpContinuityPolicy)
+		require.Equal(t, 200, httpContinuityRequest(t, h, true, continuityGoal).Code)
+		require.Equal(t, 200, httpContinuityRequest(t, h, true, result+","+httpContinuityGoal).Code)
+		for _, pair := range []string{call + "," + aliasResult, aliasCall + "," + result, aliasCall + "," + aliasResult, `{"type":"item_reference","id":"call_once"},` + result} {
+			history := continuityGoal + "," + pair
+			rec := httpContinuityRequest(t, h, true, history)
+			require.Equal(t, 409, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), "tool_already_submitted")
+			rec = httpContinuityRequest(t, h, true, history+","+continuityAnswer+","+httpContinuityGoal)
+			require.Equal(t, 200, rec.Code, rec.Body.String())
+			require.Equal(t, 1, strings.Count(u.bodies[len(u.bodies)-1], "lookup marker 937"), pair)
+		}
+		ambiguous := call + "," + aliasCall + "," + result + "," + httpContinuityGoal
+		require.GreaterOrEqual(t, httpContinuityRequest(t, h, true, ambiguous).Code, 400)
+		require.Len(t, u.bodies, 6)
+	}
+}

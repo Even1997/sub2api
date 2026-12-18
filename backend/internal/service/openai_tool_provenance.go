@@ -528,8 +528,8 @@ func (s *OpenAIGatewayService) verifyOpenAIToolInputs(ctx context.Context, r *op
 	r.toolProofStatus = openAIToolProofRejected
 	// A reconnect may bring the original calls as well as the results.
 	// Check prior submissions before projecting or verifying that history.
-	if wsContinuity(ctx).turn && r.toolResult {
-		if err := s.checkReplayedResults(ctx, r, body); err != nil {
+	if p := wsContinuity(ctx); p.turn && r.toolResult && p.matches(r) {
+		if _, err := s.checkSubmittedToolResults(ctx, r, body, false); err != nil {
 			return err
 		}
 	}

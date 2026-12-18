@@ -296,9 +296,23 @@ func (s *OpenAIGatewayService) ForwardOpenAIMediaFile(ctx context.Context, c *gi
 		_, err = io.Copy(c.Writer, io.LimitReader(resp.Body, 100<<20))
 		return err
 	}
+	// A definitive refusal releases the reservation even if the diagnostic
+	// body is truncated or oversized. Keep holds for ambiguous writes and 408.
+	if create && (resp.StatusCode == http.StatusNotImplemented ||
+		(resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout)) {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		err := store.ReleaseOpenAIMediaFileUpload(releaseCtx, userID, token)
+		cancel()
+		if err != nil {
+			return errOpenAIMediaFileStore.WithCause(err)
+		}
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 	if err != nil || len(data) > 1<<20 {
-		return errMediaFileUpstream
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return errMediaFileUpstream
+		}
+		data = nil
 	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
@@ -306,13 +320,8 @@ func (s *OpenAIGatewayService) ForwardOpenAIMediaFile(ctx context.Context, c *gi
 		missing := resp.StatusCode == 404
 		unsupported := missing || resp.StatusCode == 405 || resp.StatusCode == 501 ||
 			(resp.StatusCode == 400 && gjson.GetBytes(data, "error.param").String() == "model" && strings.Contains(strings.ToLower(gjson.GetBytes(data, "error.message").String()), "required"))
-		if create && (unsupported || (resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408)) {
-			if err := store.ReleaseOpenAIMediaFileUpload(finish, userID, token); err != nil {
-				return errOpenAIMediaFileStore.WithCause(err)
-			}
-			if unsupported {
-				return ErrOpenAIFilesUnavailable
-			}
+		if create && unsupported {
+			return ErrOpenAIFilesUnavailable
 		}
 		if !create && missing {
 			return errOpenAIMediaFileNotFound

@@ -120,6 +120,7 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 
 	// In a paired history, only one of each two items provides a context ID.
 	contextIDs := make(map[string]struct{}, len(input)/2)
+	aliases := make(map[string]string)
 	for _, rawItem := range input {
 		item, ok := rawItem.(map[string]any)
 		if !ok {
@@ -138,10 +139,19 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 		}
 		if id := firstNonEmptyString(item["call_id"], item["id"]); id != "" {
 			contextIDs[id] = struct{}{}
+			if itemType == "function_call" || itemType == "custom_tool_call" {
+				pair := codexToolPairID(itemType, id)
+				if _, exists := aliases[pair]; exists {
+					aliases[pair] = "" // No unique issuer. Never guess between aliases.
+				} else {
+					aliases[pair] = id
+				}
+			}
 		}
 	}
 
 	var normalized []any
+	aligned := false
 	keepFrom := 0
 	for i, rawItem := range input {
 		item, ok := rawItem.(map[string]any)
@@ -164,6 +174,15 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 		if _, matched := contextIDs[callID]; matched {
 			continue
 		}
+		if itemType == "function_call_output" || itemType == "custom_tool_call_output" {
+			if original := aliases[codexToolPairID(itemType, callID)]; original != "" {
+				// Native WS keeps the original call ID. Its result must use
+				// the same spelling, even when the client projected the alias.
+				item["call_id"] = original
+				aligned = true
+				continue
+			}
+		}
 
 		if normalized == nil {
 			normalized = make([]any, 0, len(input)-1)
@@ -172,7 +191,7 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 		keepFrom = i + 1
 	}
 	if normalized == nil {
-		return false
+		return aligned
 	}
 	reqBody["input"] = append(normalized, input[keepFrom:]...)
 	return true

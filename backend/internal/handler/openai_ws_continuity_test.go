@@ -47,6 +47,7 @@ type continuitySocket struct {
 	mu       sync.Mutex
 	frames   []string
 	accounts *readableWSAccounts
+	refusals int
 }
 
 func newContinuitySocket(t *testing.T, client *redis.Client, policy string, respond func(int) []string) *continuitySocket {
@@ -55,17 +56,25 @@ func newContinuitySocket(t *testing.T, client *redis.Client, policy string, resp
 }
 
 type continuityChecks struct {
-	desktop          bool
-	metadata, window string
-	limit            int
-	keys             *wsRevalidationKeyRepoStub
-	prompt           *recoveredWSAuditPrompt
+	desktop            bool
+	rejectFirstAccount bool
+	metadata, window   string
+	limit              int
+	keys               *wsRevalidationKeyRepoStub
+	prompt             *recoveredWSAuditPrompt
 }
 
 func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy string, respond func(int) []string, checks continuityChecks) *continuitySocket {
 	t.Helper()
 	socket := &continuitySocket{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if checks.rejectFirstAccount && req.Header.Get("Authorization") == "Bearer test-only" {
+			socket.mu.Lock()
+			socket.refusals++
+			socket.mu.Unlock()
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		conn, err := coderws.Accept(w, req, nil)
 		if err != nil {
 			t.Error(err)
@@ -137,6 +146,12 @@ func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy st
 			cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = 15
 			cfg.Gateway.MaxAccountSwitches = 2
 			socket.accounts = &readableWSAccounts{issue600SwitchRepo: &issue600SwitchRepo{&openAIWSFailoverHandlerAccountRepoStub{accounts: []service.Account{*a}}}}
+			if checks.rejectFirstAccount {
+				backup := *a
+				backup.ID, backup.Priority = a.ID+1, a.Priority+10
+				backup.Credentials = map[string]any{"access_token": "backup", "plan_type": "plus"}
+				socket.accounts.accounts = append(socket.accounts.accounts, backup)
+			}
 			*repo = socket.accounts
 		})
 	t.Cleanup(func() { issue600Finish(t, socket.openAIWSPassthroughHandlerHarness, headers) })
@@ -1099,4 +1114,134 @@ func TestOpenAIWSContinuityUpstreamFailure(t *testing.T) {
 			require.ErrorIs(t, err, service.ErrStickySessionNotFound)
 		})
 	}
+}
+
+func TestDesktopTransportNextBatch(t *testing.T) {
+	clients := issue805Redis(t)
+	const goal = "Summarize the current lookup."
+	for _, tc := range []string{"full", "full_alias", "partial", "changed", "unknown", "alias_goal", "alias_repeat"} {
+		t.Run(tc, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			calls, results := continuityBatch(2)
+			socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
+				switch n {
+				case 1:
+					return []string{continuityCompleted(n, continuityCall)}
+				case 2:
+					return []string{continuityCompleted(n, calls)}
+				}
+				return []string{continuityCompleted(n, continuityAnswer)}
+			}, continuityChecks{desktop: true})
+			send := func(input string) string { return socket.send(t, continuityFrame(input, "", "A", goal)) }
+			require.Equal(t, "completed", send(continuityGoal))
+			require.Equal(t, "completed", send(continuityOutput))
+			prefix := continuityGoal + "," + continuityCall + "," + continuityOutput
+			input := prefix + "," + calls + "," + results
+			switch tc {
+			case "full_alias":
+				input = prefix + "," + calls + "," + strings.ReplaceAll(results, "call_batch_", "fc_batch_")
+			case "partial":
+				one, result := continuityBatch(1)
+				input = prefix + "," + one + "," + result
+			case "changed":
+				input = prefix + "," + strings.ReplaceAll(calls, "lookup", "other") + "," + results
+			case "unknown":
+				input = strings.ReplaceAll(input, "batch_0", "unknown")
+			case "alias_goal", "alias_repeat":
+				input = continuityCall + "," + strings.ReplaceAll(continuityOutput, "call_once", "fc_once")
+				if tc == "alias_goal" {
+					input += "," + continuityAnswer + "," + continuityGoal
+				}
+			}
+			status := send(input)
+			if tc != "full" && tc != "full_alias" && tc != "alias_goal" {
+				require.NotEqual(t, "completed", status)
+				require.Len(t, socket.received(), 2)
+				return
+			}
+			require.Equal(t, "completed", status)
+			frames := socket.received()
+			require.Len(t, frames, 3)
+			if tc == "alias_goal" {
+				require.Equal(t, `["call_once","call_once"]`, gjson.Get(frames[2], "input.#.call_id").Raw)
+				require.Equal(t, 1, strings.Count(frames[2], "lookup marker 937"))
+				return
+			}
+			require.Equal(t, 3, strings.Count(frames[2], "lookup marker 937"))
+			require.NotContains(t, frames[2], "fc_batch_")
+			require.Equal(t, "encrypted_agent_recovery_tool_already_submitted", send(input))
+			require.Len(t, socket.received(), 3)
+		})
+	}
+}
+
+func TestDesktopTransportUnauthorizedBeforeWrite(t *testing.T) {
+	socket := newContinuitySocketWithChecks(t, issue805Redis(t)(), continuityBoth, func(n int) []string {
+		return []string{continuityCompleted(n, continuityAnswer)}
+	}, continuityChecks{desktop: true, rejectFirstAccount: true})
+	require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "A", "")))
+	require.Len(t, socket.received(), 1)
+	socket.mu.Lock()
+	defer socket.mu.Unlock()
+	require.Equal(t, 1, socket.refusals)
+}
+
+func TestDesktopTransportSSEUnauthorizedBeforeWrite(t *testing.T) {
+	var mu sync.Mutex
+	var refused, writes int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.Header.Get("Authorization") {
+		case "Bearer fixture-token-one":
+			mu.Lock()
+			refused++
+			mu.Unlock()
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		case "Bearer fixture-token-two":
+		default:
+			t.Error("unexpected account")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		conn, err := coderws.Accept(w, req, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		_, frame, err := conn.Read(req.Context())
+		if err != nil || gjson.GetBytes(frame, "type").Str != "response.create" {
+			t.Errorf("missing request on backup: %v", err)
+			return
+		}
+		mu.Lock()
+		writes++
+		mu.Unlock()
+		err = conn.Write(req.Context(), coderws.MessageText, []byte(continuityCompleted(1, continuityAnswer)))
+		if err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	accounts := issue715Accounts()
+	for i := range accounts {
+		accounts[i].Concurrency = 1
+		accounts[i].Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": "ctx_pool", "openai_oauth_responses_websockets_v2_enabled": true, "openai_oauth_ws_sse_acceleration": true, "codex_fingerprint_mode": "off"}
+	}
+	httpOut := &continuityHTTPUpstream{}
+	h, _ := newHTTPContinuity(t, issue805Redis(t)(), httpOut, httpContinuityPolicy, accounts...)
+	ws := &h.cfg.Gateway.OpenAIWS
+	ws.Enabled, ws.OAuthEnabled, ws.ResponsesWebsocketsV2 = true, true, true
+	h.gatewayService.UseDesktopWSForTest()
+	h.gatewayService.UseLoopbackWSPoolForTest(uint16(server.Listener.Addr().(*net.TCPAddr).Port))
+	rec := httpContinuityRequest(t, h, true, continuityGoal)
+	require.Equal(t, 200, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "response.completed")
+	require.NotContains(t, rec.Body.String(), "401")
+	require.Empty(t, httpOut.bodies)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, refused)
+	require.Equal(t, 1, writes)
 }

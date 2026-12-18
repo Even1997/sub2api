@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -2001,6 +2002,9 @@ func TestGatewayOpenAIMediaFilesLifecycle(t *testing.T) {
 	send(bob, "GET", file+"/content", "", 404)
 	send(bob, "DELETE", file, "", 404)
 	send(bob, "POST", "/v1/responses", input, 404)
+	for _, kind := range []string{"input_file", "input_image"} {
+		send(bob, "POST", "/v1/responses", strings.Replace(input, "input_video_reference", kind, 1), 404)
+	}
 	send(bob, "POST", "/v1/responses", strings.Replace(input, "file_id", `f\u0069le_Id`, 1), 404)
 	send(alice, "GET", "/v1/files?after=../../invalid", "", 400)
 	require.Len(t, h.upstream.snapshot(), 1)
@@ -2152,4 +2156,78 @@ func TestGatewayVideoReadStopsWhenAccountDisabledBetweenTurns(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, n)
+}
+
+func TestGatewayOpenAIMediaFilesBindAllUploadReferences(t *testing.T) {
+	a := newOAuthVideoTestAccount(804, 2, nil)
+	a.Type = service.AccountTypeAPIKey
+	a.Credentials = map[string]any{"api_key": "fixture", "base_url": "https://native.example/v1"}
+	b := a
+	b.ID = 805
+	b.Priority = 1
+	cache := testutil.NewRedisGatewayCache(t)
+	h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{a, b}, videoRouteOptions{cache: cache})
+	h.upstream.customReply = func(id int64, req *http.Request, body []byte) *http.Response {
+		if req.URL.Path == "/v1/files" {
+			if id != a.ID {
+				return &http.Response{StatusCode: 404, Header: http.Header{}, Body: http.NoBody}
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"object":"file","id":"file-a"}`))}
+		}
+		return nil
+	}
+	req := buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes())
+	req.Header.Del("X-Sub2API-Video-Backend")
+	w := httptest.NewRecorder()
+	h.router.ServeHTTP(w, req)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	for _, kind := range []string{"input_video_reference", "input_file", "input_image", "input_audio"} {
+		text := `{"model":"gpt-5.4","input":[{"role":"user","content":[{"type":"` + kind + `","file_id":"file-a"}]}]}`
+		old := len(h.upstream.snapshot())
+		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(text))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-video-alice")
+		w := httptest.NewRecorder()
+		h.router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, "%s: %s", kind, w.Body.String())
+		calls := h.upstream.snapshot()[old:]
+		require.Len(t, calls, 1)
+		require.Equal(t, a.ID, calls[0].accountID, kind)
+		require.Contains(t, string(calls[0].body), "file-a")
+		other := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(text))
+		other.Header.Set("Content-Type", "application/json")
+		other.Header.Set("Authorization", "Bearer sk-video-bob")
+		w = httptest.NewRecorder()
+		h.router.ServeHTTP(w, other)
+		require.Equal(t, http.StatusNotFound, w.Code, kind)
+		require.Len(t, h.upstream.snapshot(), old+1)
+	}
+}
+
+func TestGatewayOpenAIMediaFilesReleaseDefiniteRejection(t *testing.T) {
+	for _, reply := range []string{"small", "large", "truncated"} {
+		cache := testutil.NewRedisGatewayCache(t)
+		a := newOAuthVideoTestAccount(810, 1, nil)
+		a.Type = service.AccountTypeAPIKey
+		a.Credentials = map[string]any{"api_key": "fixture", "base_url": "https://native.example/v1"}
+		h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{a}, videoRouteOptions{cache: cache})
+		h.upstream.customReply = func(id int64, req *http.Request, body []byte) *http.Response {
+			data := "size exceeded"
+			if reply == "large" {
+				data = strings.Repeat("x", 1048577)
+			}
+			var reader io.Reader = strings.NewReader(data)
+			if reply == "truncated" {
+				reader = io.MultiReader(reader, iotest.ErrReader(io.ErrUnexpectedEOF))
+			}
+			return &http.Response{StatusCode: 413, Header: http.Header{}, Body: io.NopCloser(reader)}
+		}
+		req := buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes())
+		req.Header.Del("X-Sub2API-Video-Backend")
+		w := httptest.NewRecorder()
+		h.router.ServeHTTP(w, req)
+		_, err := cache.(service.OpenAIMediaFileStore).ReserveOpenAIMediaFileUpload(t.Context(), 901, 1, 1, 1<<30)
+		require.NoError(t, err, "rejected upload must not hold user quota")
+		require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	}
 }

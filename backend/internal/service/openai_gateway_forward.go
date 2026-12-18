@@ -100,6 +100,9 @@ func openAIClientModelFromContext(ctx context.Context, fallback string) string {
 }
 
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (result *OpenAIForwardResult, resultErr error) {
+	// Compatibility transforms can remove orphan outputs. Require the
+	// original request to be independently safe before a handshake failover.
+	inbound := body
 	preparedCtx, preparedBody, prepareErr := s.prepareOpenAIAgentOAuthReplay(ctx, account, body)
 	if prepareErr != nil {
 		return nil, prepareErr
@@ -1244,6 +1247,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			written := c != nil && c.Writer != nil && c.Writer.Written()
 			var capacityFailover *UpstreamFailoverError
 			if errors.As(wsErr, &capacityFailover) && !written {
+				if capacityFailover.Reason == "oauth_ws_401" && !openAIMediaInitialInputCanReplay(ctx, inbound) {
+					capacityFailover.NextAccountAction = NextAccountStop
+				}
 				return nil, capacityFailover
 			}
 			if IsOpenAITurnAdmissionError(wsErr) {

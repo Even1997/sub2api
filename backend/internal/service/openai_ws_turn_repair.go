@@ -391,9 +391,39 @@ var ErrOpenAIWSProofChanged = errors.New("WS recovery tool proof changed")
 type openAIWSRepairCache interface {
 	ClaimOpenAIWSRepair(context.Context, []string, map[string]string, string, time.Duration) (bool, error)
 	HasOpenAIWSRepair(context.Context, []string) (bool, error)
+	HasAllOpenAIWSRepairs(context.Context, []string) (bool, error)
 }
 
-func (r *openAIWSAgentRecovery) claimRepair(ctx context.Context, payload []byte) error {
+func (r *openAIWSAgentRecovery) verifyPairedBatch(ctx context.Context, a *Account, last *openAIAgentRecoveryDelivery, b *openAIPairedToolBatch, source, payload []byte) (map[string]string, error) {
+	scope, h := r.request, &r.localHistory
+	window := openAIWSPayloadCodexWindowID(source)
+	if !h.ready || h.anchor != r.completedBridge || h.anchor.response == "" || h.anchor != openAIWSBridgeAnchor(scope, a, h.anchor.response) ||
+		(window != "" && window != h.window) || (scope.shadowModel != "" && scope.shadowModel != h.clientModel) ||
+		scope.owner != nil || scope.preservesHistory() || len(scope.items) != 0 ||
+		!openAIWSContinuityFrame(source) || !openAIWSContinuityFrame(payload) || gjson.GetBytes(payload, "previous_response_id").Exists() ||
+		openAIAgentRecoveryInputDigest(b.input) != openAIAgentRecoveryInputDigest(payload) ||
+		wsContinuity(ctx).identity != CyberSessionExplicitBlockKey(scope.keyID, r.c, source) ||
+		len(last.wsToolReceipts) != len(b.kinds) || len(last.tools) != len(b.kinds) {
+		return nil, openAIRecoveryDiagnosticError("tool_already_submitted", "tool_duplicate", scope)
+	}
+	for _, id := range b.ids {
+		key := scope.toolKey(id)
+		proof := r.deliveredTools[scope.model+"\x00"+id]
+		if proof.conflicted || proof.accountID != h.anchor.account || proof.config != h.anchor.config ||
+			proof.fingerprint != b.fingerprints[key] || last.tools[key].fingerprint != proof.fingerprint || !strings.HasPrefix(last.wsToolReceipts[key], "local:") {
+			return nil, openAIRecoveryDiagnosticError("tool_already_submitted", "tool_duplicate", scope)
+		}
+	}
+	if !r.service.continuityStillAllowed(ctx, scope, false) {
+		return nil, openAIAgentRecoveryError("route_changed")
+	}
+	if err := r.service.checkSharedResponseAccount(ctx, scope.groupID, h.anchor.response, a.ID); err != nil {
+		return nil, err
+	}
+	return last.wsToolReceipts, nil
+}
+
+func (r *openAIWSAgentRecovery) claimRepair(ctx context.Context, payload []byte, pairedProofs map[string]string) error {
 	scope := r.request
 	var keys []string
 	var proofs map[string]string
@@ -414,6 +444,11 @@ func (r *openAIWSAgentRecovery) claimRepair(ctx context.Context, payload []byte)
 		}
 		if len(keys) == 0 {
 			keys = append(keys, scope.toolKey(openAIToolHash([]any{"root", p.anchor.response, p.source})))
+		}
+	} else if pairedProofs != nil {
+		kind, proofs = "paired_batch", pairedProofs
+		for key := range proofs {
+			keys = append(keys, key)
 		}
 	} else if p := scope.historyRepair; p != nil {
 		proofs = make(map[string]string, len(scope.toolProofs))
@@ -460,63 +495,204 @@ func (r *openAIWSAgentRecovery) unknownRepairResult() error {
 	return openAIWSAgentRecoveryClose(openAIRecoveryDiagnosticError("result_unknown", "ws_result_unknown", r.request))
 }
 
-// A client may resend just the outputs after a lost acknowledgement, even
-// without another window change. Paired history in a later task is not a
-// second submission. A new socket can also resend an old result after an
-// unrelated successful turn. A call/result pair alone can also be a resend,
-// so exempt only historical pairs followed by a new readable user turn.
-func (s *OpenAIGatewayService) checkReplayedResults(ctx context.Context, scope *openAIAgentRecoveryRequest, source []byte) error {
-	p := wsContinuity(ctx)
-	// A retry need not repeat optional transport fields such as store.
-	// Eligibility for a *new* repair must never exempt a duplicate result.
-	if !p.turn || !scope.toolResult || !p.matches(scope) {
-		return nil
-	}
-	return s.checkSubmittedToolResults(ctx, scope, source)
+type openAIPairedToolBatch struct {
+	kinds, fingerprints map[string]string
+	ids                 []string
+	input               []byte
 }
 
-func (s *OpenAIGatewayService) checkSubmittedToolResults(ctx context.Context, scope *openAIAgentRecoveryRequest, source []byte) error {
-	var keys, current []string
-	paired := make(map[string]string)
-	parseRawJSONView(source).Get("input").ForEach(func(_, item gjson.Result) bool {
+// An old claim can be historical only before a complete new batch. Never
+// skip unpaired results, a partial parallel batch or an unsubmitted prefix.
+// The transport still has to verify delivery and claim the tail atomically.
+func nextPairedToolBatch(scope *openAIAgentRecoveryRequest, source []byte) (*openAIPairedToolBatch, []string) {
+	root := parseRawJSONView(source)
+	if len(source) > openAIWSLocalHistoryLimit || !utf8.Valid(source) || !openAIEncryptedJSONUnambiguous(source) ||
+		root.Get("previous_response_id").Exists() || root.Get("conversation").Exists() || openAIWSHasOpaqueField(root.Get("input"), 0) {
+		return nil, nil
+	}
+	items := root.Get("input").Array()
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].Get("role").Str == "user" && openAI409ReadableText(items[i].Get("content")) {
+			items = items[i+1:]
+			break
+		}
+	}
+	var prior []string
+	var batch *openAIPairedToolBatch
+	pending := make(map[string]string)
+	for _, item := range items {
 		kind, id := item.Get("type").Str, item.Get("call_id").Str
 		switch kind {
 		case "", "message":
+			if len(pending) != 0 || !openAIWSPlainItem([]byte(item.Raw)) {
+				return nil, nil
+			}
+		case "function_call", "custom_tool_call":
+			if len(pending) == 0 {
+				if batch != nil {
+					for key := range batch.kinds {
+						prior = append(prior, key)
+					}
+				}
+				batch = &openAIPairedToolBatch{kinds: make(map[string]string), fingerprints: make(map[string]string)}
+			}
+			fp, ok := openAIToolFingerprint(item)
+			if !ok || len(batch.kinds) != len(pending) || len(pending) >= 64 {
+				return nil, nil
+			}
+			key := scope.toolKey(id)
+			pending[codexToolPairID(kind, id)] = key
+			batch.ids = append(batch.ids, id)
+			batch.kinds[key] = kind + "_output"
+			batch.fingerprints[key] = fp
+		case "function_call_output", "custom_tool_call_output":
+			pair := codexToolPairID(kind, id)
+			key := pending[pair]
+			if key == "" || batch.kinds[key] != kind || !openAIWSPlainItem([]byte(item.Raw)) {
+				return nil, nil
+			}
+			delete(pending, pair)
+		default:
+			return nil, nil
+		}
+	}
+	if len(pending) != 0 || len(prior) == 0 {
+		return nil, nil
+	}
+	return batch, prior
+}
+
+type openAIToolResultCheck struct {
+	hasContext, unpaired bool
+	next                 *openAIPairedToolBatch
+}
+
+// A retry need not repeat optional transport fields such as store. Eligibility
+// for a new repair must never exempt a duplicate, even on a different socket.
+func (s *OpenAIGatewayService) checkSubmittedToolResults(ctx context.Context, scope *openAIAgentRecoveryRequest, source []byte, allowNext bool) (openAIToolResultCheck, error) {
+	var check openAIToolResultCheck
+	var keys, current []string
+	paired, refs := make(map[string]string), make(map[string]bool)
+	seen := make(map[string]bool)
+	var ambiguous, aliased bool
+	parseRawJSONView(source).Get("input").ForEach(func(_, item gjson.Result) bool {
+		kind, id := item.Get("type").Str, item.Get("call_id").Str
+		switch {
+		case kind == "" || kind == "message":
 			if item.Get("role").Str == "user" && openAI409ReadableText(item.Get("content")) {
 				current = current[:0]
 			}
-		case "function_call", "custom_tool_call":
-			paired[id] = kind + "_output"
-		case "function_call_output", "custom_tool_call_output":
-			if id != "" {
-				if paired[id] == kind {
-					current = append(current, id)
-				} else {
-					keys = append(keys, scope.toolKey(id))
-				}
+		case kind == "item_reference":
+			check.hasContext = true
+			refs[item.Get("id").Str] = true
+		case isCodexToolCallContextItemType(kind) && !isCodexVideoCallItemType(kind):
+			check.hasContext = true
+			if id == "" {
+				id = item.Get("id").Str
 			}
-			delete(paired, id)
+			if kind != "function_call" && kind != "custom_tool_call" {
+				// Shell, MCP and legacy tool calls use their literal ID.
+				refs[id] = true
+			} else if id != "" {
+				pair := codexToolPairID(kind, id)
+				if seen[pair] {
+					ambiguous = true
+					return false
+				}
+				seen[pair] = true
+				paired[pair] = id
+			}
+		case kind == "function_call_output" || kind == "custom_tool_call_output":
+			if id == "" {
+				check.unpaired = true
+				break
+			}
+			pair := codexToolPairID(kind, id)
+			call := paired[pair]
+			aliased = aliased || (call != "" && call != id)
+			if call == "" && !refs[id] {
+				check.unpaired = true
+				keys = appendToolResultIDs(keys, id, pair, call)
+			} else {
+				current = appendToolResultIDs(current, id, pair, call)
+			}
+			delete(paired, pair)
+			delete(refs, id)
 		}
 		return true
 	})
-	for _, id := range current {
-		keys = append(keys, scope.toolKey(id))
+	if ambiguous {
+		return check, openAIRecoveryDiagnosticError("tool_pair_mismatch", "tool_duplicate", scope)
+	}
+	keys = append(keys, current...)
+	for i, id := range keys {
+		keys[i] = scope.toolKey(id)
 	}
 	if len(keys) == 0 {
-		return nil
+		return check, nil
 	}
 	cache, ok := s.cache.(openAIWSRepairCache)
 	if !ok {
-		return openAIAgentRecoveryError("store_unavailable")
+		return check, openAIAgentRecoveryError("store_unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	used, err := cache.HasOpenAIWSRepair(ctx, keys)
 	if err != nil {
-		return openAIAgentRecoveryError("store_unavailable")
+		return check, openAIAgentRecoveryError("store_unavailable")
 	}
-	if used {
-		return openAIRecoveryDiagnosticError("tool_already_submitted", "tool_duplicate", scope)
+	if !used {
+		return check, nil
 	}
-	return nil
+	counts := scope.diagnostics.tools
+	if allowNext && !check.unpaired && counts.results > 1 && counts.invalid == 0 && counts.duplicate == 0 && counts.incomplete == 0 {
+		if batch, prior := nextPairedToolBatch(scope, source); batch != nil {
+			all, err := cache.HasAllOpenAIWSRepairs(ctx, prior)
+			if err != nil {
+				return check, openAIAgentRecoveryError("store_unavailable")
+			}
+			if all {
+				batch.input = source
+				if aliased {
+					// Derive the permitted alias projection from the original
+					// frame. No cleanup, removal or reordering is allowed here.
+					var body map[string]any
+					if err := decodeOpenAIJSONUseNumber(source, &body); err != nil {
+						return check, openAIAgentRecoveryError("wire_changed")
+					}
+					items, _ := body["input"].([]any)
+					sanitizeOpenAIResponsesOrphanToolOutputs(body, items, false)
+					aligned, _ := body["input"].([]any)
+					if len(aligned) != len(items) {
+						return check, openAIAgentRecoveryError("wire_changed")
+					}
+					batch.input, err = json.Marshal(body)
+					if err != nil {
+						return check, openAIAgentRecoveryError("wire_changed")
+					}
+				}
+				check.next = batch
+				return check, nil
+			}
+		}
+	}
+	return check, openAIRecoveryDiagnosticError("tool_already_submitted", "tool_duplicate", scope)
+}
+
+// Existing Redis keys are hashes of the issuer's literal ID. Look up both
+// spellings without changing those keys or trusting an alias as a receipt.
+func appendToolResultIDs(ids []string, id, pair, call string) []string {
+	ids = append(ids, id)
+	if pair != id {
+		ids = append(ids, pair)
+	}
+	if call != "" && call != id && call != pair {
+		ids = append(ids, call)
+	}
+	if _, suffix, ok := strings.Cut(pair, "_"); ok && (strings.HasPrefix(pair, "fc_") || strings.HasPrefix(pair, "ctc_")) {
+		if legacy := "call_" + suffix; legacy != id && legacy != call {
+			ids = append(ids, legacy)
+		}
+	}
+	return ids
 }

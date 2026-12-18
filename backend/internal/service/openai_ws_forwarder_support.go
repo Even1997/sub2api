@@ -428,6 +428,31 @@ func (s *OpenAIGatewayService) handleOpenAIWSDialTransientFailure(ctx context.Co
 	s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalModel)
 }
 
+// A refused upgrade hasn't sent response.create. Only a fresh, unbound
+// request may switch accounts. Never treat the upstream 401 as a user Key
+// error or revoke credentials based on a bodyless plugin response.
+func (s *OpenAIGatewayService) oauthWSHandshakeFailure(ctx context.Context, account *Account, model string, initial bool, input []byte) *UpstreamFailoverError {
+	if !ordinaryCodexOAuthAccount(account, model) {
+		return nil
+	}
+	s.BlockAccountScheduling(account, time.Time{}, "oauth_ws_401")
+	if rl := s.rateLimitService; rl != nil && rl.tokenCacheInvalidator != nil {
+		state, cancel := openAIAccountStateContext(ctx)
+		defer cancel()
+		if err := rl.tokenCacheInvalidator.InvalidateToken(state, account); err != nil {
+			logOpenAIWSModeInfo("oauth_ws_cache_invalidation_failed account_id=%d", account.ID)
+		}
+	}
+	failure := &UpstreamFailoverError{
+		StatusCode: http.StatusUnauthorized, Scope: GatewayFailureScopeAccount,
+		NextAccountAction: NextAccountStop, Reason: "oauth_ws_401",
+	}
+	if initial && ctx.Err() == nil && !isFocusedRoutingAccount(ctx, account) && openAIMediaInitialInputCanReplay(ctx, input) {
+		failure.NextAccountAction = NextAccountRetry
+	}
+	return failure
+}
+
 func isOpenAIWSTokenEvent(eventType string) bool {
 	eventType = strings.TrimSpace(eventType)
 	if eventType == "" {

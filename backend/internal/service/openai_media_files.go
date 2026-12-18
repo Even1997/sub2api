@@ -182,21 +182,28 @@ func (a *Account) supportsOpenAIFiles() bool {
 }
 
 // Use the same type list for the negative probe and the decoded block check.
-var openAIMediaFileTypes = []string{"input_audio", "input_video_reference", "video_read_call", "video_metadata_call"}
+var openAIHostedMediaTypes = []string{"input_audio", "input_video_reference", "video_read_call", "video_metadata_call"}
+var openAIMediaFileTypes = append(openAIHostedMediaTypes, "input_file", "input_image")
 
-// Unlike input_file/image, these new Responses parts can only reference
-// uploads made by this user via Files. Inspect message, tool and replay items.
-func openAIMediaFileIDs(body []byte) []string {
-	if !openAIMediaMayHaveFileID(body, openAIMediaFileTypes...) {
+// Scan message, tool and replay items both at selection and immediately before sending.
+func openAIMediaFileIDs(body []byte, types []string) []string {
+	if !openAIMediaMayHaveFileID(body, types...) {
 		return nil
 	}
 	var ids []string
 	visit := func(part gjson.Result) {
-		if openAIMediaFileBlockType(part, openAIMediaFileTypes...) {
+		if openAIMediaFileBlockType(part, types...) {
 			eachFileField(part, "file_id", func(id gjson.Result) {
-				if id.Type != gjson.Null {
-					ids = append(ids, id.Str)
+				if id.Type == gjson.Null {
+					return
 				}
+				// Legacy attachments have provider-specific IDs. Only Files IDs
+				// must resolve to their original account for these two part types.
+				if id.Type == gjson.String && !strings.HasPrefix(id.Str, "file-") && !strings.HasPrefix(id.Str, "file_") &&
+					!openAIMediaFileBlockType(part, openAIHostedMediaTypes...) {
+					return
+				}
+				ids = append(ids, id.Str)
 			})
 		}
 	}
@@ -221,7 +228,7 @@ func (s *OpenAIGatewayService) BindOpenAIMediaFiles(ctx context.Context, userID 
 	if openaivideo.HasBridgeFileReference(body) {
 		return ctx, invalidFileRequest("Staged video requires non-streaming POST /v1/responses")
 	}
-	ids := openAIMediaFileIDs(body)
+	ids := openAIMediaFileIDs(body, openAIMediaFileTypes)
 	if len(ids) == 0 {
 		if ctx.Value(openAIMediaBindingKey{}) != nil {
 			ctx = context.WithValue(ctx, openAIMediaBindingKey{}, nil)
@@ -240,7 +247,14 @@ func (s *OpenAIGatewayService) CheckOpenAIMediaFiles(ctx context.Context, key *A
 	if openaivideo.HasBridgeFileReference(body) {
 		return invalidFileRequest("Staged video requires non-streaming POST /v1/responses")
 	}
-	ids := openAIMediaFileIDs(body)
+	// Internal adapter calls without a Files principal may contain their own
+	// attachments (e.g. Excel BPS). Gateway requests and bound retries must
+	// always revalidate Files ownership. Hosted audio/video always require it.
+	types := openAIMediaFileTypes
+	if key == nil && s.cache == nil && ctx.Value(openAIMediaBindingKey{}) == nil {
+		types = openAIHostedMediaTypes
+	}
+	ids := openAIMediaFileIDs(body, types)
 	if len(ids) == 0 {
 		return nil
 	}

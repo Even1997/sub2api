@@ -61,12 +61,21 @@ func (c *gatewayCache) ClaimOpenAIWSRepair(ctx context.Context, scopes []string,
 }
 
 func (c *gatewayCache) HasOpenAIWSRepair(ctx context.Context, scopes []string) (bool, error) {
+	n, err := c.countOpenAIWSRepairs(ctx, scopes)
+	return n > 0, err
+}
+
+func (c *gatewayCache) HasAllOpenAIWSRepairs(ctx context.Context, scopes []string) (bool, error) {
+	n, err := c.countOpenAIWSRepairs(ctx, scopes)
+	return n == int64(len(scopes)), err
+}
+
+func (c *gatewayCache) countOpenAIWSRepairs(ctx context.Context, scopes []string) (int64, error) {
 	keys, err := openAIWSRepairKeys(scopes)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	n, err := c.rdb.Exists(ctx, keys...).Result()
-	return n > 0, err
+	return c.rdb.Exists(ctx, keys...).Result()
 }
 
 func openAIWSRepairKeys(scopes []string) ([]string, error) {

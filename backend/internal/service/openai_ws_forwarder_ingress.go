@@ -1932,6 +1932,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				account.ProxyID != nil && account.Proxy != nil,
 			)
 			var dialErr *openAIWSDialError
+			if errors.As(acquireErr, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusUnauthorized {
+				initial := turn == 1 && !forceNewConn && !forcePreferredConn && preferred == "" && !smartStrict &&
+					!historyRepair && firstPayload.previousResponseID == "" && turnState == "" && OpenAIWSIngressCanFailover(ctx, c)
+				if failure := s.oauthWSHandshakeFailure(ctx, account, canonicalModel, initial, firstClientMessage); failure != nil && failure.ShouldRetryNextAccount() {
+					return nil, failure
+				}
+			}
 			if errors.As(acquireErr, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
 				s.persistOpenAIWSRateLimitSignal(ctx, account, dialErr.ResponseHeaders, nil, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(acquireErr.Error()), canonicalModel)
 				return nil, s.newOpenAIWSRateLimitFailoverError(account, dialErr.ResponseHeaders, nil, acquireErr.Error())

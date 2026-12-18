@@ -24,6 +24,17 @@ type FunctionCallOutputValidation struct {
 	HasItemReferenceForAllCallIDs      bool
 }
 
+// Keep the raw identity for receipts. Aliases only pair local history and
+// look up prior claims, never grant a proof for a different call.
+func codexToolPairID(kind, id string) string {
+	switch kind {
+	case "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output":
+		return normalizeCodexCallIDForItemType(kind, id)
+	default:
+		return id
+	}
+}
+
 func isCodexToolCallItemType(typ string) bool {
 	return isCodexToolCallContextItemType(typ) || isCodexToolCallOutputItemType(typ)
 }

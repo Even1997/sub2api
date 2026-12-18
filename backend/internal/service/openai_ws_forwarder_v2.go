@@ -411,6 +411,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			account.ProxyID != nil && account.Proxy != nil,
 		)
 		var dialErr *openAIWSDialError
+		if accelerateHTTPSSE && errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusUnauthorized {
+			initial := attempt == 1 && anchor == nil && previousResponseID == "" && preferredConnID == "" &&
+				turnState == "" && c != nil && c.Writer != nil && !c.Writer.Written()
+			if failure := s.oauthWSHandshakeFailure(ctx, account, mappedModel, initial, payloadAsJSONBytes(reqBody)); failure != nil {
+				return nil, failure
+			}
+		}
 		if errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
 			s.persistOpenAIWSRateLimitSignal(ctx, account, dialErr.ResponseHeaders, nil, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()), mappedModel)
 		}
