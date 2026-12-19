@@ -181,6 +181,34 @@ it('keeps final-egress content values separate from failed attempts and the sele
   }
 })
 
+it('shows WS turn receipt separately from SSE delivery and leaves absent text unknown', async () => {
+  mocks.get.mockResolvedValue({ retention_days: 30, traces: [{
+    trace_id: 'turn-1', total_ms: 850, status: 0, spans: [], events: { first_semantic: 300 },
+    attempts: [{ kind: 'egress', route: { upstream: 'websocket' }, number: 1, start_ms: 0, end_ms: 850,
+      events: { first_upstream_event: 0, first_semantic: 300 } }]
+  }] })
+  const wrapper = mount(UsageTimingDialog, {
+    props: { record: { ...row(7), stream: true, openai_ws_mode: true, content_timing: {
+      upstream_event_first_ms: 0, semantic_first_ms: 300, reasoning_first_ms: 301, visible_text_first_ms: null,
+      response_byte_first_ms: null, status: 'observed', source: 'native_websocket_events',
+      scope: 'final_attempt_offsets_from_ws_turn_start', reasoning_streaming_capability: 'unknown', capability_source: 'none'
+    } } },
+    ...options
+  })
+  await flushPromises()
+  expect(wrapper.get('[data-testid="final-content-event"]').text()).toContain('requestTiming.upstreamEventShort')
+  expect(wrapper.get('[data-testid="final-content-event"] dd').text()).toBe('<1ms')
+  expect(wrapper.get('[data-testid="final-content-text"] dd').text()).toBe('—')
+  expect(wrapper.text()).toContain('requestTiming.fields.first_upstream_event')
+  expect(wrapper.text()).not.toContain('requestTiming.fields.first_sse_event_flush')
+  expect(wrapper.text()).not.toContain('requestTiming.fields.first_output_flush')
+  expect(wrapper.text()).not.toContain('requestTiming.fields.downstream_bytes')
+  expect(wrapper.text()).not.toContain('requestTiming.fields.request_bytes')
+  expect(wrapper.text()).toContain('requestTiming.turnTotal')
+  expect(wrapper.text()).not.toContain('requestTiming.timeline')
+  wrapper.unmount()
+})
+
 it('leaves invalid final-content timings unknown instead of displaying negative or non-finite values', async () => {
   mocks.get.mockResolvedValue({ traces: [], retention_days: 30 })
   const wrapper = mount(UsageTimingDialog, {

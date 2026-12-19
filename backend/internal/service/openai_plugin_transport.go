@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 )
 
 func (route *pluginRoute) desktopTransportReady() bool {
@@ -90,6 +92,10 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	if err := regionalMeterHTTPRequest(request); err != nil {
 		return nil, err
 	}
+	// A physical HTTP retry is a child of this attempt. A plugin annotates
+	// the same attempt at dispatch without claiming a physical HTTP trace.
+	request, timing := requesttiming.StartAttempt(request, account.ID, int64Value(opsUpstreamProxyID(account)))
+	defer func() { timing.Response(result, resultErr) }()
 	defer func() {
 		if result != nil {
 			result = s.wrapSafetyPromptResponse(result, safetyInfo)

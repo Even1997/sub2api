@@ -1092,7 +1092,7 @@ describe('UsageTable compact user records', () => {
       },
     })
     expect(wrapper.findAll('[data-testid="timing"]').map((cell) => cell.text())).toEqual([
-      ...['-', '0ms', '345ms', '5.20s', '1m 1s', '1h 2m'].map((duration, index) => `Server TTFT (legacy)${index ? (index - 1) * 100 + 'ms' : '-'}Server total (legacy)${duration}Cache rate-`),
+      ...['-', '0ms', '345ms', '5.20s', '1m 1s', '1h 2m'].map((duration, index) => `Server TTFT (legacy)${index ? (index - 1) * 100 + 'ms' : '-'}Server total${duration}Cache rate-`),
     ])
     expect(wrapper.find('[data-testid="latency-tps"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="tps"]')).toHaveLength(6)
@@ -1110,7 +1110,7 @@ describe('UsageTable compact user records', () => {
     })
     const cell = wrapper.find('[data-testid="latency-bar"]').element.parentElement!
     expect(cell.textContent).toContain('Server TTFT (legacy)')
-    expect(cell.textContent).toContain('Server total (legacy)')
+    expect(cell.querySelector('.row-start-2.col-start-2')?.textContent).toBe('Server total')
     expect(cell.textContent).toContain('12.32s')
     expect(cell.textContent).toContain('21.57s')
     expect(cell.querySelector('.text-amber-600')?.textContent).toBe('12.32s')

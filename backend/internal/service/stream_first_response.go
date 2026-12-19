@@ -104,6 +104,13 @@ func storedStreamFirstTokenMs(enabled bool, responseMs int, eventMs *int) *int {
 	return &ms
 }
 
+func streamTimingMode(firstResponse bool, ttftMode string) string {
+	if firstResponse {
+		return "first_response"
+	}
+	return ttftMode
+}
+
 func reportedOpenAIFirstTokenMs(enabled bool, mode string, responseMs int, eventMs *int) *int {
 	// Default timing uses response arrival, but only after the stream has
 	// produced output. Metadata alone cannot establish a successful sample.

@@ -13,6 +13,8 @@ func timingTerminal(event string) string {
 		return "failed"
 	case "response.incomplete":
 		return "incomplete"
+	case "response.cancelled", "response.canceled":
+		return "canceled"
 	}
 	return ""
 }

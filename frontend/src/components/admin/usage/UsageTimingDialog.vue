@@ -10,10 +10,10 @@
           <h4 class="font-semibold">{{ t('requestTiming.contentTitle') }}</h4>
           <NewFeatureBadge v-if="noticeUserId != null && !observerMode" :notice-id="NEW_FEATURE_NOTICES.streamFirstEventTiming" :user-id="noticeUserId" />
         </div>
-        <p class="mt-2 text-xs leading-relaxed text-gray-500 dark:text-gray-400">{{ t('requestTiming.contentOrigin') }} {{ t('requestTiming.contentTraceScope') }}</p>
-        <dl class="mt-3 grid gap-3 sm:grid-cols-2">
+        <p class="mt-2 text-xs leading-relaxed text-gray-500 dark:text-gray-400">{{ t(wsTurn ? 'requestTiming.wsContentOrigin' : 'requestTiming.contentOrigin') }} <span v-if="traces.length > 1">{{ t('requestTiming.contentTraceScope') }}</span></p>
+        <dl class="mt-3 grid gap-x-8 gap-y-3 sm:grid-cols-2">
           <div v-for="item in finalContentTimings" :key="item.key" :data-testid="`final-content-${item.key}`" class="flex justify-between gap-4 text-sm">
-            <dt class="text-gray-500">{{ item.label }}</dt><dd class="font-medium tabular-nums">{{ contentMs(item.value) }}</dd>
+            <dt class="text-gray-500 dark:text-gray-400">{{ item.label }}</dt><dd class="font-medium tabular-nums">{{ contentMs(item.value) }}</dd>
           </div>
         </dl>
       </section>
@@ -44,7 +44,7 @@
         </div>
         <p class="text-xs leading-relaxed text-gray-500 dark:text-gray-400">{{ t('requestTiming.scope') }}</p>
         <p class="text-sm"><strong>{{ t('usage.latencyTps') }} {{ formatUsageOutputTps(record) ?? '—' }}</strong> · {{ t('requestTiming.tpsNote') }}</p>
-        <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('requestTiming.health.attemptGuide') }}</p>
+        <p v-if="trace.attempts.some(a => a.kind === 'http')" class="text-xs text-gray-500 dark:text-gray-400">{{ t('requestTiming.health.attemptGuide') }}</p>
         <p v-if="trace.truncated" class="text-amber-600">{{ t('requestTiming.truncated') }}</p>
         <div class="grid gap-4 lg:grid-cols-3">
           <section v-for="group in groups" :key="group.title" class="rounded-xl border border-gray-200 p-4 dark:border-dark-600">
@@ -52,7 +52,7 @@
             <dl class="space-y-3"><div v-for="row in group.rows" :key="row.name" class="flex justify-between gap-4 text-sm"><dt class="text-gray-500">{{ row.name }}</dt><dd class="shrink-0 text-right font-medium tabular-nums" :class="TIMING_TEXT[row.health]">{{ row.value }}<span v-if="row.health !== 'neutral'" class="mt-0.5 block text-[10px] font-normal">{{ healthLabel(row.health) }}</span></dd></div></dl>
           </section>
         </div>
-        <section class="rounded-xl border border-gray-200 p-4 dark:border-dark-600">
+        <section v-if="orderedSpans.length" class="rounded-xl border border-gray-200 p-4 dark:border-dark-600">
           <h4 class="mb-3 font-semibold">{{ t('requestTiming.timeline') }}</h4>
           <p class="mb-3 text-xs text-gray-500">{{ t('requestTiming.overlap') }}</p>
           <div v-for="(span, i) in orderedSpans" :key="i" class="mb-3">
@@ -109,8 +109,14 @@ const flag = (name: string, value: boolean | null | undefined, goodValue: boolea
 const statusHealth = (status: number): TimingHealth => status >= 500 ? 'critical' : status >= 400 ? 'warn' : status >= 200 && status < 300 ? 'good' : 'neutral'
 const serverFirstMs = computed(() => props.record?.queue_timing?.status === 'measured' ? props.record.queue_timing.server_first_token_ms : null)
 const serverTotalMs = computed(() => props.record?.queue_timing?.status === 'measured' ? props.record.queue_timing.server_duration_ms : null)
+// WS-accelerated HTTP still writes SSE. Only a WS client turn reports upstream receipt.
+const wsTurn = computed(() => props.record?.content_timing?.scope === 'final_attempt_offsets_from_ws_turn_start')
+const wsTrace = computed(() => trace.value
+  ? trace.value.attempts.some(attempt => attempt.events.first_upstream_event != null)
+  : wsTurn.value)
 const finalContentTimings = computed(() => [
-  { key: 'event', label: t('requestTiming.eventShort'), value: props.record?.content_timing?.sse_event_first_ms },
+  { key: 'event', label: t(wsTurn.value ? 'requestTiming.upstreamEventShort' : 'requestTiming.eventShort'),
+    value: wsTurn.value ? props.record?.content_timing?.upstream_event_first_ms : props.record?.content_timing?.sse_event_first_ms },
   { key: 'semantic', label: t('requestTiming.semanticShort'), value: props.record?.content_timing?.semantic_first_ms },
   { key: 'reasoning', label: t('requestTiming.reasoningShort'), value: props.record?.content_timing?.reasoning_first_ms },
   { key: 'text', label: t('requestTiming.textShort'), value: props.record?.content_timing?.visible_text_first_ms },
@@ -118,19 +124,21 @@ const finalContentTimings = computed(() => [
 const summaries = computed(() => [
   { label: t('requestTiming.legacyFirst'), value: props.record?.first_token_ms, scale: 'first' as const },
   { label: t('requestTiming.serverFirst'), value: serverFirstMs.value, scale: 'first' as const },
-  { label: t('requestTiming.legacyTotal'), value: props.record?.duration_ms, scale: 'total' as const },
+  { label: t('requestTiming.detailLegacyTotal'), value: props.record?.duration_ms, scale: 'total' as const },
   { label: t('requestTiming.serverTotal'), value: serverTotalMs.value, scale: 'total' as const },
-  { label: t('requestTiming.requestTotal'), value: trace.value?.total_ms, scale: 'total' as const },
+  { label: t(wsTrace.value ? 'requestTiming.turnTotal' : 'requestTiming.requestTotal'), value: trace.value?.total_ms, scale: 'total' as const },
   { label: label('first_semantic'), value: trace.value?.events.first_semantic, scale: 'first' as const },
-  { label: label('first_visible'), value: trace.value?.events.first_visible, scale: 'first' as const },
-  { label: label('first_output_flush'), value: trace.value?.events.first_output_flush, scale: 'first' as const }
+  ...(wsTrace.value ? [] : [
+    { label: label('first_visible'), value: trace.value?.events.first_visible, scale: 'first' as const },
+    { label: label('first_output_flush'), value: trace.value?.events.first_output_flush, scale: 'first' as const }
+  ])
 ].map(item => ({ ...item, health: timingHealth(item.value, item.scale) })))
 const diagnosis = computed(() => {
   const d = trace.value
   if (!d) return ''
   if (d.outcome === 'failed' || d.terminal === 'failed' || d.downstream_error || d.status >= 400) return t('requestTiming.health.failed')
-  if (d.client_disconnect || d.canceled || d.terminal === 'incomplete') return t('requestTiming.health.interrupted')
-  const first = d.events.first_visible ?? d.events.first_semantic
+  if (d.client_disconnect || d.canceled || d.terminal === 'incomplete' || d.terminal === 'canceled') return t('requestTiming.health.interrupted')
+  const first = d.events.first_visible ?? d.events.first_visible_text ?? d.events.first_semantic
   if (first == null) return t('requestTiming.health.insufficient')
   return t(timingHealth(first, 'first') === 'good' ? 'requestTiming.health.firstGood' : 'requestTiming.health.firstSlow', { time: ms(first) })
 })
@@ -143,6 +151,7 @@ const groups = computed(() => {
   const d = trace.value
   if (!d) return []
   const e = d.events
+  if (wsTrace.value) return []
   return [
     { title: t('requestTiming.inbound'), rows: [
       timed('body_read_start', e.body_read_start, 'neutral'), timed('body_first_wait', delta(e, 'body_read_start', 'body_first_byte')),
@@ -172,8 +181,14 @@ function attemptTitle(a: TimingAttempt): string {
 }
 function attemptRows(a: TimingAttempt): DetailRow[] {
   const e = a.events
+  const eventFields = [
+    wsTrace.value ? 'first_upstream_event' : 'first_sse_event_flush',
+    'first_semantic', 'first_reasoning', 'first_visible_text', ...(wsTrace.value ? [] : ['first_visible'])
+  ].map(name => timed(name, e[name], 'neutral'))
+  const total = timed('attempt_total', a.end_ms == null ? undefined : a.end_ms - a.start_ms, 'neutral')
+  if (a.route?.upstream === 'websocket') return [total, ...eventFields]
   return [
-    timed('attempt_total', a.end_ms == null ? undefined : a.end_ms - a.start_ms, 'neutral'), row('status', a.status > 0 ? String(a.status) : t('requestTiming.missing'), statusHealth(a.status)),
+    total, row('status', a.status > 0 ? String(a.status) : t('requestTiming.missing'), statusHealth(a.status)),
     row('transport_result', a.cleanup_canceled ? t('requestTiming.health.normalClose') : a.error === 'canceled' && !a.terminal ? t('requestTiming.health.legacyCancel') : a.error ? t(`requestTiming.${a.error}`) : t('requestTiming.health.noTransportError'), a.error ? (a.error === 'canceled' ? 'warn' : 'critical') : a.cleanup_canceled ? 'good' : 'neutral'),
     // A new connection and closing after the terminal event without EOF are normal.
     row('reused', yes(a.reused), a.reused === true ? 'good' : 'neutral'), timed('connection', delta(e, 'connection_start', 'connection_ready')),
@@ -185,7 +200,7 @@ function attemptRows(a: TimingAttempt): DetailRow[] {
     timed('decode_wait', delta(e, 'raw_body_first', 'decoded_body_first'), 'neutral'),
     timed('sse_wait', delta(e, 'decoded_body_first', 'sse_parsed_first'), 'neutral'),
     timed('tool_wait', delta(e, 'sse_visible_first', 'tool_visible_first'), 'neutral'),
-    ...['first_sse_event_flush', 'first_semantic', 'first_reasoning', 'first_visible_text', 'first_visible'].map(name => timed(name, e[name], 'neutral')),
+    ...eventFields,
     timed('response_headers', e.response_headers == null ? undefined : e.response_headers - a.start_ms, 'first'),
     timed('stream_transfer', a.end_ms == null || e.response_headers == null ? undefined : a.end_ms - e.response_headers, 'neutral'),
     row('request_bytes', bytes(a.request_bytes)), row('response_bytes', bytes(a.response_bytes)), row('body_eof', yes(a.body_eof))

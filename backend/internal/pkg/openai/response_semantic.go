@@ -1,6 +1,20 @@
 package openai
 
-import "github.com/tidwall/gjson"
+import (
+	"strings"
+
+	"github.com/tidwall/gjson"
+)
+
+// WSResponseEvent excludes keepalives and out-of-band Codex notifications.
+func WSResponseEvent(message []byte, eventType string) bool {
+	eventType = strings.ToLower(strings.TrimSpace(eventType))
+	switch eventType {
+	case "", "ping", "pong", "keepalive", "heartbeat":
+		return false
+	}
+	return !strings.HasPrefix(eventType, "codex.") && gjson.ValidBytes(message) && gjson.ParseBytes(message).IsObject()
+}
 
 // ResponseStartsSemanticOutput observes reasoning activity or nonempty content.
 // It is only a timing endpoint; callers keep their existing retry/flush guards.

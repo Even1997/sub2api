@@ -42,6 +42,29 @@ func TestSmartProtocolTimingAndOwnershipReadback(t *testing.T) {
 	usage := &service.UsageLog{UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID, RequestID: uuid.NewString(), Model: "synthetic", InputTokens: 3, OutputTokens: 7, CreatedAt: time.Now().UTC()}
 	_, err := repo.Create(ctx, usage)
 	require.NoError(t, err)
+	t.Run("turn details round trip through the async writer", func(t *testing.T) {
+		row := &service.UsageLog{UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID, RequestID: uuid.NewString(), Model: "test", Stream: true, OpenAIWSMode: true, CreatedAt: time.Now().UTC()}
+		_, err := repo.Create(ctx, row)
+		require.NoError(t, err)
+		var events requesttiming.WSTurnEvents
+		events.Observe(time.Millisecond, []byte(`{"type":"response.created"}`), "response.created")
+		events.Observe(5*time.Millisecond, []byte(`{"type":"response.output_text.delta","delta":"private-text"}`), "response.output_text.delta")
+		collector := events.Finish(time.Now(), time.Second, account.ID, 0, "ctx_pool", "completed")
+		repo.RecordRequestTiming(requesttiming.With(ctx, collector), row.RequestID, key.ID)
+		svc := service.NewUsageService(repo, nil, nil, nil)
+		require.Eventually(t, func() bool {
+			traces, err := svc.RequestTimings(ctx, row.ID)
+			return err == nil && len(traces) == 1 && json.Valid(traces[0])
+		}, 3*time.Second, 20*time.Millisecond)
+		page := []service.UsageLog{*row, *usage}
+		svc.EnrichContentTiming(ctx, page)
+		require.NotNil(t, page[0].ContentTiming)
+		require.Equal(t, "observed", page[0].ContentTiming.Status)
+		require.Equal(t, 1.0, *page[0].ContentTiming.UpstreamEventFirstMS)
+		require.Equal(t, 5.0, *page[0].ContentTiming.VisibleTextFirstMS)
+		require.Nil(t, page[0].ContentTiming.SSEEventFirstMS)
+		require.Equal(t, "not_collected", page[1].ContentTiming.Status)
+	})
 	collector := requesttiming.New(time.Now(), 0)
 	timed := requesttiming.With(ctx, collector)
 	requesttiming.SetProtocolDecision(timed, requesttiming.ProtocolDecision{Ingress: "ws", Upstream: "http", Candidate: "http", Mode: "auto", Reason: "large_output_cap", PredictionSource: "heuristic_cap"})

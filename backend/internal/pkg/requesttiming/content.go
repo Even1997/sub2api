@@ -17,6 +17,43 @@ func Content(ctx context.Context, data []byte, eventTypes ...string) {
 	if trace == nil && c.unattributedTextSeen.Load() {
 		return
 	}
+	if trace != nil && len(eventTypes) > 0 && !needsTypedContent(eventTypes[0], trace.reasoningSeen.Load(), trace.textSeen.Load()) {
+		return
+	}
+	reasoning, visibleText := typedContent(data, eventTypes...)
+	if trace == nil {
+		// The parser can run without an upstream attempt trace. Keep that
+		// observation request-scoped; it does not prove downstream delivery.
+		if visibleText && c.unattributedTextSeen.CompareAndSwap(false, true) {
+			Mark(ctx, "first_unattributed_parsed_text")
+		}
+		return
+	}
+	if reasoning && trace.reasoningSeen.CompareAndSwap(false, true) {
+		Stage(ctx, "first_reasoning")
+	}
+	if visibleText && trace.textSeen.CompareAndSwap(false, true) {
+		Stage(ctx, "first_visible_text")
+	}
+}
+
+// The parser provides the effective event type. Avoid decoding every token
+// again once its first occurrence is known. Untyped input still needs parsing.
+func needsTypedContent(kind string, hasReason, hasText bool) bool {
+	switch kind {
+	case "", "response.output_item.added", "response.output_item.done":
+		return !hasReason || !hasText
+	case "response.output_text.delta", "response.output_text.done":
+		return !hasText
+	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta",
+		"response.reasoning_text.done", "response.reasoning_summary_text.done",
+		"response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
+		return !hasReason
+	}
+	return false
+}
+
+func typedContent(data []byte, eventTypes ...string) (reasoning, visibleText bool) {
 	var event struct {
 		Type  string `json:"type"`
 		Delta string `json:"delta"`
@@ -35,7 +72,6 @@ func Content(ctx context.Context, data []byte, eventTypes ...string) {
 	if event.Type == "" && len(eventTypes) > 0 {
 		event.Type = strings.TrimSpace(eventTypes[0])
 	}
-	reasoning := false
 	switch event.Type {
 	case "response.output_item.added", "response.output_item.done":
 		reasoning = event.Item.Type == "reasoning"
@@ -46,7 +82,7 @@ func Content(ctx context.Context, data []byte, eventTypes ...string) {
 	case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
 		reasoning = true
 	}
-	visibleText := (event.Type == "response.output_text.delta" && event.Delta != "") || (event.Type == "response.output_text.done" && event.Text != "")
+	visibleText = (event.Type == "response.output_text.delta" && event.Delta != "") || (event.Type == "response.output_text.done" && event.Text != "")
 	if (event.Type == "response.output_item.added" || event.Type == "response.output_item.done") && event.Item.Type == "message" {
 		for _, part := range event.Item.Content {
 			if part.Type == "output_text" && part.Text != "" {
@@ -54,20 +90,7 @@ func Content(ctx context.Context, data []byte, eventTypes ...string) {
 			}
 		}
 	}
-	if trace == nil {
-		// The parser can run without an upstream attempt trace. Keep that
-		// observation request-scoped; it does not prove downstream delivery.
-		if visibleText && c.unattributedTextSeen.CompareAndSwap(false, true) {
-			Mark(ctx, "first_unattributed_parsed_text")
-		}
-		return
-	}
-	if reasoning {
-		Stage(ctx, "first_reasoning")
-	}
-	if visibleText {
-		Stage(ctx, "first_visible_text")
-	}
+	return reasoning, visibleText
 }
 
 type SocketEvidence struct {
@@ -78,6 +101,7 @@ type SocketEvidence struct {
 	Scope           string   `json:"scope"`
 }
 type ContentObservation struct {
+	UpstreamEventFirstMS         *float64       `json:"upstream_event_first_ms,omitempty"`
 	SSEEventFirstMS              *float64       `json:"sse_event_first_ms"`
 	SemanticFirstMS              *float64       `json:"semantic_first_ms"`
 	ReasoningFirstMS             *float64       `json:"reasoning_first_ms"`
@@ -142,11 +166,15 @@ func DeriveContentObservation(s Snapshot) ContentObservation {
 	out.ReasoningFirstMS = read("first_reasoning")
 	out.VisibleTextFirstMS = read("first_visible_text")
 	out.SSEEventFirstMS = read("first_sse_event_flush")
+	out.UpstreamEventFirstMS = read("first_upstream_event")
+	if out.UpstreamEventFirstMS != nil {
+		out.Scope = "final_attempt_offsets_from_ws_turn_start"
+	}
 	out.SemanticFirstMS = read("first_semantic")
 	if !plugin && !websocket {
 		out.ResponseByteFirstMS = read("first_byte")
 	}
-	if out.ReasoningFirstMS != nil || out.VisibleTextFirstMS != nil || out.ResponseByteFirstMS != nil || out.SSEEventFirstMS != nil || out.SemanticFirstMS != nil {
+	if out.ReasoningFirstMS != nil || out.VisibleTextFirstMS != nil || out.ResponseByteFirstMS != nil || out.SSEEventFirstMS != nil || out.UpstreamEventFirstMS != nil || out.SemanticFirstMS != nil {
 		out.Status = "observed"
 	}
 	return out

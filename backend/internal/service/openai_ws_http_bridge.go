@@ -729,6 +729,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 
 	turnStart := requesttiming.Now(ctx)
+	turnTiming := requesttiming.New(turnStart, -1)
+	upstreamCtx = requesttiming.With(upstreamCtx, turnTiming)
+	// Finish after closing the response body so the last attempt has an end.
+	defer func() { turnTiming.Finish(0, ctx.Err() != nil) }()
 	var forwardStart time.Time
 	rejectedFieldRetryState := newOpenAIResponsesRejectedFieldRetryState(body)
 	var resp *http.Response
@@ -867,6 +871,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		return nil, fmt.Errorf("upstream http bridge error: status=%d message=%s", resp.StatusCode, upstreamMsg)
 	}
+	ctx = requesttiming.ResponseContext(requesttiming.With(ctx, turnTiming), resp)
 	ctx = bindOpenAI429ResponseObservation(ctx, resp, c)
 	defer func() { _ = resp.Body.Close() }()
 	// upstreamCtx cancellation interrupts the transport read. Keep Body.Close
@@ -881,6 +886,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	firstResponseEnabled := s.settingService.IsStreamFirstResponseEnabled(ctx)
+	var observedUpstreamEvent bool
 	var firstEventMs *int
 	var firstActualContentMs *int
 	firstActualContentKind := ""
@@ -919,6 +925,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	resultWithUsage := func() *OpenAIForwardResult {
 		imageCount := imageCounter.Count()
 		result := &OpenAIForwardResult{
+			turnTiming:                    turnTiming,
 			RequestID:                     responseID,
 			Usage:                         usage,
 			UsageUnavailable:              strictSession && !usageObserved,
@@ -1052,7 +1059,14 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			upstreamMessage = normalized
 		}
 		eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
-		observeStreamFirstResponse(&firstTokenMs, firstResponseEnabled, turnStart, string(upstreamMessage), eventType)
+		if !observedUpstreamEvent && openai.WSResponseEvent(upstreamMessage, eventType) {
+			observedUpstreamEvent = true
+			requesttiming.Stage(ctx, "first_upstream_event")
+		}
+		requesttiming.Content(ctx, upstreamMessage, eventType)
+		semantic := openai.ResponseStartsSemanticOutput(upstreamMessage, eventType)
+		requesttiming.Output(ctx, semantic, openAIStreamDataStartsVisibleOutput(string(upstreamMessage), eventType), timingTerminal(eventType))
+		s.observeWSFirstToken(ctx, &firstTokenMs, firstResponseEnabled, turnStart, upstreamMessage, eventType)
 		responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 		if responseID == "" && eventResponseID != "" {
 			responseID = eventResponseID
@@ -1075,12 +1089,8 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				requesttiming.Mark(ctx, "ws_first_actual_content")
 			}
 		}
-		if openai.ResponseStartsSemanticOutput(upstreamMessage, eventType) {
+		if semantic {
 			tokenEventCount++
-		}
-		if firstTokenMs == nil && openAIWSFirstTokenEventFunc(s.openAITTFTMode(ctx))(eventType, upstreamMessage) {
-			ms := int(requesttiming.Now(ctx).Sub(turnStart).Milliseconds())
-			firstTokenMs = &ms
 		}
 		if openAIWSMessageShouldParseUsage(eventType, upstreamMessage) {
 			parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)

@@ -617,6 +617,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	bufferedStreamEvents := make([][]byte, 0, 4)
 	firstResponseEnabled := s.settingService.IsStreamFirstResponseEnabled(ctx)
+	if reqStream && responseTrace != nil {
+		requesttiming.Mode(ctx, streamTimingMode(firstResponseEnabled, s.openAITTFTMode(ctx)))
+	}
 	flushEarlyEvents := reqStream && (firstResponseEnabled || decision.Reason == openAIOAuthWSSSEAccelerationReason)
 	bufferedControlMetadataBytes := 0
 	eventCount := 0
@@ -905,7 +908,7 @@ readLoop:
 			firstEventType = eventType
 		}
 		lastEventType = eventType
-		observeStreamFirstResponse(&firstTokenMs, firstResponseEnabled && reqStream, startTime, string(message), eventType)
+		s.observeWSFirstToken(ctx, &firstTokenMs, firstResponseEnabled && reqStream, startTime, message, eventType)
 
 		if responseID == "" && eventResponseID != "" {
 			responseID = eventResponseID
@@ -930,10 +933,6 @@ readLoop:
 				responseTerminal = "canceled"
 			}
 			requesttiming.Output(ctx, startsSemanticOutput, openAIStreamDataStartsVisibleOutput(string(message), eventType), responseTerminal)
-		}
-		if firstTokenMs == nil && openAIWSFirstTokenEventFunc(s.openAITTFTMode(ctx))(eventType, message) {
-			ms := int(time.Since(startTime).Milliseconds())
-			firstTokenMs = &ms
 		}
 		if debugEnabled && shouldLogOpenAIWSEvent(eventCount, eventType) {
 			logOpenAIWSModeDebug(

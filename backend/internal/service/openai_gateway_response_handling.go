@@ -141,6 +141,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	legacyTTFTObserved := false
 	ctx = requesttiming.ResponseContext(ctx, resp)
 	ttftMode := s.openAITTFTMode(ctx)
+	requesttiming.Mode(ctx, streamTimingMode(firstResponseEnabled, ttftMode))
 	firstResponseMs := upstreamResponseElapsedMs(startTime)
 	reportedFirstTokenMs := func() *int {
 		return reportedOpenAIFirstTokenMs(firstResponseEnabled, ttftMode, firstResponseMs, firstTokenMs)

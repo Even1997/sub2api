@@ -820,15 +820,20 @@ func TestObserveUpstreamMessage_ResponseServiceTierOnlyFromTerminalEvents(t *tes
 func TestFirstResponseTimingUsesEachTurnStart(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		start := time.Now()
-		state := &relayState{firstResponseEnabled: enabled}
+		// The gateway always supplies its configured TTFT predicate.
+		state := &relayState{firstResponseEnabled: enabled, isFirstTokenEvent: func(kind string, _ []byte) bool {
+			return kind == "response.output_text.delta"
+		}}
 		state.setPendingTurnStartedAt(start)
 		now := start.Add(5 * time.Millisecond)
 		nowFn := func() time.Time { return now }
 		observeUpstreamMessage(state, []byte(`{"type":"ping"}`), start, nowFn, nil)
+		observeUpstreamMessage(state, []byte(`{"type":"codex.rate_limits"}`), start, nowFn, nil)
 		require.Nil(t, state.firstTokenMs)
 		now = start.Add(20 * time.Millisecond)
 		observeUpstreamMessage(state, []byte(`{"type":"response.created","response":{"id":"resp_first"}}`), start, nowFn, nil)
 		if enabled {
+			require.NotNil(t, state.firstTokenMs)
 			require.Equal(t, 20, *state.firstTokenMs)
 		} else {
 			require.Nil(t, state.firstTokenMs)

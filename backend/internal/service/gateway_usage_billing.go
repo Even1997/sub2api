@@ -651,17 +651,17 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 			}
 			if _, syncErr := repo.Create(fallbackCtx, usageLog); syncErr != nil {
 				logger.LegacyPrintf(logKey, "Create usage log sync fallback failed: %v", syncErr)
+				return
 			}
 		}
+	} else if _, err := repo.Create(usageCtx, usageLog); err != nil {
+		logger.LegacyPrintf(logKey, "Create usage log failed: %v", err)
 		return
 	}
-
-	if _, err := repo.Create(usageCtx, usageLog); err != nil {
-		logger.LegacyPrintf(logKey, "Create usage log failed: %v", err)
-	}
+	recordUsageTiming(ctx, repo, usageLog)
 }
 
-func recordDurableUsageTiming(ctx context.Context, repo UsageLogRepository, usage *UsageLog) {
+func recordUsageTiming(ctx context.Context, repo UsageLogRepository, usage *UsageLog) {
 	if recorder, ok := repo.(interface {
 		RecordRequestTiming(context.Context, string, int64)
 	}); ok && usage != nil {
@@ -996,7 +996,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	if !s.DurableUsageBillingEnabled() {
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
 	} else {
-		recordDurableUsageTiming(ctx, s.usageLogRepo, usageLog)
+		recordUsageTiming(ctx, s.usageLogRepo, usageLog)
 	}
 
 	return nil

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, onUnmounted } from 'vue'
@@ -79,6 +81,7 @@ async function mountedPage() {
   await router.isReady()
   const wrapper = mount(defineComponent({ setup: () => () => h(RouterView) }), {
     global: {
+      stubs: { transition: true },
       plugins: [createPinia(), router, createI18n({ legacy: false, locale: 'en', messages: { en } })]
     }
   })
@@ -121,6 +124,30 @@ async function startRollback(wrapper: VueWrapper) {
 }
 
 describe('VersionBadge routed installation lifecycle', () => {
+  it('lets the open menu extend past the sidebar and restores clipping on Escape', async () => {
+    const { wrapper } = await mountedPage()
+    const shell = document.createElement('div')
+    shell.className = 'app-shell'
+    shell.innerHTML = '<style></style><aside class="sidebar"></aside>'
+    const consoleCss = readFileSync(resolve(import.meta.dirname, '../../../styles/console.css'), 'utf8')
+    shell.querySelector('style')!.textContent = '.sidebar { overflow: hidden }\n' + consoleCss
+    const sidebar = shell.querySelector('aside')!
+    sidebar.append(wrapper.element)
+    document.body.append(shell)
+    try {
+      const trigger = wrapper.get('button[aria-expanded]')
+      expect(trigger.attributes('aria-expanded')).toBe('true')
+      expect(getComputedStyle(sidebar).overflow).toBe('visible')
+      await button(wrapper, 'Update Now').trigger('keydown', { key: 'Escape' })
+      expect(trigger.attributes('aria-expanded')).toBe('false')
+      expect(getComputedStyle(sidebar).overflow).toBe('hidden')
+      expect(document.activeElement).toBe(trigger.element)
+      expect(http.post).not.toHaveBeenCalled()
+    } finally {
+      shell.remove()
+    }
+  })
+
   it('recovers from an initial read failure without inventing an unknown installation', async () => {
     const normalGet = http.get.getMockImplementation()!
     let failStatus = true

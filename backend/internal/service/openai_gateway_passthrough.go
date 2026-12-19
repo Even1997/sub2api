@@ -2277,6 +2277,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 			streamResult.firstTokenMs = nil
 		}
 	}()
+	ctx = requesttiming.ResponseContext(ctx, resp)
 	ctx = bindOpenAI429ResponseObservation(ctx, resp, c)
 	earlyPluginEvents := s.openAIPluginSSEEarlyEvents(resp, account)
 	pluginEarlyCommitted := false
@@ -2318,7 +2319,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	reportedFirstTokenMs := func() *int {
 		return reportedOpenAIFirstTokenMs(firstResponseEnabled, ttftMode, firstResponseMs, firstTokenMs)
 	}
-	requesttiming.Mode(ctx, ttftMode)
+	requesttiming.Mode(ctx, streamTimingMode(firstResponseEnabled, ttftMode))
 	clientDisconnected := OpenAIHeaderWaitDisconnected(c)
 	sawDone := false
 	sawTerminalEvent := false

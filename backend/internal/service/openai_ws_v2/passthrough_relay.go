@@ -17,6 +17,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
@@ -64,6 +65,7 @@ type RelayResult struct {
 }
 
 type RelayTurnResult struct {
+	Events                 requesttiming.WSTurnEvents
 	UsageObserved          bool
 	RequestModel           string
 	ResponseModel          string
@@ -155,6 +157,7 @@ type relayExitSignal struct {
 }
 
 type observedUpstreamEvent struct {
+	events                 requesttiming.WSTurnEvents
 	usageObserved          bool
 	terminal               bool
 	eventType              string
@@ -172,6 +175,7 @@ type observedUpstreamEvent struct {
 }
 
 type relayTurnTiming struct {
+	events                 requesttiming.WSTurnEvents
 	startAt                time.Time
 	firstTokenMs           *int
 	firstUpstreamEventMs   *int
@@ -843,6 +847,9 @@ func observeUpstreamMessage(
 	} else {
 		turnTiming = state.activeTurn
 	}
+	if turnTiming != nil {
+		turnTiming.events.Observe(now.Sub(turnTiming.startAt), message, eventType)
+	}
 	// 每个 turn 独立记录首 token；连接级 firstTokenMs 只反映整条连接的第一个 token。
 	if turnTiming != nil && turnTiming.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
 		ms := int(now.Sub(turnTiming.startAt).Milliseconds())
@@ -967,6 +974,7 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 				duration = 0
 			}
 			observed.startedAt = turnTiming.startAt
+			observed.events = turnTiming.events
 			observed.duration = duration
 			observed.firstToken = openAIWSRelayCloneIntPtr(turnTiming.firstTokenMs)
 			observed.firstUpstreamEvent = openAIWSRelayCloneIntPtr(turnTiming.firstUpstreamEventMs)
@@ -997,6 +1005,7 @@ func emitTurnComplete(
 		requestModel = state.currentRequestModel()
 	}
 	onTurnComplete(RelayTurnResult{
+		Events:                 observed.events,
 		UsageObserved:          observed.usageObserved,
 		RequestModel:           requestModel,
 		ResponseModel:          observed.responseModel,
@@ -1425,6 +1434,7 @@ func snapshotUnfinishedRelayTurn(state *relayState, now time.Time) *RelayTurnRes
 		result.Usage = state.turnUsage
 	}
 	if timing := state.activeTurn; timing != nil {
+		result.Events = timing.events
 		result.StartedAt = timing.startAt
 		result.Duration = max(time.Duration(0), now.Sub(timing.startAt))
 		result.ResponseModel = relayTurnResponseModel(timing)
@@ -1517,11 +1527,11 @@ func shouldParseUsage(eventType string) bool {
 }
 
 func (s *relayState) startsFirstToken(eventType string, message []byte) bool {
+	if s.firstResponseEnabled {
+		return !isTerminalEvent(eventType) && openai.WSResponseEvent(message, eventType)
+	}
 	if s.isFirstTokenEvent != nil {
 		return !isTerminalEvent(eventType) && s.isFirstTokenEvent(eventType, message)
-	}
-	if s.firstResponseEnabled {
-		return eventType != "ping" && eventType != "pong" && eventType != "keepalive" && eventType != "heartbeat"
 	}
 	return openai.ResponseStartsSemanticOutput(message, eventType)
 }

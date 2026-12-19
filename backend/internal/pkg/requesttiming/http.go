@@ -19,6 +19,8 @@ type Trace struct {
 	c               *Collector
 	index           int
 	logicalResponse bool
+	textSeen        atomic.Bool
+	reasoningSeen   atomic.Bool
 }
 
 func StartAttempt(req *http.Request, accountID, proxyID int64) (*http.Request, *Trace) {

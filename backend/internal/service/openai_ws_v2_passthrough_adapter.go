@@ -1522,7 +1522,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				turnRequestModel, turnUpstreamModel := usageMeta.turnModels(turn.RequestModel)
 				turnResult := &OpenAIForwardResult{
-					RequestID: turn.RequestID,
+					turnTiming: turn.Events.Finish(turn.StartedAt, turn.Duration, account.ID, int64Value(opsUpstreamProxyID(account)), "passthrough", timingTerminal(turn.TerminalEventType)),
+					RequestID:  turn.RequestID,
 					Usage: OpenAIUsage{
 						InputTokens:                 turn.Usage.InputTokens,
 						ImageInputTokens:            turn.Usage.ImageInputTokens,
@@ -1676,7 +1677,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		turn := relayResult.UnfinishedTurn
 		requestModel, upstreamModel := usageMeta.turnModels(turn.RequestModel)
 		unfinishedResult = &OpenAIForwardResult{
-			RequestID: turn.RequestID, Usage: OpenAIUsage{
+			turnTiming: turn.Events.Finish(turn.StartedAt, turn.Duration, account.ID, int64Value(opsUpstreamProxyID(account)), "passthrough", "incomplete"),
+			RequestID:  turn.RequestID, Usage: OpenAIUsage{
 				InputTokens: turn.Usage.InputTokens, ImageInputTokens: turn.Usage.ImageInputTokens,
 				OutputTokens: turn.Usage.OutputTokens, CacheCreationInputTokens: turn.Usage.CacheCreationInputTokens,
 				CacheCreation30mInputTokens: turn.Usage.CacheCreation30mInputTokens,

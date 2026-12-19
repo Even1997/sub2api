@@ -2033,6 +2033,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return nil, admissionErr
 		}
 		turnStart := requesttiming.Now(ctx)
+		var turnEvents requesttiming.WSTurnEvents
 		turnCtx, startDrain, finishDrain := openAIWSDrainContext(ctx)
 		defer finishDrain()
 		ctx := turnCtx
@@ -2126,6 +2127,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					Duration:               time.Since(turnStart), streamReadIncomplete: true,
 				}
 			}
+			if forwardResult != nil {
+				forwardResult.turnTiming = turnEvents.Finish(turnStart, forwardResult.Duration, account.ID, int64Value(opsUpstreamProxyID(account)), "ctx_pool", timingTerminal(forwardResult.UpstreamTerminalEvent))
+			}
 		}()
 		for {
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
@@ -2148,6 +2152,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+			turnEvents.Observe(requesttiming.Now(ctx).Sub(turnStart), upstreamMessage, eventType)
 			responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 			if responseID == "" && eventResponseID != "" {
 				responseID = eventResponseID
@@ -2310,11 +2315,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if isTerminalEvent {
 				terminalEventCount++
 			}
-			observeStreamFirstResponse(&firstTokenMs, firstResponseEnabled, turnStart, string(upstreamMessage), eventType)
-			if firstTokenMs == nil && openAIWSFirstTokenEventFunc(s.openAITTFTMode(ctx))(eventType, upstreamMessage) {
-				ms := int(requesttiming.Now(ctx).Sub(turnStart).Milliseconds())
-				firstTokenMs = &ms
-			}
+			s.observeWSFirstToken(ctx, &firstTokenMs, firstResponseEnabled, turnStart, upstreamMessage, eventType)
 			imageCounter.AddSSEData(upstreamMessage)
 
 			if !clientDisconnected {

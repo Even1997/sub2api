@@ -63,6 +63,7 @@ html:has(.app-shell) { scroll-behavior: auto; }
 .app-shell .sidebar-logo { border-radius: 8px; box-shadow: none; }
 .app-shell .sidebar-nav { padding: 24px 14px; }
 .app-shell .sidebar:has(.sidebar-search) .sidebar-nav { padding-top: 8px; }
+.app-shell .sidebar:not([inert]):has(.version-dropdown) { overflow: visible; }
 .app-shell .sidebar-section { margin-bottom: 22px; }
 .app-shell .sidebar-link { min-height: 44px; padding-block: 10px; padding-inline: 12px; gap: 12px; border: 1px solid transparent; border-radius: 6px; font-size: 14px; font-weight: 500; color: #c1cbd0; transition: background-color 150ms ease, color 150ms ease; }
 .app-shell .sidebar-link > svg { width: 18px; height: 18px; }
@@ -73,12 +74,12 @@ html:has(.app-shell) { scroll-behavior: auto; }
 .app-shell .sidebar-section-title { margin-bottom: 12px; padding-inline: 12px; color: #a4b0b8; font-size: 12px; font-weight: 500; text-transform: none; }
 .app-shell .sidebar > .px-3 > button { background: #242c2d; border-color: #3b4543; color: #b4c0ba; border-radius: 6px; }
 .app-shell .sidebar kbd { border-color: #46534c; }
-.app-shell .sidebar-header button { color: #b4c0ba; }
+.app-shell .sidebar-header > button { color: #b4c0ba; }
 html:not(.dark) .app-shell .sidebar { border-color: var(--console-line); color: var(--console-text); }
 html:not(.dark) .app-shell .sidebar::before { opacity: 0; }
 html:not(.dark) .app-shell :is(.sidebar-header, .sidebar-footer) { border-color: var(--console-line); }
 html:not(.dark) .app-shell .sidebar-brand-title { color: var(--console-text); }
-html:not(.dark) .app-shell :is(.sidebar-link, .sidebar-section-title, .sidebar-header button) { color: var(--console-muted); }
+html:not(.dark) .app-shell :is(.sidebar-link, .sidebar-section-title, .sidebar-header > button) { color: var(--console-muted); }
 html:not(.dark) .app-shell .sidebar-link:hover { background: var(--console-raised); color: var(--console-text); }
 html:not(.dark) .app-shell .sidebar-link-active,
 html:not(.dark) .app-shell .sidebar-link-active:hover { color: var(--console-accent); background: var(--console-accent-soft); border-color: #dbe5fc; box-shadow: inset 3px 0 var(--console-accent); }
