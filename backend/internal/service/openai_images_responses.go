@@ -173,7 +173,8 @@ func isImageSafetyRefusalMessage(message string) bool {
 // IsOpenAIImagesRetryableUpstreamError reports whether an Images error is an
 // upstream server failure that may be retried on another account.
 func IsOpenAIImagesRetryableUpstreamError(err *OpenAIImagesUpstreamError) bool {
-	return err != nil && err.StatusCode >= http.StatusInternalServerError
+	return err != nil && (err.StatusCode >= http.StatusInternalServerError ||
+		(err.StatusCode == http.StatusBadRequest && isOpenAICodexPlanGatedModelError(err.StatusCode, openAIImagesUpstreamErrorResponseBody(err))))
 }
 
 func openAIImagesSSEErrorStatus(errType, code string) int {
@@ -911,6 +912,9 @@ func openAIImagesUpstreamErrorFromGJSON(errorObj gjson.Result, upstreamRequestID
 	message := strings.TrimSpace(errorObj.Get("message").String())
 	param := strings.TrimSpace(errorObj.Get("param").String())
 	statusCode := openAIImagesSSEErrorStatus(errType, code)
+	if isOpenAICodexPlanGatedModelError(http.StatusBadRequest, []byte(errorObj.Raw)) {
+		statusCode = http.StatusBadRequest
+	}
 	if message == "" {
 		message = "Upstream request failed"
 	}
@@ -2295,6 +2299,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 			false,
 			false,
 		)
+	}
+	if responseWritten && isCodexPlanGatedEvent(account, responseBody) {
+		s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusBadRequest, headers, responseBody, requestedModel)
 	}
 	if !retryable || responseWritten {
 		return err

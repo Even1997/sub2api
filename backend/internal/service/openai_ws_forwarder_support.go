@@ -134,6 +134,11 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 			)
 		}
 
+		if (eventType == "error" || eventType == "response.failed") && isCodexPlanGatedEvent(account, message) {
+			lease.MarkBroken()
+			model, _ := reqBody["model"].(string)
+			return s.codexPlanGateFailure(ctx, account, model, lease.HandshakeHeaders(), message)
+		}
 		if eventType == "error" {
 			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)
 			prewarmModel, _ := reqBody["model"].(string)
@@ -357,6 +362,13 @@ func openAIWSOutputStartedStreamPhase(payload []byte) tempUnschedStreamPhase {
 	}
 }
 
+// Record a deterministic model rejection even when the current turn cannot
+// move. Callers decide whether it is still safe to return the retry signal.
+func (s *OpenAIGatewayService) codexPlanGateFailure(ctx context.Context, account *Account, model string, headers http.Header, payload []byte) *UpstreamFailoverError {
+	s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusBadRequest, headers, payload, model)
+	return newCodexPlanGateFailover(headers, extractOpenAISSEErrorMessage(payload))
+}
+
 func (s *OpenAIGatewayService) handleOpenAIWSTerminalTransientFailure(ctx context.Context, account *Account, canonicalModel string, headers http.Header, payload []byte) string {
 	eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
 	terminalEvent := normalizeOpenAIWSTerminalEvent(eventType)
@@ -392,6 +404,10 @@ func (s *OpenAIGatewayService) handleOpenAIWSErrorEventTransientFailure(ctx cont
 // applying the same transition twice for an error/response.failed pair.
 func (s *OpenAIGatewayService) handleOpenAIWSFailureAccountSideEffects(ctx context.Context, account *Account, canonicalModel string, headers http.Header, payload []byte) bool {
 	message := extractOpenAISSEErrorMessage(payload)
+	if isCodexPlanGatedEvent(account, payload) {
+		s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusBadRequest, headers, payload, canonicalModel)
+		return true
+	}
 	status := openAIStreamFailureStatus(payload, message)
 	if IsUpstreamContextRejection(status, payload) {
 		return false
@@ -419,10 +435,12 @@ func (s *OpenAIGatewayService) handleOpenAIWSFailureAccountSideEffects(ctx conte
 
 func (s *OpenAIGatewayService) handleOpenAIWSDialTransientFailure(ctx context.Context, account *Account, canonicalModel string, err error) {
 	var dialErr *openAIWSDialError
-	if errors.As(err, &dialErr) && dialErr != nil {
-		s.rateLimitService.observeQualityStatus(ctx, account, dialErr.StatusCode)
+	if !errors.As(err, &dialErr) || dialErr == nil {
+		return
 	}
-	if !errors.As(err, &dialErr) || dialErr == nil || !shouldCooldownOpenAITransientUpstreamError(dialErr.StatusCode, dialErr.ResponseBody) {
+	s.rateLimitService.observeQualityStatus(ctx, account, dialErr.StatusCode)
+	if !shouldCooldownOpenAITransientUpstreamError(dialErr.StatusCode, dialErr.ResponseBody) &&
+		!(isOpenAIOAuthAccount(account) && isOpenAICodexPlanGatedModelError(dialErr.StatusCode, dialErr.ResponseBody)) {
 		return
 	}
 	s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalModel)

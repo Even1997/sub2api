@@ -2038,6 +2038,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		defer finishDrain()
 		ctx := turnCtx
 		wroteDownstream := false
+		planGateObserved := false
 		outboundPayload := s.prepareCodexQuotaOverdraftBody(ctx, account, false, payload)
 		if latencyGenerationStartedTurn != turn {
 			if err := s.priorityLatencyBeforeSend(priorityLatencyCtx, account); err != nil {
@@ -2186,6 +2187,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			if eventType == "error" || eventType == "response.failed" {
 				markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
+				if !planGateObserved && isCodexPlanGatedEvent(account, upstreamMessage) {
+					planGateObserved = true
+					failure := s.codexPlanGateFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
+					if !wroteDownstream && !clientDisconnected && turn == 1 && !smartStrict && !repair &&
+						wsHeaders.Get(openAIWSTurnStateHeader) == "" && !mediaStreamHasUsage(&usage) &&
+						OpenAIWSIngressCanFailover(ctx, c) && openAIMediaInitialInputCanReplay(ctx, payload) {
+						lease.MarkBroken()
+						return nil, failure
+					}
+				}
 				if !wroteDownstream && turn == 1 && !smartStrict && wsHeaders.Get(openAIWSTurnStateHeader) == "" && !openAIUsageHasTokens(&usage) && usage.ImageCacheReadTokens == 0 {
 					if failure := s.observeMediaEvent(ctx, c, account, mappedModel, nil, upstreamMessage, true); failure != nil && failure.ShouldRetryNextAccount() {
 						lease.MarkBroken()
@@ -2372,7 +2383,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			if isTerminalEvent || missingPrevious {
 				terminalEvent := "error"
-				if isTerminalEvent {
+				if planGateObserved && eventType == "response.failed" && isCodexPlanGatedEvent(account, upstreamMessage) {
+					terminalEvent = eventType
+				} else if isTerminalEvent {
 					terminalEvent = s.handleOpenAIWSTerminalTransientFailure(openAIWSForwardStreamPhaseContext(openAI429LeaseObservation(ctx, lease), turnOutputStarted, upstreamMessage), account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
 				} else {
 					// No completed response exists. Never publish an id or grant

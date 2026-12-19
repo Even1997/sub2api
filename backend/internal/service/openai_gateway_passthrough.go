@@ -871,6 +871,9 @@ func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, r
 	}
 	// A definite missing model cools only this account/model pair. Let the
 	// handler try another candidate before committing a passthrough 404.
+	if isOpenAIOAuthAccount(account) && isOpenAICodexPlanGatedModelError(statusCode, responseBody) {
+		return true
+	}
 	if account != nil && account.IsOpenAICompatible() && isUpstreamModelNotFoundError(statusCode, responseBody) {
 		return true
 	}
@@ -1873,6 +1876,16 @@ func applyOpenAIStreamFailedErrorPassthroughRule(
 	)
 }
 
+func openAIStreamEventShouldFailover(account *Account, eventType string, payload []byte, message string) bool {
+	if isCodexPlanGatedEvent(account, payload) {
+		return true
+	}
+	if eventType == "error" {
+		return openAIStreamErrorEventShouldFailover(payload, message)
+	}
+	return openAIStreamFailedEventShouldFailover(payload, message)
+}
+
 func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool {
 	// Invalid request history does not become valid by rotating accounts.
 	if isOpenAIInvalidEncryptedContentSSE(payload, "response.failed") {
@@ -1989,6 +2002,10 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffectsWithC
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if isCodexPlanGatedEvent(account, payload) {
+		model := firstNonEmpty(canonicalModel...)
+		return http.StatusBadRequest, s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusBadRequest, headers, payload, model)
+	}
 	statusCode := openAIStreamFailureStatus(payload, message)
 	if account != nil && account.IsGrok() {
 		if isGrokContentPolicyRejection(http.StatusForbidden, payload) {
@@ -2075,6 +2092,9 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 		message = "OpenAI upstream response failed"
 	}
 	statusCode := openAIStreamFailureStatus(payload, message)
+	if isCodexPlanGatedEvent(account, payload) {
+		statusCode = http.StatusBadRequest
+	}
 	detail := ""
 	ctx := context.Background()
 	if c != nil && c.Request != nil {
@@ -2145,6 +2165,9 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 	// 流内 failed 事件承载于 HTTP 200；使用事件的语义状态更新账号健康，
 	// 再由 failover 引擎按 StatusCode/RetryableOnSameAccount 决定恢复策略。
 	message = s.recordOpenAIStreamUpstreamError(c, account, passthrough, upstreamRequestID, "failover", payload, message)
+	if statusCode == http.StatusBadRequest {
+		return newCodexPlanGateFailover(headers, message)
+	}
 	if isOpenAIRelayFirstResponseConcurrency(account, payload) {
 		// Skip this busy relay for the current request without penalizing its
 		// credentials. SSE rejection does not grant encrypted tool-result replay.
@@ -2232,11 +2255,7 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(
 	if account == nil || IsResponseCommitted(c) {
 		return nil
 	}
-	shouldFailover := openAIStreamFailedEventShouldFailover(payload, message)
-	if terminalType == "error" {
-		shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
-	}
-	if !shouldFailover {
+	if !openAIStreamEventShouldFailover(account, terminalType, payload, message) {
 		return nil
 	}
 	var headers http.Header
@@ -2620,7 +2639,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted) || (commitFirstResponse && firstTokenMs != nil)
 				if !hadFirstResponse && (isOpenAIUpstreamCapacityShedEvent(dataBytes) ||
 					isOpenAIFirstResponseQuotaRejection(account, dataBytes) ||
-					isOpenAIRelayFirstResponseConcurrency(account, dataBytes)) {
+					isOpenAIRelayFirstResponseConcurrency(account, dataBytes) ||
+					isCodexPlanGatedEvent(account, dataBytes)) {
 					outputStarted = openAIStreamClientOutputStarted(c, clientOutputStarted)
 				}
 				if !outputStarted && !cyberHit {
@@ -2651,11 +2671,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				if !outputStarted {
 					shouldFailover := false
 					if !cyberHit && !mediaStreamReplayBlocked(ctx, usage, semanticOutputSeen) {
-						if eventType == "error" {
-							shouldFailover = openAIStreamErrorEventShouldFailover(dataBytes, failedMessage)
-						} else {
-							shouldFailover = openAIStreamFailedEventShouldFailover(dataBytes, failedMessage)
-						}
+						shouldFailover = openAIStreamEventShouldFailover(account, eventType, dataBytes, failedMessage)
 					}
 					if shouldFailover {
 						return resultWithUsage(),
@@ -2965,6 +2981,21 @@ func (s *OpenAIGatewayService) openAIPassthroughStreamDataInterval(imageBillingM
 	return 0
 }
 
+// Some upstreams return a failed Responses object as HTTP 200 JSON.
+func (s *OpenAIGatewayService) codexJSONPlanFailure(c *gin.Context, resp *http.Response, account *Account, model string, body []byte, passthrough bool) *UpstreamFailoverError {
+	if !isOpenAIOAuthAccount(account) || !bytes.Contains(body, []byte(`"error"`)) ||
+		!(gjson.GetBytes(body, "error").IsObject() || gjson.GetBytes(body, "response.error").IsObject()) ||
+		!isCodexPlanGatedEvent(account, body) {
+		return nil
+	}
+	usage, _ := extractOpenAIUsageFromJSONBytes(body)
+	if IsResponseCommitted(c) || mediaStreamHasUsage(&usage) || gjson.GetBytes(body, "output.0").Exists() || gjson.GetBytes(body, "response.output.0").Exists() {
+		s.handleOpenAIStreamTerminalAccountSideEffects(c, account, body, extractOpenAISSEErrorMessage(body), resp.Header, model)
+		return nil
+	}
+	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, resp.Header.Get("x-request-id"), body, extractOpenAISSEErrorMessage(body), model, resp.Header)
+}
+
 func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	ctx context.Context,
 	resp *http.Response,
@@ -3002,6 +3033,9 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		return s.handlePassthroughSSEToJSON(resp, c, account, body, originalModel, mappedModel)
 	}
 
+	if failure := s.codexJSONPlanFailure(c, resp, account, mappedModel, body, true); failure != nil {
+		return nil, failure
+	}
 	usage := &OpenAIUsage{}
 	usageParsed := false
 	if len(body) > 0 {

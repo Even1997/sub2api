@@ -725,7 +725,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				if !hadFirstResponse && (isOpenAIUpstreamCapacityShedEvent(dataBytes) ||
 					isOpenAIFirstResponseQuotaRejection(account, dataBytes) ||
 					isNativeOAuthFirstResponseRateLimit(account, dataBytes) ||
-					isOpenAIRelayFirstResponseConcurrency(account, dataBytes)) {
+					isOpenAIRelayFirstResponseConcurrency(account, dataBytes) ||
+					isCodexPlanGatedEvent(account, dataBytes)) {
 					outputStarted = openAIStreamClientOutputStarted(c, clientOutputStarted)
 				}
 				if stageFirstOutput && !outputStarted && !responsesSemanticOutputSeen && !eventStartsClientOutput &&
@@ -772,11 +773,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				if !outputStarted {
 					shouldFailover := false
 					if !cyberHit && !mediaStreamReplayBlocked(ctx, usage, responsesSemanticOutputSeen) {
-						if eventType == "error" {
-							shouldFailover = openAIStreamErrorEventShouldFailover(dataBytes, failedMessage)
-						} else {
-							shouldFailover = openAIStreamFailedEventShouldFailover(dataBytes, failedMessage)
-						}
+						shouldFailover = openAIStreamEventShouldFailover(account, eventType, dataBytes, failedMessage)
 					}
 					if shouldFailover {
 						sawFailedEvent = true
@@ -2043,6 +2040,9 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		}
 	}
 
+	if failure := s.codexJSONPlanFailure(c, resp, account, mappedModel, body, false); failure != nil {
+		return nil, failure
+	}
 	usageValue, usageOK := extractOpenAIUsageFromJSONBytes(body)
 	regionalMeterObserveUsage(ctx, body, "json")
 	if !usageOK {

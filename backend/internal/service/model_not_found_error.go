@@ -3,6 +3,8 @@ package service
 import (
 	"net/http"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
 
 var upstreamModelNotFoundKeywords = []string{"model not found", "unknown model", "not found"}
@@ -39,11 +41,35 @@ func isOpenAICodexPlanGatedModelError(statusCode int, body []byte) bool {
 	if statusCode != http.StatusBadRequest {
 		return false
 	}
-	normalized := normalizeModelNotFoundBody(body)
-	if normalized == "" {
+	// A failed response can also contain user input and generated text.
+	// Only trust the error itself when looking for a plan denial.
+	if !gjson.ValidBytes(body) {
+		raw := strings.TrimSpace(string(body))
+		return !strings.HasPrefix(raw, "{") && !strings.HasPrefix(raw, "[") &&
+			strings.Contains(normalizeModelNotFoundBody(body), openAICodexPlanGatedModelPhrase)
+	}
+	message := extractOpenAISSEErrorMessage(body)
+	if !strings.Contains(normalizeModelNotFoundBody([]byte(message)), openAICodexPlanGatedModelPhrase) {
 		return false
 	}
-	return strings.Contains(normalized, openAICodexPlanGatedModelPhrase)
+	switch firstNonEmpty(openAIStreamFailedEventErrorCode(body), strings.ToLower(gjson.GetBytes(body, "code").Str)) {
+	case "", "model_not_found", "model_not_supported", "unsupported_model", "invalid_request_error":
+	default:
+		return false
+	}
+	for _, key := range []string{"response.error.status_code", "response.error.status", "error.status_code", "error.status", "status_code", "status"} {
+		if status := gjson.GetBytes(body, key).Int(); status >= 400 && status != http.StatusBadRequest {
+			return false
+		}
+	}
+	hit, _, _ := detectOpenAICyberPolicy(body)
+	return !hit && !IsUpstreamContextRejection(statusCode, body)
+}
+
+// Codex may send the same HTTP 400 as an error or response.failed frame
+// without a status. A generic invalid_request or model_not_found is insufficient.
+func isCodexPlanGatedEvent(account *Account, payload []byte) bool {
+	return isOpenAIOAuthAccount(account) && isOpenAICodexPlanGatedModelError(http.StatusBadRequest, payload)
 }
 
 func containsModelNotFoundKeyword(normalizedBody string) bool {

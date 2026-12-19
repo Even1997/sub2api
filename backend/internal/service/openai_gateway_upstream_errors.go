@@ -352,7 +352,7 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	// retry signal. Managed gateway instances always have an account repository;
 	// their handler can exclude this account and actually select another one.
 	if s != nil && s.accountRepo != nil && account != nil && account.IsOpenAICompatible() && statusCode == http.StatusBadRequest &&
-		isOpenAICompatibleModelNotFound400(upstreamBody) {
+		(isOpenAICompatibleModelNotFound400(upstreamBody) || isCodexPlanGatedEvent(account, upstreamBody)) {
 		return true
 	}
 	if s.shouldFailoverUpstreamError(statusCode) {
@@ -390,6 +390,18 @@ const openAIRequestBodyTooLargeReason = GatewayFailureReason("openai_request_bod
 
 func isOpenAIRequestBodyTooLargeError(statusCode int, upstreamMsg string, upstreamBody []byte) bool {
 	return statusCode == http.StatusRequestEntityTooLarge && !isOpenAIContextWindowError(upstreamMsg, upstreamBody)
+}
+
+// Only carry the normalized error to the exhaustion handler. In particular,
+// response.failed can contain partial output and private request metadata.
+func newCodexPlanGateFailover(headers http.Header, message string) *UpstreamFailoverError {
+	body, _ := json.Marshal(gin.H{"error": gin.H{
+		"type": "invalid_request_error", "code": "model_not_found", "param": "model", "message": message,
+	}})
+	return &UpstreamFailoverError{
+		StatusCode: http.StatusBadRequest, ResponseHeaders: headers.Clone(), ResponseBody: body,
+		NextAccountAction: NextAccountRetry, SuppressScheduleFailure: true,
+	}
 }
 
 func newOpenAIUpstreamFailoverError(
@@ -486,6 +498,9 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	shouldDisable bool,
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
+	if isOpenAIOAuthAccount(account) && isOpenAICodexPlanGatedModelError(statusCode, responseBody) {
+		return newCodexPlanGateFailover(responseHeaders, extractOpenAISSEErrorMessage(responseBody))
+	}
 	if statusCode == http.StatusTooManyRequests && account.IsSIWCEnabled() && account.AuthConnectionID == "" {
 		return s.openAIUpstreamFailoverError(statusCode, responseHeaders, responseBody, upstreamMsg, false)
 	}

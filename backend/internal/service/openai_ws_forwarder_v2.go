@@ -977,6 +977,19 @@ readLoop:
 				return partialResultWithUsage(), errGatewayContextRejection
 			}
 			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+			if isCodexPlanGatedEvent(account, message) {
+				canRetry := !wroteDownstream && !clientDisconnected && imageCounter.Count() == 0 &&
+					len(bufferedStreamEvents) == 0 && wsHeaders.Get(openAIWSTurnStateHeader) == "" &&
+					!mediaStreamHasUsage(usage) && openAIMediaInitialInputCanReplay(ctx, payloadAsJSONBytes(reqBody))
+				// response.failed also passes through the terminal handler below.
+				if canRetry || eventType == "error" {
+					failure := s.codexPlanGateFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), message)
+					if canRetry {
+						lease.MarkBroken()
+						return nil, failure
+					}
+				}
+			}
 		}
 
 		if eventType == "error" {
