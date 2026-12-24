@@ -52,6 +52,8 @@ type openAIAgentRecoveryState struct {
 type openAIAgentRecoveryRequest struct {
 	dispatchParent       *openAIAgentRecoveryRequest // read-only proof, never published under the child's session
 	dispatch             *openAIAgentDispatch
+	dispatchMetadata     *openAIDispatchMetadataProjection
+	metadataAccountID    int64
 	httpRepair           *openAIHTTPRepair
 	historyRepair        *openAIWSHistoryRepair
 	toolProofStatus      openAIToolProofStatus
@@ -236,6 +238,7 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 		}
 	}
 	request.diagnostics.tools, _ = inspectOpenAIWSCompletedTools(body)
+	request.dispatchMetadata = request.freezeDispatchMetadata(c, body)
 	request.diagnostics.shadow, _ = ctx.Value(openAIRecoveryShadowStateKey{}).(openAIRecoveryShadowState)
 	request.diagnostics.owners = openAIRecoveryOwnerCounts{observed: true, total: len(request.items), unexamined: len(request.items)}
 	if request.preservesHistory() {
@@ -269,9 +272,10 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 			})
 		}
 	}
-	for _, item := range request.items {
+	for _, item := range request.dispatchOwnerItems() {
 		request.keys = append(request.keys, request.itemKey(item))
 	}
+	request.diagnostics.owners.total, request.diagnostics.owners.unexamined = len(request.keys), len(request.keys)
 	state := &s.agentMessageRecovery
 	shared, _ := s.cache.(OpenAIAgentRecoveryCache)
 	storeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -826,6 +830,9 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 		}
 		return noop, openAIAgentRecoveryRefusal(ctx, "body_unreadable")
 	}
+	if request.metadataAccountID != 0 && (!account.IsOpenAIOAuth() || request.metadataAccountID != account.ID || !request.oauthReplayPrepared || request.httpProjection == nil) {
+		return noop, request.dispatch.refuse()
+	}
 	if request.dispatch != nil && !request.dispatch.intact(body) {
 		if request.protectsDispatch() {
 			return noop, request.dispatch.refuse()
@@ -920,6 +927,9 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 	}
 	request.delivery = delivery
 	if request.protectsDispatch() {
+		if request.metadataAccountID != 0 {
+			request.dispatch.record("metadata_admitted")
+		}
 		request.dispatch.record("admitted_intact")
 	}
 	return func(completed bool) {
@@ -983,8 +993,9 @@ func (s *OpenAIGatewayService) checkOpenAIAgentRecoveryRecords(ctx context.Conte
 }
 
 func (s *OpenAIGatewayService) publishOpenAIAgentRecoveryInputs(ctx context.Context, request *openAIAgentRecoveryRequest, binding openAIAgentRecoveryBinding) {
-	keys := make([][32]byte, 0, len(request.keys))
-	for _, key := range request.keys {
+	consumed := request.consumedDispatchKeys()
+	keys := make([][32]byte, 0, len(consumed))
+	for _, key := range consumed {
 		if !request.canSwitchAccount() || !request.known[key] {
 			keys = append(keys, key)
 		}

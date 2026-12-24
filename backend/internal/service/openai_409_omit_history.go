@@ -1179,6 +1179,10 @@ func (s *OpenAIGatewayService) prepareOpenAI409HTTPProjection(ctx context.Contex
 	if err := checkOpenAIRecoveryProjectionSource(ctx, "http_projection_source", body, r); err != nil {
 		return ctx, body, err
 	}
+	snapshot := *r
+	if err := snapshot.selectDispatchMetadata(c, account, body); err != nil {
+		return ctx, body, err
+	}
 	sourceHash := sha256.Sum256(body)
 	clean := s.normalizeRequestTimezone(ctx, account, body, "http")
 	var err error
@@ -1225,7 +1229,6 @@ func (s *OpenAIGatewayService) prepareOpenAI409HTTPProjection(ctx context.Contex
 	if err != nil {
 		return ctx, body, err
 	}
-	snapshot := *r
 	projectedHash := sha256.Sum256(clean)
 	if projectedHash != sourceHash {
 		snapshot.inputDigest = openAIAgentRecoveryInputDigest(clean)

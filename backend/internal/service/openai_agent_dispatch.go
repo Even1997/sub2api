@@ -187,7 +187,7 @@ func (s *OpenAIGatewayService) resolveDispatchParent(ctx context.Context, r *ope
 		known: make(map[[32]byte]bool), completedOwners: make(map[[32]byte]openAIAgentRecoveryBinding),
 		requireCompletedOwners: true,
 	}
-	for _, item := range r.items {
+	for _, item := range r.dispatchOwnerItems() {
 		key := parent.itemKey(item)
 		if parent.known[key] {
 			continue

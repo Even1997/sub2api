@@ -194,6 +194,13 @@ func (d *openAIAgentRecoveryDelivery) finish(completed bool) {
 		// HTTP also defers finish(false) for early exits. Count the terminal
 		// outcome exactly once, under the existing delivery fence.
 		if d.request.protectsDispatch() {
+			if d.request.metadataAccountID != 0 {
+				if completed {
+					d.request.dispatch.record("metadata_completed")
+				} else {
+					d.request.dispatch.record("metadata_unconfirmed")
+				}
+			}
 			if completed {
 				d.request.dispatch.record("transport_completed")
 			} else {
