@@ -113,6 +113,9 @@ func (s *OpenAIGatewayService) continuityStillAllowed(ctx context.Context, r *op
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	live, err := s.settingService.GetOpenAIWSContinuity(ctx)
+	if history && r.historyRepair != nil && r.historyRepair.receipts != nil && !live.TurnRecovery {
+		return false
+	}
 	return err == nil &&
 		((history && live.HistoryRecovery) || (!history && live.TurnRecovery)) &&
 		s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) && s.continuityPool(ctx, r, s.continuityRoute)

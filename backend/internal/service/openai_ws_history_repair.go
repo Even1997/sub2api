@@ -12,6 +12,9 @@ import (
 // exact owner/tool snapshots for the final send. It never grants new proof.
 type openAIWSHistoryRepair struct {
 	source [32]byte
+	// Only an authenticated reconnect can spend per-call local receipts.
+	response string
+	receipts map[string]string
 }
 
 func openAIWSExplicitGoal(content gjson.Result) bool {

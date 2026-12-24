@@ -56,12 +56,14 @@ func newContinuitySocket(t *testing.T, client *redis.Client, policy string, resp
 }
 
 type continuityChecks struct {
-	desktop            bool
-	rejectFirstAccount bool
-	metadata, window   string
-	limit              int
-	keys               *wsRevalidationKeyRepoStub
-	prompt             *recoveredWSAuditPrompt
+	session, principalChange string
+	reconnectKey             string
+	desktop                  bool
+	rejectFirstAccount       bool
+	metadata, window         string
+	limit                    int
+	keys                     *wsRevalidationKeyRepoStub
+	prompt                   *recoveredWSAuditPrompt
 }
 
 func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy string, respond func(int) []string, checks continuityChecks) *continuitySocket {
@@ -104,6 +106,9 @@ func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy st
 	}))
 	t.Cleanup(server.Close)
 	headers := http.Header{"Session_id": {"continuity-session"}, "Thread-Id": {"continuity-thread"}, "User-Agent": {"codex_cli_rs/0.120.0"}}
+	if checks.session != "" {
+		headers.Set("session_id", checks.session)
+	}
 	if checks.metadata != "" {
 		headers.Set("x-codex-turn-metadata", checks.metadata)
 	}
@@ -127,7 +132,18 @@ func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy st
 			service.SettingKeyOpenAI409OmitEncryptedHistoryEnabled: "true",
 			service.SettingKeyOpenAI400OmitEncryptedHistoryEnabled: "true",
 			service.SettingKeyOpenAIWSContinuity:                   policy,
-		}, repository.NewGatewayCache(client), func(k *service.APIKey) { k.AllowLongContext = true; k.ContextTokenLimit = checks.limit },
+		}, repository.NewGatewayCache(client), func(k *service.APIKey) {
+			k.AllowLongContext = true
+			k.ContextTokenLimit = checks.limit
+			switch checks.principalChange {
+			case "other_user":
+				k.User.ID++
+			case "other_key":
+				k.ID++
+			case "other_group":
+				(*k.GroupID)++
+			}
+		},
 		func(h *OpenAIGatewayHandler) {
 			h.gatewayService.UseLoopbackWSPoolForTest(uint16(server.Listener.Addr().(*net.TCPAddr).Port))
 			if checks.desktop {
@@ -142,6 +158,10 @@ func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy st
 			a.Credentials = map[string]any{"access_token": "test-only", "plan_type": "plus"}
 			a.Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": "ctx_pool", "openai_oauth_responses_websockets_v2_enabled": true, "codex_fingerprint_mode": "off"}
 			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.JWT.Secret = checks.reconnectKey
+			if cfg.JWT.Secret == "" {
+				cfg.JWT.Secret = strings.Repeat("x", 32)
+			}
 			cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = true
 			cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = 15
 			cfg.Gateway.MaxAccountSwitches = 2
@@ -527,6 +547,200 @@ func TestOpenAIWSContinuityBatch(t *testing.T) {
 				require.NotEqual(t, "completed", got)
 				require.Len(t, frames, prior)
 			}
+		})
+	}
+}
+
+func TestOpenAIWSContinuityReconnect(t *testing.T) {
+	clients := issue805Redis(t)
+	checks := continuityChecks{}
+	first := newContinuitySocketWithChecks(t, clients(), continuityBoth, func(n int) []string {
+		return []string{continuityCompleted(n, continuityCall)}
+	}, checks)
+	require.Equal(t, "completed", first.send(t, continuityFrame(continuityGoal, "", "A", "Look up status")))
+	_ = first.clientConn.CloseNow()
+	next := newContinuitySocketWithChecks(t, clients(), continuityBoth, func(n int) []string {
+		return []string{continuityCompleted(n+1, continuityAnswer)}
+	}, checks)
+	frame := continuityFrame(continuityOutput, "resp_continuity_1", "B", "Summarize the project status")
+	require.Equal(t, "completed", next.send(t, frame))
+	require.Len(t, next.received(), 1)
+	require.Contains(t, next.received()[0], "9007199254740993")
+	require.Contains(t, next.received()[0], "lookup marker 937")
+	require.False(t, gjson.Get(next.received()[0], "previous_response_id").Exists())
+}
+
+func TestOpenAIWSContinuityReconnectBoundaries(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, name := range []string{
+		"desktop", "no_pointer", "custom", "out_of_order", "partial", "wrong_type", "wrong_id",
+		"no_goal", "other_session", "other_key", "other_user", "other_group", "other_model", "wrong_response",
+		"tampered", "expired", "rotated_key", "no_key", "oversized", "disabled", "claimed", "parallel", "lost_reply",
+		"duplicate", "thread_changed", "route_rotated", "item_done", "incomplete", "producer_disabled", "new_prompt", "audit_rebuilt",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			client := clients()
+			require.NoError(t, client.FlushDB(ctx).Err())
+			checks := continuityChecks{desktop: name == "desktop"}
+			call, output := continuityCall, continuityOutput
+			const goal = "Summarize the project status"
+			previous, instructions := "resp_continuity_1", goal
+			switch name {
+			case "out_of_order", "partial":
+				call, output = continuityBatch(2)
+				results := gjson.Parse("[" + output + "]").Array()
+				output = results[1].Raw
+				if name == "out_of_order" {
+					output += "," + results[0].Raw
+				}
+			case "custom":
+				call = strings.Replace(strings.Replace(call, "function_call", "custom_tool_call", 1), "arguments", "input", 1)
+				output = strings.Replace(output, "function_call_output", "custom_tool_call_output", 1)
+			case "no_pointer":
+				output, previous, instructions = continuityGoal+","+output, "", ""
+			case "new_prompt":
+				output, previous, instructions = output+","+continuityGoal, "", ""
+			case "duplicate":
+				output += "," + output
+				previous = ""
+			case "incomplete":
+				output = strings.Replace(output, `"output":`, `"status":"in_progress","output":`, 1)
+			case "wrong_type":
+				output = strings.Replace(output, "function_call_output", "custom_tool_call_output", 1)
+			case "wrong_id":
+				output = strings.Replace(output, "call_once", "call_other", 1)
+			case "wrong_response":
+				previous = "resp_different"
+			case "no_goal":
+				instructions = "You are Codex, a coding agent"
+			case "no_key":
+				checks.reconnectKey = "short"
+			case "oversized":
+				call = strings.Replace(call, "9007199254740993", strings.Repeat("9", 28000), 1)
+			case "audit_rebuilt":
+				call = strings.Replace(call, "project", recoveredWSAuditCanary, 1)
+			}
+			producerPolicy := continuityBoth
+			if name == "producer_disabled" {
+				producerPolicy = `{"turn_recovery":true}`
+			}
+			first := newContinuitySocketWithChecks(t, client, producerPolicy, func(n int) []string {
+				if name == "item_done" {
+					return []string{`{"type":"response.output_item.done","output_index":0,"item":` + call + `}`, continuityCompleted(n, "")}
+				}
+				if n == 1 {
+					return []string{continuityCompleted(n, call)}
+				}
+				return []string{continuityCompleted(n, continuityAnswer)}
+			}, checks)
+			require.Equal(t, "completed", first.send(t, continuityFrame(continuityGoal, "", "A", "Look up status")))
+			if name == "claimed" {
+				require.Equal(t, "completed", first.send(t, continuityFrame(output, previous, "A", "Look up status")))
+			}
+			_ = first.clientConn.CloseNow()
+			keys, err := client.Keys(ctx, "openai_tool_provenance:v1:*").Result()
+			require.NoError(t, err)
+			require.NotEmpty(t, keys)
+			for _, key := range keys {
+				raw, err := client.Get(ctx, key).Result()
+				require.NoError(t, err)
+				require.NotContains(t, raw, "9007199254740993")
+				require.NotContains(t, raw, "lookup")
+				require.NotContains(t, raw, "call_once")
+				require.NotContains(t, raw, "test-only")
+				require.NotContains(t, raw, recoveredWSAuditCanary)
+				require.Positive(t, client.PTTL(ctx, key).Val())
+				require.LessOrEqual(t, client.PTTL(ctx, key).Val(), 30*time.Minute)
+				if name == "tampered" {
+					head, ciphertext, ok := strings.Cut(raw, ".")
+					require.True(t, ok)
+					require.NoError(t, client.Set(ctx, key, head+"."+ciphertext[1:], time.Minute).Err())
+				}
+				if name == "expired" {
+					require.NoError(t, client.PExpire(ctx, key, 0).Err())
+				}
+			}
+			policy := continuityBoth
+			switch name {
+			case "rotated_key":
+				checks.reconnectKey = strings.Repeat("y", 32)
+			case "other_user", "other_key", "other_group":
+				checks.principalChange = name
+			case "other_session":
+				checks.session = "session-two"
+			case "disabled":
+				policy = ""
+			case "audit_rebuilt":
+				checks.prompt = &recoveredWSAuditPrompt{deny: true}
+				checks.prompt.evaluator = securityaudit.NewGuardEvaluator(checks.prompt, &recoveredWSAuditStore{}, securityaudit.NewAtomicMetrics())
+				checks.prompt.armed.Store(true)
+			}
+			newNode := func() *continuitySocket {
+				return newContinuitySocketWithChecks(t, clients(), policy, func(n int) []string {
+					if name == "lost_reply" {
+						return nil
+					}
+					return []string{continuityCompleted(n+2, continuityAnswer)}
+				}, checks)
+			}
+			next := newNode()
+			frame := continuityFrame(output, previous, "B", instructions)
+			if name == "route_rotated" {
+				next.accounts.mu.Lock()
+				next.accounts.accounts[0].Credentials = map[string]any{"plan_type": "plus", "access_token": "changed"}
+				next.accounts.mu.Unlock()
+			}
+			if name == "thread_changed" {
+				frame = strings.Replace(frame, `"client_metadata":{`, `"client_metadata":{"thread_id":"another-task",`, 1)
+			}
+			if name == "other_model" {
+				frame = strings.ReplaceAll(frame, "gpt-6.3-astra", "gpt-5.4")
+			}
+			if name == "parallel" {
+				other := newNode()
+				issue715WSSend(t, next.clientConn, frame)
+				issue715WSSend(t, other.clientConn, frame)
+				var outcomes []string
+				for _, node := range []*continuitySocket{next, other} {
+					event := issue715WSRead(t, node.clientConn)
+					outcomes = append(outcomes, gjson.GetBytes(event, "response.status").Str+gjson.GetBytes(event, "error.code").Str)
+				}
+				require.ElementsMatch(t, []string{"completed", "encrypted_agent_recovery_tool_already_submitted"}, outcomes)
+				require.Equal(t, 1, len(next.received())+len(other.received()))
+				return
+			}
+			code := next.send(t, frame)
+			switch name {
+			case "audit_rebuilt":
+				require.NotContains(t, frame, recoveredWSAuditCanary)
+				require.Equal(t, "prompt_guard_blocked", code)
+				require.Equal(t, int32(1), checks.prompt.restored.Load())
+				require.True(t, checks.prompt.private.Load())
+				require.Empty(t, next.received())
+				require.Empty(t, client.Keys(ctx, "openai_ws_repair:*").Val())
+				return
+			case "desktop", "custom", "no_pointer", "out_of_order", "item_done", "new_prompt":
+				require.Equal(t, "completed", code)
+				require.Len(t, next.received(), 1)
+				wire := next.received()[0]
+				require.NotContains(t, wire, "Look up status")
+				require.Contains(t, wire, "9007199254740993")
+				require.Equal(t, strings.Count(output, "lookup marker"), strings.Count(wire, "lookup marker"))
+				for _, item := range gjson.Get(wire, "input").Array() {
+					require.NotContains(t, item.Get("type").Str, "call")
+				}
+			case "lost_reply":
+				require.Equal(t, "encrypted_agent_recovery_result_unknown", code)
+				require.Len(t, next.received(), 1)
+			default:
+				require.NotEqual(t, "completed", code)
+				require.Empty(t, next.received())
+				return
+			}
+			retry := newNode()
+			require.Equal(t, "encrypted_agent_recovery_tool_already_submitted", retry.send(t, frame))
+			require.Empty(t, retry.received())
 		})
 	}
 }

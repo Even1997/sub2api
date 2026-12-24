@@ -390,6 +390,9 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 			if err != nil {
 				return err
 			}
+		} else if last != nil && last.wsBatchKey != "" {
+			// Consume ordinary submissions too, before a reconnect can replay them.
+			pairedProofs = last.submittedWSReceipts(source)
 		}
 	}
 	previous := gjson.GetBytes(source, "previous_response_id").String()
@@ -609,6 +612,9 @@ func (r *openAIWSAgentRecovery) write(payload []byte, write func() error) error 
 			}
 			cancel()
 		}
+		if completed && request.delivery.wsToolReceipts != nil && len(r.pendingTools) > 0 {
+			r.sealReconnectCalls(responseID)
+		}
 		r.finish(completed)
 		r.responsePublished = completed && responseID != ""
 		if completed {
@@ -619,9 +625,7 @@ func (r *openAIWSAgentRecovery) write(payload []byte, write func() error) error 
 				r.deliveredTools = make(map[string]openAIWSDeliveredTool)
 			}
 			for key, observed := range r.pendingTools {
-				// Reuse the delivery's terminal verdict for this manager-local
-				// proof. Shared persisted proofs additionally require encrypted
-				// anchors, which an ordinary plaintext call does not have.
+				// Reuse the delivery's terminal verdict for this manager-local proof.
 				callID := key[len(request.model)+1:]
 				toolKey := request.toolKey(callID)
 				delivery := request.delivery
@@ -631,9 +635,8 @@ func (r *openAIWSAgentRecovery) write(payload []byte, write func() error) error 
 					(delivery.toolFinal != nil && !delivery.toolFinal[toolKey]) {
 					observed.conflicted = true
 				}
-				// Where encrypted or shadow anchors apply, retain all existing
-				// shared proof checks. The anchorless exception never escapes
-				// this manager or relaxes shared/encrypted proof publication.
+				// Anchored calls require a shared proof. A reconnect receipt
+				// cannot stand in for encrypted or shadow anchors.
 				if len(delivery.toolAnchors) > 0 || len(request.outputs) > 0 || request.shadowObservation != nil {
 					raw, proofErr := r.service.toolProofGet(ctx, toolKey)
 					var proof openAIToolProof
@@ -737,6 +740,7 @@ const openAIWSLocalHistoryLimit = 8 << 20
 var openAIWSLocalHistoryBytes atomic.Int64
 
 type openAIWSLocalHistory struct {
+	reconnect    bool
 	diagnostic   string // Fixed enum only; never retains caller content.
 	inputFailure string // Fixed reason for an unsupported source item.
 	outputBytes  int
@@ -846,6 +850,9 @@ func (r *openAIWSAgentRecovery) stageLocalHistory(source []byte) {
 		r.localHistory.tools = nil
 	}
 	if r.continuity {
+		p := wsContinuity(r.ctx)
+		r.localHistory.reconnect = p.history && p.turn && gjson.GetBytes(source, "store").Type == gjson.False &&
+			p.identity == CyberSessionExplicitBlockKey(r.request.keyID, r.c, source)
 		if window := openAIWSPayloadCodexWindowID(source); window != "" {
 			r.localHistory.window = window
 		} else if r.completedResponse == "" {

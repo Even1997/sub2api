@@ -12,8 +12,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Only hashes and delivery/route metadata; never tool arguments/results. A
-// separate bounded namespace prevents client history from minting call grants.
+// Proofs contain hashes and delivery/route metadata. A native WS local receipt
+// may additionally carry a sealed call batch, never plaintext arguments or results.
 const OpenAIToolProvenanceMaxBytes = 32 * 1024
 
 type OpenAIToolProvenanceCache interface {
@@ -455,9 +455,8 @@ func (d *openAIAgentRecoveryDelivery) finishTools(ctx context.Context, completed
 		anchor.Epoch = "ready:" + d.pending
 		anchors[hex.EncodeToString(key[:])] = anchor
 	}
-	// An anchorless call has no transferable proof. Keep a one-way receipt
-	// under the same pending CAS so a late writer, eviction or failed commit
-	// revokes even a same-socket repair. Other readers must reject it.
+	// These receipts never authorize encrypted history. Only the WS reconnect
+	// path can open a sealed batch, and must claim all original receipts.
 	anchorless := len(anchors) == 0 && len(d.keys) == 0 && len(d.request.outputs) == 0 && d.request.shadowObservation == nil
 	local := d.wsToolReceipts != nil && anchorless
 	valid := completed && d.toolTerminal && !d.toolInvalid && d.toolAnchorsValid
@@ -474,7 +473,11 @@ func (d *openAIAgentRecoveryDelivery) finishTools(ctx context.Context, completed
 		if receipt != "" {
 			record = receipt
 		} else if local {
-			record = "local:" + openAIToolHash([]string{d.pending, key, call.fingerprint})
+			record = d.localToolReceipt(key)
+			if key == d.wsBatchKey {
+				record += "." + d.wsBatchSeal
+				d.wsBatchSeal = ""
+			}
 		} else {
 			proof := openAIToolProof{Version: 1, Call: call.fingerprint, Producer: encodeOpenAIAgentRecoveryBinding(d.binding), Delivery: openAIToolHash(d.pending), Anchors: anchors}
 			if shadow := d.request.shadowObservation; shadow != nil {

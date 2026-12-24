@@ -913,7 +913,7 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 	}
 	// A text projection contains client-reported tool data. It must not
 	// become a new readable shadow under an opaque response.
-	if request.httpRepair == nil {
+	if request.httpRepair == nil && (request.historyRepair == nil || request.historyRepair.receipts == nil) {
 		s.prepareOpenAIReadableShadow(ctx, request, body)
 	}
 	delivery := newOpenAIAgentRecoveryDelivery(s, ctx, request, binding)

@@ -450,6 +450,17 @@ func (r *openAIWSAgentRecovery) claimRepair(ctx context.Context, payload []byte,
 		for key := range proofs {
 			keys = append(keys, key)
 		}
+	} else if p := scope.historyRepair; p != nil && p.receipts != nil {
+		if !scope.ownerBindingRequired() || scope.delivery == nil || !sameOpenAIAgentRecoveryRoute(scope.delivery.binding, *scope.owner) {
+			return openAIAgentRecoveryError("route_changed")
+		}
+		if err := r.service.checkSharedResponseAccount(ctx, scope.groupID, p.response, scope.owner.accountID); err != nil {
+			return err
+		}
+		kind, proofs = "reconnect", p.receipts
+		for key := range proofs {
+			keys = append(keys, key)
+		}
 	} else if p := scope.historyRepair; p != nil {
 		proofs = make(map[string]string, len(scope.toolProofs))
 		for key, snapshot := range scope.toolProofs {

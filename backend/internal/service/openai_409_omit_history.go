@@ -267,6 +267,11 @@ func (s *OpenAIGatewayService) TryRebuildOpenAI409History(ctx context.Context, c
 // account's conversation. Rebuild before selection, after all item fences were
 // read. A healthy single producer without pointers retains ordinary routing.
 func (s *OpenAIGatewayService) PrepareOpenAI409ReadableContinuation(ctx context.Context, c *gin.Context, body []byte, session, model string) (nextCtx context.Context, nextBody []byte, changed bool, resultErr error) {
+	if p := wsContinuity(ctx); p.turn && p.history && p.initial != nil && p.initial == openAIAgentRecoveryFromContext(ctx) && p.initial.toolResult {
+		if next, clean, restored, err := s.restoreWSReconnectCalls(ctx, c, body, p); restored || err != nil {
+			return next, clean, restored, err
+		}
+	}
 	if next, clean, changed := s.PrepareOpenAILossyHistoryRestart(ctx, c, body, session, model); changed {
 		return next, clean, true, nil
 	}

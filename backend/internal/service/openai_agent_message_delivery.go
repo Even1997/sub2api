@@ -37,6 +37,7 @@ type openAIAgentRecoveryDelivery struct {
 	// Set only by a native WS manager. Expected values survive for one
 	// delivery, never for the entire conversation.
 	wsToolReceipts                                           map[string]string
+	wsBatchKey, wsBatchSeal                                  string
 	toolFinal                                                map[string]bool
 	service                                                  *OpenAIGatewayService
 	ctx                                                      context.Context
