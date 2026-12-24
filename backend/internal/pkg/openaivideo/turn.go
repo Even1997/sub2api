@@ -262,6 +262,7 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 		return nil, TurnError{reason: "invalid hosted video request"}
 	}
 	withAudio := audioEnabled(ctx)
+	withCoverage, _ := ctx.Value(coverageEnabledKey{}).(bool)
 	tool := readerToolDefinition
 	if withAudio {
 		tool = strings.Replace(tool, "frames only.", "frames and the original audio. Use at most 30 seconds per call.", 1)
@@ -377,6 +378,9 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 			}
 			if workingLease != nil {
 				finalEstimate := int64(len(response)) + int64(len(reads)*256) + 512
+				if withCoverage {
+					finalEstimate += int64(len(reads)) * 1024
+				}
 				if err := workingLease.SetTurnPayloadBytes(finalEstimate); err != nil {
 					return nil, err
 				}
@@ -447,6 +451,10 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 			}
 			viewCtx = context.WithValue(viewCtx, audioBudgetKey{}, DefaultMaxTurnAudioBytes-audioBytes)
 		}
+		var coverage readCoverage
+		if withCoverage {
+			viewCtx = context.WithValue(viewCtx, viewCoverageKey{}, &coverage)
+		}
 		media, errView := v.View(viewCtx, turn.ref, start, end, fps)
 		if round > 0 && len(turn.media) > 0 && errors.Is(errView, ErrNoVideoFrames) {
 			media = nil
@@ -501,6 +509,10 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 			}
 		}
 		callOutputMsg := fmt.Sprintf("%d frames follow in order for [%g, %g) seconds at %g fps. %d further reads available.", len(images), start, end, fps, MaxInferenceTurns-2-round)
+		verifiedCoverage := withCoverage && coverage.matches(len(images), duration)
+		if verifiedCoverage {
+			callOutputMsg += " Frame timestamps in seconds: " + coverage.frameTimes() + "."
+		}
 		if clip != "" {
 			parts = append(parts, map[string]string{"type": "input_audio", "audio_url": clip})
 			callOutputMsg += fmt.Sprintf(" Original audio follows the frames for [%g, %g) seconds.", start, start+duration)
@@ -545,7 +557,24 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 		} else if withAudio && len(images) == 0 {
 			read["modalities"] = []string{}
 		}
+		if withCoverage {
+			read["sub2api_video_backend"] = "codex_mcp"
+			read["sub2api_coverage"] = "unknown"
+			if verifiedCoverage {
+				read["sub2api_coverage"] = "tool_timestamps"
+			}
+		}
 		reads = append(reads, read)
+		if verifiedCoverage {
+			reads = append(reads, map[string]any{
+				"type":                  "video_read_call_output",
+				"call_id":               callID,
+				"status":                "completed",
+				"execution":             "server",
+				"sub2api_video_backend": "codex_mcp",
+				"output":                coverage,
+			})
+		}
 		// Replay the completed turn in order under store=false: strip upstream
 		// item IDs and keep reasoning items only when encrypted_content is present.
 		for _, item := range outputItems {

@@ -678,10 +678,11 @@ type videoRouteHarness struct {
 }
 
 type videoRouteOptions struct {
-	routes        []service.CompositeModelRoute
-	moderationSvc *service.ContentModerationService
-	channelSvc    *service.ChannelService
-	cache         service.GatewayCache
+	largeVideoGroup int64
+	routes          []service.CompositeModelRoute
+	moderationSvc   *service.ContentModerationService
+	channelSvc      *service.ChannelService
+	cache           service.GatewayCache
 }
 
 func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string, accounts []service.Account, opts ...videoRouteOptions) *videoRouteHarness {
@@ -747,6 +748,10 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 	var opt videoRouteOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+	}
+	if opt.largeVideoGroup > 0 {
+		cfg.Gateway.CodexVideoLargeUploadGroupID = opt.largeVideoGroup
+		cfg.Gateway.MaxBodySize = 105 << 20
 	}
 	if opt.cache == nil {
 		opt.cache = &videoRouteStickyCache{}
@@ -856,6 +861,87 @@ func buildMultipartMP4Request(t *testing.T, path, bearerKey string, data []byte)
 	}
 	return req
 }
+
+func TestGatewayVideoReadLargeGroupIsolation(t *testing.T) {
+	// Stream a valid MP4 box of an exact size without allocating a second
+	// 100 MiB buffer in the client.
+	upload := func(h *videoRouteHarness, n int64, explicit, chunked bool) *httptest.ResponseRecorder {
+		t.Helper()
+		var b bytes.Buffer
+		mw := multipart.NewWriter(&b)
+		require.NoError(t, mw.WriteField("purpose", "user_data"))
+		part, err := mw.CreateFormFile("file", "large.mp4")
+		require.NoError(t, err)
+		start := routeTestMP4Bytes()
+		_, err = part.Write(start)
+		require.NoError(t, err)
+		require.NoError(t, binary.Write(part, binary.BigEndian, uint32(n-int64(len(start)))))
+		_, err = part.Write([]byte("free"))
+		require.NoError(t, err)
+		cut := b.Len()
+		require.NoError(t, mw.Close())
+		padding := n - int64(len(start)) - 8
+		body := io.MultiReader(bytes.NewReader(b.Bytes()[:cut]), io.LimitReader(zeroVideoReader{}, padding), bytes.NewReader(b.Bytes()[cut:]))
+		req := httptest.NewRequest(http.MethodPost, "/v1/files", body)
+		if !chunked {
+			req.ContentLength = int64(b.Len()) + padding
+		}
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer sk-video-alice")
+		if explicit {
+			req.Header.Set("X-Sub2API-Video-Backend", "codex")
+		}
+		w := httptest.NewRecorder()
+		h.router.ServeHTTP(w, req)
+		return w
+	}
+	channel := service.Channel{ID: 1, Name: "video", Status: service.StatusActive, GroupIDs: []int64{7100},
+		FeaturesConfig: map[string]any{service.CodexVideoReadBridgeExtraKey: map[string]any{service.PlatformOpenAI: true}}}
+	repo := &videoRouteChannelRepo{channels: []service.Channel{channel}, platforms: map[int64]string{7100: service.PlatformOpenAI}}
+	svc := service.NewChannelService(repo, nil, nil, nil, nil)
+	acc := []service.Account{newOAuthVideoTestAccount(321, 1, nil)}
+	for _, tc := range []struct {
+		name string
+		id   int64
+		ch   *service.ChannelService
+	}{
+		{"other group", 7111, svc},
+		{"missing channel even with global enable", 7100, nil},
+		{"default", 0, svc},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newVideoRouteHarness(t, true, service.PlatformOpenAI, acc, videoRouteOptions{channelSvc: tc.ch, largeVideoGroup: tc.id})
+			w := upload(h, (32<<20)+1, true, false)
+			require.Equal(t, 413, w.Code, w.Body.String())
+			require.Contains(t, w.Body.String(), "32 MiB")
+		})
+	}
+	h := newVideoRouteHarness(t, false, service.PlatformOpenAI, acc, videoRouteOptions{channelSvc: svc, largeVideoGroup: 7100})
+	w := upload(h, (100<<20)+1, true, true)
+	require.Equal(t, 413, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "100 MiB")
+	w = upload(h, 100<<20, false, false)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	require.Equal(t, int64(100<<20), gjson.GetBytes(w.Body.Bytes(), "bytes").Int())
+	fid := gjson.GetBytes(w.Body.Bytes(), "id").Str
+	require.NotEmpty(t, fid)
+	require.Equal(t, 429, upload(h, 30<<20, true, false).Code)
+	remove := func(key string) int {
+		req := httptest.NewRequest(http.MethodDelete, "/v1/files/"+fid, nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		h.router.ServeHTTP(w, req)
+		return w.Code
+	}
+	require.Equal(t, 404, remove("sk-video-bob"))
+	require.Equal(t, 200, remove("sk-video-alice"))
+	require.Equal(t, 404, remove("sk-video-alice"))
+	require.Equal(t, 200, upload(h, (32<<20)+1, true, false).Code)
+}
+
+type zeroVideoReader struct{}
+
+func (zeroVideoReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
 
 func TestGatewayVideoReadDisabledByDefaultAndNoRegression(t *testing.T) {
 	accounts := []service.Account{newOAuthVideoTestAccount(101, 1, nil)}
@@ -1179,6 +1265,105 @@ func TestGatewayVideoReadCompositeRequiresUnambiguousOpenAIRoute(t *testing.T) {
 	disabledReq.Header.Set("Authorization", "Bearer sk-video-alice")
 	disabledComposite.router.ServeHTTP(wDisabled, disabledReq)
 	require.NotContains(t, wDisabled.Body.String(), "has no OpenAI account in this composite group to support video_read")
+}
+
+func TestGatewayVideoReadCoverageAndMissingTool(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		enabled, missing, disableAfterRead bool
+		videoChannelGroup                  int64
+		status                             int
+	}{
+		{"default", false, false, false, 0, http.StatusOK},
+		{"attributed timestamps", true, false, false, 0, http.StatusOK},
+		{"workspace capability missing", true, true, false, 0, http.StatusUnprocessableEntity},
+		{"coverage revoked before replay", true, false, true, 0, http.StatusServiceUnavailable},
+		{"channel opt in", false, false, false, 7100, http.StatusOK},
+		{"unrelated channel", false, false, false, 7101, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := newOAuthVideoTestAccount(410, 1, nil)
+			if tc.enabled {
+				first.Extra = map[string]any{service.CodexVideoReadCoverageExtraKey: true}
+			}
+			opt := videoRouteOptions{}
+			if tc.videoChannelGroup != 0 {
+				channel := service.Channel{ID: 1, Name: "coverage", Status: service.StatusActive,
+					GroupIDs: []int64{tc.videoChannelGroup},
+					FeaturesConfig: map[string]any{
+						service.CodexVideoReadBridgeExtraKey:   map[string]any{service.PlatformOpenAI: true},
+						service.CodexVideoReadCoverageExtraKey: map[string]any{service.PlatformOpenAI: true},
+					}}
+				repo := &videoRouteChannelRepo{channels: []service.Channel{channel}, platforms: map[int64]string{tc.videoChannelGroup: service.PlatformOpenAI}}
+				opt.channelSvc = service.NewChannelService(repo, nil, nil, nil, nil)
+				opt.largeVideoGroup = 7100
+			}
+			h := newVideoRouteHarness(t, tc.videoChannelGroup != 7100, service.PlatformOpenAI, []service.Account{first, newOAuthVideoTestAccount(411, 2, nil)}, opt)
+			h.upstream.customReply = func(id int64, req *http.Request, body []byte) *http.Response {
+				if req.URL.Path != "/backend-api/ps/mcp" || gjson.GetBytes(body, "method").Str != "tools/call" {
+					return nil
+				}
+				if tc.disableAfterRead {
+					h.accountRepo.mu.Lock()
+					for i := range h.accountRepo.accounts {
+						if h.accountRepo.accounts[i].ID == id {
+							h.accountRepo.accounts[i].Extra = map[string]any{}
+						}
+					}
+					h.accountRepo.mu.Unlock()
+				}
+				result := `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"frame_count\":1,\"window_seconds\":[0,1],\"next_cursor\":null}"},{"type":"text","text":"Frame at 0.064046224 seconds."},{"type":"image","mimeType":"image/png","data":"` + routeVideoFrameBase64 + `"}]}}`
+				if tc.missing {
+					result = `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Unknown tool: video_understanding.video_view private-context"}}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(result))}
+			}
+			upload := httptest.NewRecorder()
+			h.router.ServeHTTP(upload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
+			require.Equal(t, http.StatusOK, upload.Code)
+			fid := gjson.GetBytes(upload.Body.Bytes(), "id").Str
+			payload := fmt.Sprintf(`{"model":"gpt-5.4","tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","type":"message","content":[{"type":"input_text","text":"Verify frames."},{"type":"input_video_reference","execution":"server","file_id":%q}]}]}`, fid)
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-video-alice")
+			w := httptest.NewRecorder()
+			h.router.ServeHTTP(w, req)
+			require.Equal(t, tc.status, w.Code)
+			result := gjson.ParseBytes(w.Body.Bytes())
+			require.NotContains(t, w.Body.String(), routeVideoFrameBase64)
+			require.NotContains(t, w.Body.String(), "private-context")
+			wantTurns := 2
+			switch {
+			case tc.missing:
+				wantTurns = 1
+				require.Contains(t, result.Get("error.message").Str, "unavailable in the selected Codex workspace")
+			case tc.disableAfterRead:
+				wantTurns = 1
+			case tc.enabled || tc.videoChannelGroup == 7100:
+				require.Equal(t, "tool_timestamps", result.Get("output.0.sub2api_coverage").Str)
+				require.Equal(t, "video_read_call_output", result.Get("output.1.type").Str)
+				require.Equal(t, "codex_mcp", result.Get("output.1.sub2api_video_backend").Str)
+				require.Equal(t, result.Get("output.0.call_id").Str, result.Get("output.1.call_id").Str)
+				require.Equal(t, 0.064046224, result.Get("output.1.output.frames.0.timestamp_seconds").Float())
+				require.Equal(t, "message", result.Get("output.2.type").Str)
+			default:
+				require.False(t, result.Get("output.0.sub2api_coverage").Exists())
+				require.Equal(t, "message", result.Get("output.1.type").Str)
+			}
+			uploads, turns := 0, 0
+			for _, call := range h.upstream.snapshot() {
+				require.Equal(t, first.ID, call.accountID)
+				if call.method == http.MethodPut {
+					uploads++
+				}
+				if strings.Contains(call.url, "/codex/responses") {
+					turns++
+				}
+			}
+			require.Equal(t, 1, uploads)
+			require.Equal(t, wantTurns, turns)
+		})
+	}
 }
 
 func TestGatewayVideoReadAudioFailureNeverReplaysOnAnotherAccount(t *testing.T) {

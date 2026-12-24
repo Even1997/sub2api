@@ -74,6 +74,17 @@ func (h *OpenAIGatewayHandler) MediaFiles(c *gin.Context) {
 	var body []byte
 	var err error
 	if c.Request.Method == http.MethodPost {
+		// This dedicated OAuth-only group has no native Files provider.
+		// Stream directly into a bounded reservation instead of retaining a
+		// second 100 MiB multipart buffer. Explicit native routing is unchanged.
+		if c.GetHeader(videoBackendHeader) == "" {
+			if store := h.gatewayService.LargeVideoStoreForKey(ctx, key); store != nil &&
+				h.gatewayService.IsDedicatedCodexVideoGroup(ctx, key) {
+				owner, valid := videoCallerOwner(subject, key)
+				store.Upload(c, owner, valid)
+				return
+			}
+		}
 		controller := http.NewResponseController(c.Writer)
 		if controller.SetReadDeadline(time.Now().Add(openaivideo.DefaultUploadTimeout)) == nil {
 			defer controller.SetReadDeadline(time.Time{})

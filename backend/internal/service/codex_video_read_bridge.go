@@ -50,6 +50,35 @@ type openAIVideoOptInCacheKey struct {
 
 const CodexVideoReadAudioExtraKey = "codex_video_read_audio"
 
+// CodexVideoReadCoverageExtraKey opts in to labeled, timing-only bridge results.
+const CodexVideoReadCoverageExtraKey = "codex_video_read_coverage"
+
+// Use only the channel of the API key's effective group. An account may also
+// serve unrelated groups. Never infer a media grant from account.GroupIDs.
+func (s *OpenAIGatewayService) videoReadOptions(ctx context.Context, a *Account, key *APIKey) (bool, bool) {
+	if a == nil || a.Platform != PlatformOpenAI {
+		return false, false
+	}
+	var features map[string]any
+	if s != nil && s.channelService != nil && key != nil && key.GroupID != nil {
+		ch, err := s.channelService.GetChannelForGroupStrict(ctx, *key.GroupID)
+		if err != nil {
+			return false, false
+		}
+		if gate := ch.CodexVideoReadBridgeOverride(PlatformOpenAI); gate != nil && *gate {
+			features = ch.FeaturesConfig
+		}
+	}
+	optIn := func(name string) bool {
+		if raw, set := a.Extra[name]; set && raw != nil {
+			return raw == true
+		}
+		override := platformBoolOverride(features, name, PlatformOpenAI)
+		return override != nil && *override
+	}
+	return optIn(CodexVideoReadAudioExtraKey), optIn(CodexVideoReadCoverageExtraKey)
+}
+
 func (k openAIVideoOptInCacheKey) singleflightKey() string {
 	return strconv.FormatInt(k.groupID, 10) + "|" + strconv.FormatBool(k.hasGroup) + "|" + strconv.FormatBool(k.sharedPool)
 }
@@ -231,8 +260,40 @@ func (s *OpenAIGatewayService) VideoStore() *openaivideo.Store {
 		if s.openaiVideoStore == nil {
 			s.openaiVideoStore = openaivideo.NewStore()
 		}
+		if s.cfg != nil && s.cfg.Gateway.CodexVideoLargeUploadGroupID > 0 {
+			s.openaiLargeVideoStore = openaivideo.NewLargeUploadStore()
+		}
 	})
 	return s.openaiVideoStore
+}
+
+// LargeVideoStoreForKey requires both an operator-selected group and a
+// positive group-channel override. Account/global opt-in alone is insufficient.
+func (s *OpenAIGatewayService) LargeVideoStoreForKey(ctx context.Context, key *APIKey) *openaivideo.Store {
+	if s == nil || s.cfg == nil || s.channelService == nil || key == nil ||
+		key.GroupID == nil || *key.GroupID <= 0 || *key.GroupID != s.cfg.Gateway.CodexVideoLargeUploadGroupID ||
+		key.Group == nil || key.Group.ID != *key.GroupID || key.Group.Platform != PlatformOpenAI {
+		return nil
+	}
+	ch, err := s.channelService.GetChannelForGroupStrict(ctx, *key.GroupID)
+	if err != nil || ch == nil {
+		return nil
+	}
+	if enabled := ch.CodexVideoReadBridgeOverride(PlatformOpenAI); enabled == nil || !*enabled {
+		return nil
+	}
+	s.VideoStore() // initialize both stores once
+	return s.openaiLargeVideoStore
+}
+
+// VideoStoreForDeletion keeps owner-only cleanup possible after a key moves
+// or an operator disables the channel. This never grants read permission.
+func (s *OpenAIGatewayService) VideoStoreForDeletion(owner openaivideo.OwnerHash, ok bool, id string) *openaivideo.Store {
+	regular := s.VideoStore()
+	if s != nil && s.openaiLargeVideoStore != nil && s.openaiLargeVideoStore.HasFile(owner, ok, id) {
+		return s.openaiLargeVideoStore
+	}
+	return regular
 }
 
 // IsOpenAIOAuthRoutedToPlugin reports whether an account's OpenAI OAuth traffic
@@ -685,8 +746,9 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		turnUsages = append(turnUsages, tu)
 	}
 
-	withAudio, _ := account.Extra[CodexVideoReadAudioExtraKey].(bool)
+	withAudio, withCoverage := s.videoReadOptions(ctx, account, apiKey)
 	ctx = openaivideo.WithAudio(ctx, withAudio)
+	ctx = openaivideo.WithReadCoverage(ctx, withCoverage)
 	finalPayload, runErr := openaivideo.Run(ctx, body, remote, func(turnBody []byte, videoTurn *openaivideo.Turn) ([]byte, error) {
 		if workingLease != nil {
 			_ = workingLease.SetInferResponseBytes(0)
@@ -769,10 +831,11 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 			turnAdmissionErr = admissionErr
 			return nil, admissionErr
 		}
+		nowAudio, nowCoverage := s.videoReadOptions(ctx, current, apiKey)
 		if !current.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityCodexVideoRead) ||
 			current.GetChatGPTAccountID() != accountID || current.IsChatGPTAccountFedRAMP() != remote.FedRAMP ||
 			s.IsOpenAIOAuthRoutedToPlugin(current) || !s.IsCodexVideoReadBridgeEnabled(ctx, current, apiKey) ||
-			(withAudio && current.Extra[CodexVideoReadAudioExtraKey] != true) {
+			(withAudio && !nowAudio) || (withCoverage && !nowCoverage) {
 			turnAdmissionErr = denyOpenAITurn("video_account_binding_changed")
 			return nil, turnAdmissionErr
 		}

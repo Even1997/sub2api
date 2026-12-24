@@ -28,6 +28,18 @@
 3. 初次使用保持「读取视频原声」关闭。画面验证通过后再对单个测试账号开启 `extra.codex_video_read_audio`。这是实验性选项。须分别验证独立 WAV 和视频中只有声音才能回答的问题。
 4. 停用时先关闭账号上的原声与桥接，取消渠道覆盖，确认全局关闭。已上传的临时文件仍可由原调用方删除。没有新增数据库迁移。
 
+## 可选的读取时间回执
+
+试点时请先确认该 OAuth 工作区能调用 `video_understanding.video_view`。能上传 MP4 或单独处理 WAV 都不足以证明这一点。若工具调用收到上游明确的 `-32001 Unknown tool`，网关返回 HTTP 422。上传后不会切换账号重放视频。
+
+在已开启桥接的单个账号上，将 `extra.codex_video_read_coverage` 设为布尔值 `true`。缺省关闭，原声仍需单独开启 `extra.codex_video_read_audio`。此选项无需数据库迁移，不改变原生 Files 通道。撤回时先停止分配新的测试请求，等在途调用完成后移除该字段或设为 `false`。
+
+- 开启后，`video_read_call` 带有 `sub2api_video_backend: "codex_mcp"`。工具标签与媒体数量、时间窗口及实际音频长度一致时，`sub2api_coverage` 为 `tool_timestamps`，并返回相同 `call_id` 的 `video_read_call_output`。
+- 回执只含 `output.frames[].timestamp_seconds` 和可选的 `output.audio.start_seconds`、`end_seconds`，不含媒体、地址或工具原文。帧时间来自工具提供的标签，可能与窗口起点不同。标签缺失或冲突时标记为 `unknown`，省略该次时间回执。
+- 这些字段表示 Codex 桥接实际读取的片段。不能据此推断整个视频已被逐秒读取，或上游已经执行了原生 Responses 托管工具。
+
+若多个组共用 OAuth 账号，保持账号选项缺省，仅给目标组绑定独立渠道。在该渠道的 `features_config` 中将 `codex_video_read_bridge`、`codex_video_read_audio`、`codex_video_read_coverage` 各设为 `{"openai":true}`。原声和时间回执只从当前调用分组明确开启桥接的活动渠道继承。账号上的显式布尔设置优先，包括 `false`。关闭渠道或撤回授权后，后续轮次重新校验。
+
 ## 请求示例
 
 用同一个网关 Key 上传、读取、删除。下面的示例要求 Bash、curl 和 jq。请预先将可信网关的地址（含 `/v1`）及专用 Key 放在环境变量 `BASE` 与 `KEY` 中。不要在终端开启命令跟踪。
@@ -58,7 +70,9 @@ jq -n --arg id "$file_id" '{
 
 ## 数据流与边界
 
-- 上传先暂存在当前网关进程，默认有效期 15 分钟。重启即丢失。多副本需按调用 Key 维持实例亲和。单文件 32 MiB，每个调用方 64 MiB，暂存总计 128 MiB。另有 128 MiB 工作内存预算和 8 个并发读取循环上限。
+- 上传先暂存在当前网关进程，默认有效期 15 分钟。重启即丢失。多副本需按调用 Key 维持实例亲和。默认单文件 32 MiB，每用户 64 MiB，暂存总计 128 MiB。所有组共用 128 MiB 工作内存预算和 8 个并发读取循环上限。
+- `GATEWAY_CODEX_VIDEO_LARGE_UPLOAD_GROUP_ID` 默认 0。设为一个 OpenAI 专属视频组的 ID 且该组渠道明确启用桥接后，使用独立暂存池。该池单文件 100 MiB（104857600 字节），每用户跨 Key 合计 128 MiB，每进程 512 MiB。请为 multipart 请求体预留额外 1 MiB。外部入口、连接超时和上游处理能力仍可能限制实际可用大小。
+- 大文件专属池接收客户端文件的时限为 4 分钟。对超过 32 MiB 的原片，网关上传至上游的单次 PUT 最长 3 分钟，合计最多 4 分钟。客户端或外部网络的超时仍会提前结束请求。
 - 开始推理时，网关验证目标、工作区和凭据，再把原片上传至官方文件服务。即使只读画面，原片也可能包含声音。删除临时文件只清理网关副本。不要记录授权头、视频、音轨或完整文件 ID。
 - 模型通过普通函数选择窗口和帧率。网关向官方 `video_understanding.video_view` 请求画面或画面加原声，再通过文字回执和用户消息中的 `input_image`、可选 `input_audio.audio_url` 提交给下一轮。网关合成对外的 `video_read_call`。仅凭这个字段不能证明上游托管模型原生执行了公开的 `video_read`。
 - 最多 4 次读取加最终回答，每次最多 12 帧。音轨每次最多 30 秒，接受单个符合要求的 PCM16 WAV。显式分页、缺音轨、全零静音或音频格式不合规会中止视听请求。检查 `audio.start_seconds`、`audio.end_seconds` 和实际答案。现有画面审核不覆盖语音内容。

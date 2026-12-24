@@ -1263,6 +1263,9 @@ type GatewayConfig struct {
 	// CodexVideoReadBridgeEnabled: 是否启用基于 OpenAI OAuth 的进程内内存 MP4 暂存（/v1/files）与 `/v1/responses` video_read 服务端桥接。
 	// 默认关闭（需显式开启）。暂存文件仅驻留当前实例内存（不落盘、不写入 Redis），多副本部署需在网关/负载均衡层按 Authorization 头保持副本亲和。
 	CodexVideoReadBridgeEnabled bool `mapstructure:"codex_video_read_bridge_enabled"`
+	// CodexVideoLargeUploadGroupID opts one dedicated video group into an
+	// isolated 100 MiB MP4 store. Zero keeps the default staging limits.
+	CodexVideoLargeUploadGroupID int64 `mapstructure:"codex_video_large_upload_group_id"`
 	// CodexQuotaOverdraftEnabled is retained so old config files still parse.
 	// The runtime ignores it and never enables Codex quota overdraft.
 	CodexQuotaOverdraftEnabled bool `mapstructure:"codex_quota_overdraft_enabled"`
@@ -2803,6 +2806,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.codex_image_generation_bridge_enabled", false)
 	viper.SetDefault("gateway.codex_quota_overdraft_enabled", false)
 	viper.SetDefault("gateway.codex_video_read_bridge_enabled", false)
+	viper.SetDefault("gateway.codex_video_large_upload_group_id", int64(0))
 	viper.SetDefault("gateway.openai_passthrough_allow_timeout_headers", false)
 	viper.SetDefault("gateway.openai_compact_model", "gpt-5.5")
 	viper.SetDefault("gateway.prism_browser.enabled", false)

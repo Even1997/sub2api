@@ -72,6 +72,10 @@ func NewTurnError(reason string) TurnError {
 // video inspection because direct OpenAI OAuth credentials are required.
 var ErrUnsupported = TurnError{reason: "video_read requires a direct OpenAI OAuth credential"}
 
+// ErrVideoToolUnavailable keeps a post-upload workspace capability rejection
+// request-scoped. Never retry the source on a different credential.
+var ErrVideoToolUnavailable = NewTurnError("video_read is unavailable in the selected Codex workspace")
+
 func (e TurnError) Error() string       { return e.reason }
 func (TurnError) StatusCode() int       { return http.StatusUnprocessableEntity }
 func (TurnError) IsRequestScoped() bool { return true }

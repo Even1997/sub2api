@@ -25,6 +25,57 @@ import (
 
 func init() { gin.SetMode(gin.TestMode) }
 
+func TestVideoFileLargeUploadBudgetIsolation(t *testing.T) {
+	large, ordinary := NewLargeUploadStore(), NewStore()
+	defer large.Stop()
+	defer ordinary.Stop()
+	if large.uploadTimeout != 4*time.Minute || ordinary.uploadTimeout != DefaultUploadTimeout ||
+		large.maxFile != 100<<20 || large.ttl != DefaultTTL || ordinary.maxFile != 32<<20 ||
+		ordinary.maxOwnerBytes != 64<<20 || ordinary.maxTotal != 128<<20 {
+		t.Fatal("incorrect upload budgets")
+	}
+	first, _ := DeriveOwnerHash(1, 10, "test-a")
+	second, _ := DeriveOwnerHash(1, 11, "test-b")
+	if large.reserve(first, 100<<20) != reserveOK ||
+		large.reserve(second, 29<<20) != reserveOwnerLimit ||
+		large.reserve(second, 28<<20) != reserveOK {
+		t.Fatal("user budget must aggregate in-flight uploads across keys")
+	}
+	for i := int64(2); i <= 4; i++ {
+		who, _ := DeriveOwnerHash(i, i, "test-c")
+		for _, n := range []int64{100 << 20, 28 << 20} {
+			if large.reserve(who, n) != reserveOK {
+				t.Fatal("unexpected shared budget rejection")
+			}
+			defer large.release(who, n)
+		}
+	}
+	extra, _ := DeriveOwnerHash(5, 5, "test-d")
+	if large.reserve(extra, 1) != reserveStoreFull || ordinary.reserve(first, 32<<20) != reserveOK {
+		t.Fatal("full large staging pool interferes with ordinary staging")
+	}
+	ordinary.release(first, 32<<20)
+	large.release(first, 100<<20)
+	large.release(second, 28<<20)
+	if large.reserve(extra, 100<<20) != reserveOK {
+		t.Fatal("released capacity cannot be reused")
+	}
+	large.release(extra, 100<<20)
+}
+
+func TestVideoFileLargeTransferDeadlines(t *testing.T) {
+	for _, n := range []int64{1, 32 << 20, (32 << 20) + 1, 100 << 20} {
+		perTry, total := blobDeadlines(n)
+		if n <= DefaultMaxFileBytes {
+			if perTry != time.Minute || total != 2*time.Minute {
+				t.Fatal("unexpected ordinary transfer timeout")
+			}
+		} else if perTry != 3*time.Minute || total != 4*time.Minute {
+			t.Fatal("expected bounded large transfer timeouts")
+		}
+	}
+}
+
 type testCaller struct {
 	userID   int64
 	apiKeyID int64

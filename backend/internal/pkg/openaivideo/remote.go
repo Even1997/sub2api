@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -316,6 +317,7 @@ func (r Remote) View(ctx context.Context, ref string, start, end, fps float64) (
 	if err != nil {
 		return nil, err
 	}
+	frameCount := len(frames)
 	if audioLimit > 0 {
 		clip, err := audioBlock(ojson.GetBytesNoCopy(result, "content"), audioLimit, end-start, session.workingLease)
 		if err != nil {
@@ -323,6 +325,9 @@ func (r Remote) View(ctx context.Context, ref string, start, end, fps float64) (
 			return nil, err
 		}
 		frames = append(frames, clip)
+	}
+	if dest, _ := ctx.Value(viewCoverageKey{}).(*readCoverage); dest != nil {
+		*dest = readTimings(ojson.GetBytesNoCopy(result, "content"), start, end, frameCount, audioLimit > 0)
 	}
 	return frames, nil
 }
@@ -436,16 +441,26 @@ func (r Remote) finalize(ctx context.Context, fileID string, body []byte) error 
 	}
 }
 
+// Large staged files need a longer uninterrupted PUT. Keep a finite total
+// budget across retries and let the parent request cancel either deadline.
+func blobDeadlines(size int64) (attempt, total time.Duration) {
+	if size > DefaultMaxFileBytes {
+		return 3 * time.Minute, 4 * time.Minute
+	}
+	return blobAttemptTimeout, blobUploadTimeout
+}
+
 // putBlob sends the video bytes to the signed upload URL without credentials.
 // Errors report only the hostname because the query string holds the signature.
 func putBlob(ctx context.Context, do HTTPDoFunc, target *url.URL, uploadHeaders map[string]string, data []byte) error {
 	host := target.Hostname()
 	started := nowFunc()
-	uploadCtx, cancelUpload := withStageTimeout(ctx, blobUploadTimeout)
+	attemptLimit, totalLimit := blobDeadlines(int64(len(data)))
+	uploadCtx, cancelUpload := withStageTimeout(ctx, totalLimit)
 	defer cancelUpload()
 	for attempt := 1; ; attempt++ {
 		requestID := uuid.NewString()
-		attemptCtx, cancelAttempt := withStageTimeout(uploadCtx, blobAttemptTimeout)
+		attemptCtx, cancelAttempt := withStageTimeout(uploadCtx, attemptLimit)
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPut, target.String(), bytes.NewReader(data))
 		if err != nil {
 			cancelAttempt()
@@ -467,7 +482,17 @@ func putBlob(ctx context.Context, do HTTPDoFunc, target *url.URL, uploadHeaders 
 			serverDelay time.Duration
 			hasDelay    bool
 		)
+		beginPut := time.Now()
 		resp, errDo := do(req)
+		if int64(len(data)) > DefaultMaxFileBytes {
+			// Never log the signed URL, error text, identifiers or headers.
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			slog.InfoContext(ctx, "video.large_upload_attempt", "attempt", attempt, "elapsed_ms", time.Since(beginPut).Milliseconds(),
+				"http_status", status, "deadline_exceeded", errors.Is(attemptCtx.Err(), context.DeadlineExceeded))
+		}
 		if errDo != nil {
 			attemptTimedOut := attemptCtx.Err() != nil && ctx.Err() == nil
 			cancelAttempt()
@@ -519,7 +544,10 @@ func putBlob(ctx context.Context, do HTTPDoFunc, target *url.URL, uploadHeaders 
 				serverDelay, hasDelay = blobRetryAfter(resp.Header)
 			}
 		}
-		if !retryable || attempt >= maxBlobAttempts || uploadCtx.Err() != nil {
+		// Do not send another full large object when the first PUT already
+		// exhausted its extended deadline and a retry cannot get as long.
+		if !retryable || attempt >= maxBlobAttempts || uploadCtx.Err() != nil ||
+			(int64(len(data)) > DefaultMaxFileBytes && errors.Is(attemptCtx.Err(), context.DeadlineExceeded)) {
 			return failure
 		}
 		delay := serverDelay
@@ -612,6 +640,12 @@ func (s *mcpSession) request(ctx context.Context, body []byte, id string) ([]byt
 		return nil, errors.New("openaivideo: MCP server accepted a request without a response")
 	}
 	if rpcErr := ojson.GetBytesNoCopy(message, "error"); rpcErr.Exists() {
+		// Only the video tool call uses id 1. Avoid disclosing untrusted RPC
+		// diagnostics or treating a missing capability as a transient 502.
+		if id == "1" && rpcErr.Get("code").Raw == "-32001" &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(rpcErr.Get("message").String())), "unknown tool") {
+			return nil, ErrVideoToolUnavailable
+		}
 		return nil, fmt.Errorf("openaivideo: MCP error %d: %s", rpcErr.Get("code").Int(), truncate(rpcErr.Get("message").String()))
 	}
 	result := ojson.GetBytesNoCopy(message, "result")

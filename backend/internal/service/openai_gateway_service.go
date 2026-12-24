@@ -621,6 +621,7 @@ type OpenAIGatewayService struct {
 	openaiAccountStats             *openAIAccountRuntimeStats
 	openaiModelTransient           *openAIAccountModelTransientState
 	openaiVideoStore               *openaivideo.Store
+	openaiLargeVideoStore          *openaivideo.Store
 	openaiVideoOptInCache          openAIVideoGroupOptInCache
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt atomic.Int64
@@ -928,6 +929,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
 	}
 	if store := s.VideoStore(); store != nil {
 		store.Stop()
+		s.openaiLargeVideoStore.Stop()
 	}
 }
 

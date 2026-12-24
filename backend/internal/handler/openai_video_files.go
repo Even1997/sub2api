@@ -55,6 +55,10 @@ func (h *OpenAIGatewayHandler) UploadVideoFile(c *gin.Context) {
 		return
 	}
 	owner, ok := videoCallerOwner(subject, apiKey)
+	if store := h.gatewayService.LargeVideoStoreForKey(c.Request.Context(), apiKey); store != nil {
+		store.Upload(c, owner, ok)
+		return
+	}
 	h.gatewayService.VideoStore().Upload(c, owner, ok)
 }
 
@@ -77,7 +81,7 @@ func (h *OpenAIGatewayHandler) DeleteVideoFile(c *gin.Context) {
 		return
 	}
 	owner, ok := videoCallerOwner(subject, apiKey)
-	store := h.gatewayService.VideoStore()
+	store := h.gatewayService.VideoStoreForDeletion(owner, ok, c.Param("file_id"))
 	hasStaged := store != nil && store.HasFile(owner, ok, c.Param("file_id"))
 	if !hasStaged && !h.gatewayService.IsCodexVideoReadBridgeEnabledForAPIKey(c.Request.Context(), apiKey) {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
@@ -131,6 +135,9 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
 	}
 	owner, ownerOK := videoCallerOwner(subject, apiKey)
 	store := h.gatewayService.VideoStore()
+	if large := h.gatewayService.LargeVideoStoreForKey(c.Request.Context(), apiKey); large != nil && large.HasFile(owner, ownerOK, fileID) {
+		store = large
+	}
 	videoBytes, releaseFileLease, found := store.Acquire(owner, ownerOK, fileID)
 	if !found {
 		h.errorResponse(c, http.StatusNotFound, "invalid_request_error", "Video file not found")

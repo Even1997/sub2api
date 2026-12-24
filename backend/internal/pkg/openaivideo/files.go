@@ -159,6 +159,16 @@ func NewStore() *Store {
 	return newStore(DefaultMaxFileBytes, DefaultMaxTotalBytes, DefaultMaxFiles, DefaultTTL)
 }
 
+// NewLargeUploadStore is a separate staging pool for an explicitly selected
+// video group. Quotas include pending requests and unlinked, leased files.
+// The caller continues to acquire processing leases from the shared store.
+func NewLargeUploadStore() *Store {
+	s := newStore(100<<20, 512<<20, DefaultMaxFiles, DefaultTTL)
+	s.maxOwnerBytes = 128 << 20 // also shared across all keys of this user
+	s.uploadTimeout = 4 * time.Minute
+	return s
+}
+
 func newStore(maxFile, maxTotal int64, maxFiles int, ttl time.Duration) *Store {
 	return &Store{
 		files:          make(map[string]*storedFile),
