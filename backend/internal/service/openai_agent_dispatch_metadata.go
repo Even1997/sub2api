@@ -57,18 +57,18 @@ func (r *openAIAgentRecoveryRequest) freezeDispatchMetadata(c *gin.Context, body
 		}
 		if from == 0 {
 			projected.Grow(len(raw.Raw) + 10)
-			projected.WriteString(`{"input":`)
+			_, _ = projected.WriteString(`{"input":`)
 		}
-		projected.WriteString(raw.Raw[from:start])
-		projected.Write(replacement)
+		_, _ = projected.WriteString(raw.Raw[from:start])
+		_, _ = projected.Write(replacement)
 		from = start + len(v.Raw)
 		return true
 	})
 	if !ok || from == 0 {
 		return nil
 	}
-	projected.WriteString(raw.Raw[from:])
-	projected.WriteByte('}')
+	_, _ = projected.WriteString(raw.Raw[from:])
+	_ = projected.WriteByte('}')
 	expect := inspectOpenAIAgentDispatch(projected.Bytes())
 	if expect == nil || expect.invalid || expect.agents != r.dispatch.agents || expect.boundary != r.dispatch.boundary || expect.older != r.dispatch.older ||
 		expect.encrypted != r.dispatch.encrypted || len(expect.sequence) != len(r.dispatch.sequence) {

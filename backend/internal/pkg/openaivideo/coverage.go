@@ -36,7 +36,7 @@ type readCoverage struct {
 
 var (
 	frameLabel = regexp.MustCompile("(?i)^frame at ([0-9]{1,5}(?:[.][0-9]{1,9})?) seconds[.]$")
-	audioLabel = regexp.MustCompile("(?i)^audio \\[([0-9]{1,5}(?:[.][0-9]{1,9})?)s, ([0-9]{1,5}(?:[.][0-9]{1,9})?)s\\]$")
+	audioLabel = regexp.MustCompile(`(?i)^audio \[([0-9]{1,5}(?:[.][0-9]{1,9})?)s, ([0-9]{1,5}(?:[.][0-9]{1,9})?)s\]$`)
 )
 
 // readTimings runs after media validation. Accept only the ordered provider
