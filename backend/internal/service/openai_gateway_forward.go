@@ -142,7 +142,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	finishReservation := BeginAccountSlotReservation(ctx, account, c)
 	defer func() { finishReservation(resultErr, result != nil && result.SucceededForScheduling()) }()
 	ctx = s.withRequestTimezoneEgress(ctx, account)
-	if r := openAIAgentRecoveryFromContext(ctx); r == nil || !r.omittedHistory {
+	if r := openAIAgentRecoveryFromContext(ctx); !r.projectedHistory() {
 		body = s.normalizeRequestTimezone(ctx, account, body, "http")
 	}
 	if astraSchedulingAppliesToRequest(s.cfg.AstraRouting(ctx), account, parseRawJSONView(body).Get("model").String(), getOpenAIGroupIDFromContext(c)) {
@@ -431,7 +431,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 
 	if account.IsOpenAIApiKey() {
-		if recovery := openAIAgentRecoveryFromContext(ctx); recovery != nil && recovery.omittedHistory {
+		if recovery := openAIAgentRecoveryFromContext(ctx); recovery.projectedHistory() {
 			prepared, prepareErr := prepareOpenAI409APIKeyReplay(ctx, body, responsesLite)
 			if prepareErr != nil {
 				return nil, prepareErr
@@ -678,7 +678,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	promptOpts := codexOAuthTransformOptions{IsCompact: isCompactRequest, DisableGPT63PromptPrefix: s.disableGPT63PromptPrefix()}
 	instructionsEmpty := requestView.InstructionsEmpty
 	recovery := openAIAgentRecoveryFromContext(ctx)
-	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !promptOpts.useInputPrompt(upstreamModel) && !compatMessagesBridge && !nativeCNResponses && (recovery == nil || !recovery.omittedHistory) {
+	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !promptOpts.useInputPrompt(upstreamModel) && !compatMessagesBridge && !nativeCNResponses && !recovery.projectedHistory() {
 		markPatchSet("instructions", defaultCodexSynthInstructions(upstreamModel))
 	}
 	if billingModel != requestedModel {
@@ -797,7 +797,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		promptOpts.IsCodexCLI = isCodexCLI
 		promptOpts.ResponsesLite = responsesLite
 		promptOpts.PreserveHTTPNamespaceSearchHistory = preserveNamespaceSearch
-		if recovery := openAIAgentRecoveryFromContext(ctx); recovery != nil && recovery.omittedHistory {
+		if recovery := openAIAgentRecoveryFromContext(ctx); recovery.projectedHistory() {
 			if err := prepareOpenAI409OAuthReplay(ctx, c, decoded, promptOpts); err != nil {
 				return nil, err
 			}

@@ -191,6 +191,15 @@ func (d *openAIAgentRecoveryDelivery) reserve(items [][32]byte) error {
 
 func (d *openAIAgentRecoveryDelivery) finish(completed bool) {
 	d.once.Do(func() {
+		// HTTP also defers finish(false) for early exits. Count the terminal
+		// outcome exactly once, under the existing delivery fence.
+		if d.request.protectsDispatch() {
+			if completed {
+				d.request.dispatch.record("transport_completed")
+			} else {
+				d.request.dispatch.record("completion_unconfirmed")
+			}
+		}
 		final := make(map[[32]byte]bool)
 		if completed {
 			for _, item := range d.request.outputs {

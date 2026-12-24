@@ -156,6 +156,12 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 	if err != nil || len(clean) > openAIWSLocalHistoryLimit {
 		return ctx, body, false, openAIAgentRecoveryError("readable_history_unsupported")
 	}
+	if dispatch := s.agentDispatch(body, r.groupID); dispatch != nil && !dispatch.intact(clean) {
+		if dispatch.protected() {
+			return ctx, body, false, dispatch.refuse()
+		}
+		dispatch.record("would_rewrite_http_continuity")
+	}
 	scope.repair = &openAIHTTPRepair{
 		previous: strings.Clone(previous.Str), principal: r.toolKey(scope.identity), owner: owner, proofs: proofs,
 		input: openAIAgentRecoveryInputDigest(clean), controls: openAI409ControlsDigest(clean),

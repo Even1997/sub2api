@@ -48,6 +48,8 @@ func (e *OpenAIAgentRecoveryError) ClientType() string {
 func (e *OpenAIAgentRecoveryError) ClientMessage() string {
 	var reason, action string
 	switch e.Reason {
+	case "dispatch_integrity":
+		return "The current agent dispatch cannot be preserved on this route. No replacement task was sent. Keep the original task and check any earlier delivery before retrying."
 	case "tool_pair_mismatch":
 		return "Include the original tool calls and their existing results with matching call_id values. Do not run the tools again."
 	case "tool_goal_required":

@@ -156,6 +156,18 @@ func (s *OpenAIGatewayService) TryRebuildOpenAI409History(ctx context.Context, c
 	if r.owner != nil && (r.owner.pending != "" || r.owner.failed || r.owner.conflicted) {
 		return ctx, body, false, openAIRecoveryDiagnosticError("owner_conflict", openAIRecoveryOwnerDetail(*r.owner, true), r)
 	}
+	// Only drop a confirmed older prefix. Never resolve an unavailable current
+	// producer, provider pointer or changed wire by discarding its task.
+	protected := r.protectsDispatch()
+	if protected {
+		if !r.dispatch.intact(body) {
+			return ctx, body, false, r.dispatch.refuse()
+		}
+		if !r.dispatch.older || r.dispatch.boundary < 1 || openAI409HasProviderState(body) ||
+			(refusal.Reason != "owner_unavailable" && !r.mixedOwners) {
+			return ctx, body, false, nil
+		}
+	}
 	_, websocket := ctx.Value(openAIWSAgentRecoveryRetryKey{}).(*atomic.Bool)
 	mixedWS := websocket && r.mixedOwners
 	if mixedWS && !r.hasCompletedMixedOwners() {
@@ -180,7 +192,11 @@ func (s *OpenAIGatewayService) TryRebuildOpenAI409History(ctx context.Context, c
 			return ctx, body, false, err
 		}
 	}
-	clean, changed := omitOpenAIHistoricalCiphertext(body)
+	limit := -1
+	if protected {
+		limit = r.dispatch.boundary
+	}
+	clean, changed := omitOpenAIHistoricalCiphertextBefore(body, limit)
 	if ctx.Err() != nil {
 		return ctx, body, false, openAIAgentRecoveryError("store_unavailable")
 	}
@@ -191,9 +207,12 @@ func (s *OpenAIGatewayService) TryRebuildOpenAI409History(ctx context.Context, c
 	// normalization otherwise drops reasoning.content and (with store=false)
 	// whole plaintext reasoning items after this snapshot, causing a local 409.
 	// Never rebase the digest on the forwarder's potentially lossy result.
-	clean, err := prepareOpenAI409ReadableReplay(clean)
-	if err != nil {
-		return ctx, body, false, openAIAgentRecoveryError("readable_history_unsupported")
+	var err error
+	if !protected {
+		clean, err = prepareOpenAI409ReadableReplay(clean)
+		if err != nil {
+			return ctx, body, false, openAIAgentRecoveryError("readable_history_unsupported")
+		}
 	}
 	if mixedWS {
 		if _, detail := inspectOpenAIWSCompletedTools(body); detail != "" {
@@ -205,9 +224,34 @@ func (s *OpenAIGatewayService) TryRebuildOpenAI409History(ctx context.Context, c
 		}
 		r.requireCompletedOwners = true
 	}
-	fresh := context.WithValue(ctx, openAIGuardianParentAffinityContextKey{}, openAIGuardianParentAffinity{})
+	if r.dispatch != nil && !r.dispatch.intact(clean) {
+		if protected {
+			return ctx, body, false, r.dispatch.refuse()
+		}
+		r.dispatch.record("would_omit_current")
+	}
+	fresh := ctx
+	if !protected {
+		fresh = context.WithValue(ctx, openAIGuardianParentAffinityContextKey{}, openAIGuardianParentAffinity{})
+	}
 	next := s.WithOpenAIAgentMessageRecovery(WithOpenAIEncryptedReasoningAffinity(fresh, clean), c, clean, session, model)
 	request := openAIAgentRecoveryFromContext(next)
+	if protected {
+		if !request.protectsDispatch() || request.mixedOwners || request.conflict {
+			return ctx, body, false, r.dispatch.refuse()
+		}
+		if request.lookupErr != nil {
+			return ctx, body, false, request.lookupErr
+		}
+		for _, key := range request.keys {
+			if previous, known := r.completedOwners[key]; known &&
+				(!request.known[key] || !sameOpenAIAgentRecoveryRoute(previous, request.completedOwners[key])) {
+				return ctx, body, false, openAIAgentRecoveryError("owner_conflict")
+			}
+		}
+		request.dispatch = r.dispatch
+		r.dispatch.record("older_prefix_only")
+	}
 	// Preserve the sanitized input at the actual send and reuse the existing
 	// native HTTP delivery fence and no-replay gates. Old owner records stay put.
 	request.omittedHistory = true
@@ -246,6 +290,25 @@ func (s *OpenAIGatewayService) PrepareOpenAI409ReadableContinuation(ctx context.
 		return ctx, body, false, nil
 	}
 	providerState := openAI409HasProviderState(body)
+	if r.protectsDispatch() {
+		if r.lookupErr != nil {
+			return ctx, body, false, r.lookupErr
+		}
+		if r.conflict {
+			return ctx, body, false, openAIRecoveryDiagnosticError("owner_conflict", r.diagnostics.subreason, r)
+		}
+		if !r.dispatch.intact(body) || gjson.GetBytes(body, "conversation").Type != gjson.Null {
+			return ctx, body, false, r.dispatch.refuse()
+		}
+		// First consumption on an authorized native route is legitimate.
+		// A missing observation is not proof this is disposable history.
+		if !r.dispatch.older || providerState {
+			if r.mixedOwners {
+				return ctx, body, false, openAIAgentRecoveryError("owner_conflict")
+			}
+			return ctx, body, false, nil
+		}
+	}
 	if len(r.shadowFences) == 0 && !r.mixedOwners && (len(r.items) == 0 || r.owner != nil) && !providerState {
 		return ctx, body, false, nil
 	}
@@ -262,6 +325,9 @@ func (s *OpenAIGatewayService) PrepareOpenAI409ReadableContinuation(ctx context.
 // It may only be discarded, under the explicit Beta policy, in favor of the
 // caller's own readable task. Existing foreign ownership/store failures deny.
 func (s *OpenAIGatewayService) CanDiscardOpenAI409ResponsePointer(ctx context.Context, body []byte, groupID int64, responseID string) bool {
+	if s.agentDispatchMode(groupID) == "enforce" && inspectOpenAIAgentDispatch(body) != nil {
+		return false
+	}
 	if s != nil && s.settingService != nil {
 		policy, ok := any(s.cfg).(interface{ OpenAILossyHistoryRestartEnabled() bool })
 		if ok && policy.OpenAILossyHistoryRestartEnabled() && utf8.Valid(body) && openAIEncryptedJSONUnambiguous(body) &&
@@ -598,6 +664,10 @@ func openAIBodyMayNeedCiphertextOmission(raw []byte) bool {
 // determines whether loss is possible. Tool calls/results and readable input
 // remain; provider pointers are detached only as part of this same rebuild.
 func omitOpenAIHistoricalCiphertext(raw []byte) ([]byte, bool) {
+	return omitOpenAIHistoricalCiphertextBefore(raw, -1)
+}
+
+func omitOpenAIHistoricalCiphertextBefore(raw []byte, limit int) ([]byte, bool) {
 	if !openAIBodyMayNeedCiphertextOmission(raw) {
 		return raw, false
 	}
@@ -632,6 +702,9 @@ func omitOpenAIHistoricalCiphertext(raw []byte) ([]byte, bool) {
 		}
 	}
 	for i, value := range input {
+		if limit >= 0 && i >= limit {
+			break
+		}
 		item, _ := value.(map[string]any)
 		kind, _ := item["type"].(string)
 		field, textKind := "content", "input_text"
@@ -927,7 +1000,7 @@ func openAI409ControlDiagnostic(raw []byte, expected openAI409ControlFingerprint
 
 func prepareOpenAI409APIKeyReplay(ctx context.Context, body []byte, responsesLite bool) ([]byte, error) {
 	r := openAIAgentRecoveryFromContext(ctx)
-	if r == nil || !r.omittedHistory {
+	if !r.projectedHistory() {
 		return body, nil
 	}
 	if err := checkOpenAIRecoveryProjectionSource(ctx, "apikey_projection_source", body, r); err != nil {
@@ -956,7 +1029,7 @@ func prepareOpenAI409APIKeyReplay(ctx context.Context, body []byte, responsesLit
 // already-built replay. Final wire checks remain exact.
 func prepareOpenAI409OAuthReplay(ctx context.Context, c *gin.Context, body map[string]any, opts codexOAuthTransformOptions) error {
 	r := openAIAgentRecoveryFromContext(ctx)
-	if r == nil || !r.omittedHistory {
+	if !r.projectedHistory() {
 		return nil
 	}
 	before, err := json.Marshal(body)
@@ -1042,7 +1115,7 @@ func prepareOpenAI409OAuthReplay(ctx context.Context, c *gin.Context, body map[s
 func openAI409UsesNativeAPIKey(ctx context.Context, account *Account) bool {
 	r := openAIAgentRecoveryFromContext(ctx)
 	return r != nil && account != nil && account.IsOpenAIApiKey() &&
-		(r.omittedHistory || (r.ownerBindingRequired() && r.owner.accountID == account.ID))
+		(r.projectedHistory() || (r.ownerBindingRequired() && r.owner.accountID == account.ID))
 }
 
 func openAIRecoveryWireRefusal(ctx context.Context, stage string, details ...zap.Field) error {
@@ -1100,7 +1173,7 @@ func checkOpenAIRecoveryProjectionSource(ctx context.Context, stage string, body
 // This is not a digest update at the final send boundary.
 func (s *OpenAIGatewayService) prepareOpenAI409HTTPProjection(ctx context.Context, c *gin.Context, account *Account, body []byte) (context.Context, []byte, error) {
 	r := openAIAgentRecoveryFromContext(ctx)
-	if r == nil || !r.omittedHistory {
+	if !r.projectedHistory() {
 		return ctx, body, nil
 	}
 	if err := checkOpenAIRecoveryProjectionSource(ctx, "http_projection_source", body, r); err != nil {
@@ -1168,7 +1241,7 @@ func (s *OpenAIGatewayService) prepareOpenAI409HTTPProjection(ctx context.Contex
 // The same boundary remains enforced by the dispatch guard after revalidation.
 func (s *OpenAIGatewayService) openAI409AccountRouteSupported(ctx context.Context, account *Account, model string) bool {
 	r := openAIAgentRecoveryFromContext(ctx)
-	if r == nil || !r.omittedHistory {
+	if !r.projectedHistory() {
 		return true
 	}
 	return account != nil && account.IsOpenAI() && !account.HasManagedOpenAIConnections() && account.AuthConnectionID == "" &&

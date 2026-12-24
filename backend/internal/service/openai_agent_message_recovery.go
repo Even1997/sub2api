@@ -50,6 +50,8 @@ type openAIAgentRecoveryState struct {
 }
 
 type openAIAgentRecoveryRequest struct {
+	dispatchParent       *openAIAgentRecoveryRequest // read-only proof, never published under the child's session
+	dispatch             *openAIAgentDispatch
 	httpRepair           *openAIHTTPRepair
 	historyRepair        *openAIWSHistoryRepair
 	toolProofStatus      openAIToolProofStatus
@@ -186,6 +188,19 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 			ctx = context.WithValue(ctx, openAIMultiAgentContextKey{}, true)
 		}
 	}
+	if hasAgentMessageHint && !request.disallowLearning {
+		request.dispatch = s.agentDispatch(body, request.groupID)
+	}
+	if request.protectsDispatch() {
+		// A protected native dispatch never opts out of an existing owner.
+		request.disableOwnerBinding = false
+		if keyID <= 0 || sessionHash == "" || model == "" || request.dispatch.invalid {
+			request.lookupErr = request.dispatch.refuse()
+			return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
+		}
+		request.replayControlsDigest = openAI409ControlsDigest(body)
+		request.controlFingerprints = openAI409FingerprintControls(body)
+	}
 	if s == nil || keyID <= 0 || sessionHash == "" || model == "" {
 		return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 	}
@@ -229,7 +244,11 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 		} else {
 			request.inputDigest = openAIAgentRecoveryInputDigest(body)
 		}
-		request.replaySource = append([]byte(nil), body...)
+		// The protected native projection uses only the immutable digests.
+		// Keep an additional full input copy only for the older replay path.
+		if !request.protectsDispatch() {
+			request.replaySource = append([]byte(nil), body...)
+		}
 	}
 	if request.diagnostics.tools.results > 0 {
 		request.toolResult = true
@@ -293,6 +312,7 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 		copy := binding
 		request.owner = &copy
 	}
+	s.resolveDispatchParent(storeCtx, request, shared)
 	return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 }
 
@@ -353,7 +373,7 @@ func (r *openAIAgentRecoveryRequest) ownerBindingRequired() bool {
 }
 
 func (r *openAIAgentRecoveryRequest) preservesHistory() bool {
-	return r != nil && (r.omitted400History || r.omittedHistory || (r.disableOwnerBinding && len(r.items) > 0))
+	return r != nil && (r.protectsDispatch() || r.omitted400History || r.omittedHistory || (r.disableOwnerBinding && len(r.items) > 0))
 }
 
 func openAIAgentRecoveryPreservesHistory(ctx context.Context) bool {
@@ -731,6 +751,9 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 		return noop, ctx.Err()
 	}
 	request := openAIAgentRecoveryFromContext(ctx)
+	if request.protectsDispatch() && (request.keyID <= 0 || request.session == "" || request.model == "") {
+		return noop, request.dispatch.refuse()
+	}
 	if request == nil || request.keyID <= 0 || request.session == "" || request.model == "" {
 		return noop, nil
 	}
@@ -803,6 +826,12 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 		}
 		return noop, openAIAgentRecoveryRefusal(ctx, "body_unreadable")
 	}
+	if request.dispatch != nil && !request.dispatch.intact(body) {
+		if request.protectsDispatch() {
+			return noop, request.dispatch.refuse()
+		}
+		request.dispatch.record("observed_change")
+	}
 	expectedInput, expectedControls := request.inputDigest, request.replayControlsDigest
 	expectedFingerprints, fingerprintSource := request.controlFingerprints, "original_replay"
 	if request.nativeReplayPrepared && !request.omittedHistory {
@@ -811,11 +840,11 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 		}
 		expectedInput = request.nativeInputDigest
 	}
-	if request.omittedHistory && account.IsOpenAIApiKey() && request.apiReplayPrepared {
+	if request.projectedControls() && account.IsOpenAIApiKey() && request.apiReplayPrepared {
 		expectedInput, expectedControls = request.apiInputDigest, request.apiControlsDigest
 		expectedFingerprints, fingerprintSource = request.apiFingerprints, "api_key_replay"
 	}
-	if request.omittedHistory && account.UsesOpenAICodexProtocol() {
+	if request.projectedControls() && account.UsesOpenAICodexProtocol() {
 		if !request.oauthReplayPrepared {
 			return noop, openAIAgentRecoveryError("wire_changed")
 		}
@@ -828,7 +857,7 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 		}
 		return noop, openAIAgentRecoveryRefusal(ctx, "input_integrity")
 	}
-	if request.omittedHistory {
+	if request.projectedControls() {
 		previousResponsePresent := gjson.GetBytes(body, "previous_response_id").Exists()
 		conversationPresent := gjson.GetBytes(body, "conversation").Exists()
 		controlsDigestChanged := openAI409ControlsDigest(body) != expectedControls
@@ -870,6 +899,11 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 	if err := s.checkOpenAIAgentRecoveryRecords(ctx, request, binding); err != nil {
 		return noop, err
 	}
+	if request.dispatchParent != nil {
+		if err := s.checkOpenAIAgentRecoveryRecords(ctx, request.dispatchParent, binding); err != nil {
+			return noop, err
+		}
+	}
 	// A text projection contains client-reported tool data. It must not
 	// become a new readable shadow under an opaque response.
 	if request.httpRepair == nil {
@@ -885,6 +919,9 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 		delivery.httpNative = s.ordinaryCodexOAuth(account, request.model) && gjson.GetBytes(body, "store").Type == gjson.False
 	}
 	request.delivery = delivery
+	if request.protectsDispatch() {
+		request.dispatch.record("admitted_intact")
+	}
 	return func(completed bool) {
 		delivery.finish(completed && ctx.Err() == nil)
 		if !completed || ctx.Err() != nil || request.omitted400History {
@@ -1116,11 +1153,11 @@ func OpenAIAgentOmittedHistory(ctx context.Context) bool {
 }
 
 func OpenAIAgentRecoveryNoReplay(ctx context.Context) bool {
-	return OpenAIAgentToolResultContinuation(ctx) || OpenAIAgentOmittedHistory(ctx)
+	return openAIAgentRecoveryFromContext(ctx).protectsDispatch() || OpenAIAgentToolResultContinuation(ctx) || OpenAIAgentOmittedHistory(ctx)
 }
 
 func OpenAIAgentToolResultCanFailover(ctx context.Context, failure *UpstreamFailoverError) bool {
-	if r := openAIAgentRecoveryFromContext(ctx); r != nil && r.httpRepair != nil {
+	if r := openAIAgentRecoveryFromContext(ctx); r != nil && (r.httpRepair != nil || r.protectsDispatch()) {
 		return false
 	}
 	if OpenAIAgentOmittedHistory(ctx) {

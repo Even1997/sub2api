@@ -152,12 +152,17 @@ func (r *openAIWSAgentRecovery) prepareReadable(account *Account, source []byte)
 			return append([]byte(nil), source...), nil
 		}
 	}
-	if !lossy && (initial == nil || !initial.omittedHistory) {
+	// An earlier rebuilt turn must not force a newly received dispatch down
+	// the cross-account unsent-turn path. Verify it on this same socket.
+	newDispatch := !lossy && initial != nil && initial.omittedHistory &&
+		r.service.protectsAgentDispatch(r.c, source) &&
+		(openAIAgentRecoveryInputDigest(source) != initial.inputDigest || openAI409ControlsDigest(source) != initial.replayControlsDigest)
+	if !lossy && (initial == nil || !initial.omittedHistory || newDispatch) {
 		clean, err := r.service.PrepareOpenAIAgentReplayBody(source)
 		if err != nil {
 			return nil, err
 		}
-		if r.service.preserveOpenAIAgentHistory(source) {
+		if r.service.preserveOpenAIAgentHistory(source) || r.service.protectsAgentDispatch(r.c, source) {
 			clean, err = r.service.projectOpenAIAgentAccountReplay(r.ctx, account, clean, "ws")
 			if err != nil {
 				return nil, err
@@ -310,6 +315,14 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 		// the immutable pre-builder snapshot, never the final source/payload.
 		fresh := openAIAgentRecoveryFromContext(ctx)
 		fresh.inputDigest = r.protected.inputDigest
+		if r.protected.dispatchParent != nil {
+			// Losing a confirmed parent between preparation and write is not
+			// permission to retry the task on another account.
+			if fresh.dispatchParent == nil || fresh.owner == nil || !sameOpenAIAgentRecoveryRoute(*fresh.owner, *r.protected.owner) {
+				return openAIAgentRecoveryError("owner_unavailable")
+			}
+			fresh.dispatchParent = r.protected.dispatchParent
+		}
 		if fresh.known == nil {
 			fresh.known = make(map[[32]byte]bool)
 		}
@@ -795,6 +808,12 @@ func (r *openAIWSAgentRecovery) stageLocalHistory(source []byte) {
 		r.localHistory = openAIWSLocalHistory{diagnostic: "disabled"}
 		return
 	}
+	// A local readable shadow must not become a lossy stand-in for this
+	// dispatch when a later response pointer becomes unavailable.
+	if r.request.protectsDispatch() || (r.request == nil && r.service.protectsAgentDispatch(r.c, source)) {
+		r.localHistory = openAIWSLocalHistory{diagnostic: "source_unsupported"}
+		return
+	}
 	items, inputFailure := openAIWSReadableHistoryItems(source)
 	ok := inputFailure == ""
 	if !ok || gjson.GetBytes(source, "conversation").Exists() {
@@ -971,6 +990,9 @@ func (r *openAIWSAgentRecovery) restoreUnsentHistory(err error) error {
 		return err
 	}
 	reason = "current_input_unsupported"
+	if scope.protectsDispatch() {
+		return openAIWSUnsentAgentTurn(scope.dispatch.refuse(), source, unsent.model, unsent.turn)
+	}
 	delta, ok := openAIWSPlainItems(source)
 	if !ok {
 		return err
@@ -1315,6 +1337,9 @@ func (s *OpenAIGatewayService) restartOpenAIWSClientReadableHistory(ctx context.
 	}
 	keyID := getAPIKeyIDFromContext(c)
 	if keyID <= 0 || openAIReadableRecoveryUser(c, keyID) <= 0 || len(body) > openAIWSLocalHistoryLimit {
+		return ctx, body, false
+	}
+	if s.protectsAgentDispatch(c, body) {
 		return ctx, body, false
 	}
 	initial := openAIAgentRecoveryFromContext(ctx)

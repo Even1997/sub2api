@@ -81,6 +81,9 @@ func (s *OpenAIGatewayService) RestoreOpenAIReadableShadow(ctx context.Context, 
 		!utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body) {
 		return ctx, body
 	}
+	if s.protectsAgentDispatch(c, body) {
+		return ctx, body
+	}
 	items := openAIAgentRecoveryItemDigests(body)
 	root := parseRawJSONView(body)
 	inputView := root.Get("input")

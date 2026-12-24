@@ -1281,6 +1281,10 @@ type GatewayConfig struct {
 	// OpenAICodexTicket: ChatGPT OAuth 账号按 (账号, 模型) 捕获 Codex 门票
 	// x-codex-turn-state，并在住宅 IP 业务请求中注入该头。默认关闭。
 	OpenAICodexTicket OpenAICodexTicketConfig `mapstructure:"openai_codex_ticket"`
+	// Agent dispatch protection defaults to off. An empty group list selects
+	// all authenticated groups. Only the server can choose this policy.
+	OpenAIAgentDispatchMode   string  `mapstructure:"openai_agent_dispatch_mode"`
+	OpenAIAgentDispatchGroups []int64 `mapstructure:"openai_agent_dispatch_groups"`
 	// OpenAIWS: OpenAI Responses WebSocket 配置（默认开启，可按需回滚到 HTTP）
 	OpenAIWS GatewayOpenAIWSConfig `mapstructure:"openai_ws"`
 	// Live: ChatGPT Frameless Live 会话配置。
@@ -2817,6 +2821,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_codex_ticket.models", []string{"gpt-6-astra", "gpt-5.6-sol"})
 	viper.SetDefault("gateway.live.max_session_duration_seconds", 3600)
 	// OpenAI Responses WebSocket（默认开启；可通过 force_http 紧急回滚）
+	viper.SetDefault("gateway.openai_agent_dispatch_mode", "off")
+	viper.SetDefault("gateway.openai_agent_dispatch_groups", []int64{})
 	viper.SetDefault("gateway.openai_ws.enabled", true)
 	viper.SetDefault("gateway.openai_ws.mode_router_v2_enabled", false)
 	viper.SetDefault("gateway.openai_ws.ingress_mode_default", "ctx_pool")
@@ -3103,6 +3109,16 @@ func setEnvReachableDefaults() {
 }
 
 func (c *Config) Validate() error {
+	switch c.Gateway.OpenAIAgentDispatchMode {
+	case "", "off", "observe", "enforce":
+	default:
+		return fmt.Errorf("gateway.openai_agent_dispatch_mode must be off, observe or enforce")
+	}
+	for _, id := range c.Gateway.OpenAIAgentDispatchGroups {
+		if id <= 0 {
+			return fmt.Errorf("gateway.openai_agent_dispatch_groups must contain positive group IDs")
+		}
+	}
 	if _, err := upstreamroute.New(c.Gateway.UpstreamRouting); err != nil {
 		return fmt.Errorf("gateway.upstream_routing: %w", err)
 	}

@@ -3679,11 +3679,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		firstMessage,
 		openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID),
 	)
+	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
 	ctx = h.gatewayService.WithOpenAIWSAgentRecovery(ctx, c, firstMessage, sessionHash, wsForwardModel)
 	if requestPlatform == service.PlatformOpenAI && (apiKey.Group == nil || apiKey.Group.Platform == service.PlatformOpenAI) {
 		ctx = h.gatewayService.WithOpenAIWSContinuity(ctx, c, firstMessage)
 	}
-	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
 	if next, clean, changed, rebuildErr := h.gatewayService.PrepareOpenAI409ReadableContinuation(ctx, c, firstMessage, sessionHash, wsForwardModel); rebuildErr != nil {
 		h.handleOpenAIWSAgentRecoveryError(ctx, wsConn, rebuildErr, c)
 		return

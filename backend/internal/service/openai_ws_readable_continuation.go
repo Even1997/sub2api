@@ -233,7 +233,12 @@ func (s *OpenAIGatewayService) RebuildOpenAIWSUnsentTurn(ctx context.Context, c 
 	if _, reason := inspectOpenAIWSCompletedTools(body); reason != "" {
 		return ctx, body, false, openAIRecoveryDiagnosticError("owner_conflict", reason, r)
 	}
-	if len(r.items) == 0 && !openAI409HasProviderState(body) && !r.disallowLearning {
+	if r.protectsDispatch() && !r.dispatch.older {
+		// This is an unsent recovery path, not a fresh native admission.
+		// Never translate the current frame into a different conversation.
+		return ctx, body, false, r.dispatch.refuse()
+	}
+	if len(r.items) == 0 && !openAI409HasProviderState(body) && !r.disallowLearning && !r.protectsDispatch() {
 		if !openAI409HasReadableIntent(body) {
 			return ctx, body, false, openAIAgentRecoveryError("readable_intent_missing")
 		}

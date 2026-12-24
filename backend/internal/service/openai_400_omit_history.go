@@ -64,10 +64,10 @@ func (s *OpenAIGatewayService) prepareOpenAI400HistoryRecovery(ctx context.Conte
 		}
 		expectedInput = r.nativeInputDigest
 	}
-	if r.omittedHistory && r.apiReplayPrepared {
+	if r.projectedControls() && r.apiReplayPrepared {
 		expectedInput = r.apiInputDigest
 	}
-	if r.omittedHistory && r.oauthReplayPrepared {
+	if r.projectedControls() && r.oauthReplayPrepared {
 		expectedInput = r.oauthInputDigest
 	}
 	if r.preservesHistory() && openAIAgentRecoveryInputDigest(body) != expectedInput {
@@ -77,6 +77,13 @@ func (s *OpenAIGatewayService) prepareOpenAI400HistoryRecovery(ctx context.Conte
 		return refuse("ownership_unavailable")
 	}
 	clean, changed := omitOpenAIHistoricalCiphertextForRecovery(body, true)
+	if changed && r.dispatch != nil && !r.dispatch.intact(clean) {
+		if r.protectsDispatch() {
+			r.dispatch.record("blocked_400_rewrite")
+			return refuse("history_integrity")
+		}
+		r.dispatch.record("would_rewrite_400")
+	}
 	if !changed {
 		return refuse("no_eligible_history")
 	}
@@ -96,12 +103,12 @@ func (s *OpenAIGatewayService) prepareOpenAI400HistoryRecovery(ctx context.Conte
 	if next.nativeReplayPrepared && !next.omittedHistory {
 		next.nativeInputDigest = next.inputDigest
 	}
-	if next.omittedHistory && next.apiReplayPrepared {
+	if next.projectedControls() && next.apiReplayPrepared {
 		// The retry skips native adaptation, so its final-send expectation must
 		// include this omission while retaining the frozen controls and route.
 		next.apiInputDigest = next.inputDigest
 	}
-	if next.omittedHistory && next.oauthReplayPrepared {
+	if next.projectedControls() && next.oauthReplayPrepared {
 		// This is the already-built native body. Authorize only the explicit
 		// 400 input transformation; retain the frozen controls and route.
 		next.oauthInputDigest = next.inputDigest
