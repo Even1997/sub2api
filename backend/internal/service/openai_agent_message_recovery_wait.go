@@ -11,13 +11,27 @@ import (
 // Produced only by the scheduler after checking the proven owner's current
 // route/policy and completed delivery fences. No upstream response or generic
 // authentication/billing error can authorize this pre-dispatch rebuild.
-type openAIInitialOwnerUnavailableError struct{ cause error }
+type openAIInitialOwnerUnavailableError struct {
+	cause    error
+	cooldown *openAIAgentRecoveryRequest
+}
 
 func (e *openAIInitialOwnerUnavailableError) Error() string { return e.cause.Error() }
 func (e *openAIInitialOwnerUnavailableError) Unwrap() error { return e.cause }
 func OpenAIWSInitialOwnerCanRebuild(err error) bool {
 	var unavailable *openAIInitialOwnerUnavailableError
 	return errors.As(err, &unavailable)
+}
+
+// Only the scheduler can authorize moving a protected assignment or a
+// receipt-backed turn. A matching provider error string is never sufficient.
+func OpenAICooldownOwner(ctx context.Context, err error) int64 {
+	var unavailable *openAIInitialOwnerUnavailableError
+	r := openAIAgentRecoveryFromContext(ctx)
+	if r.ownerBindingRequired() && errors.As(err, &unavailable) && unavailable.cooldown == r {
+		return r.owner.accountID
+	}
+	return 0
 }
 
 // A cooldown is not evidence of incompatible ciphertext. Preserve the existing
@@ -93,6 +107,10 @@ func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx con
 		return openAIAgentRecoveryError("owner_unavailable")
 	}
 	if pausedWSOwner {
+		if recovery.hasRepairReceipts() {
+			// A generic rebuild of the already projected transcript would drop its claim.
+			return openAIAgentRecoveryError("owner_unavailable")
+		}
 		if err := s.service.retainOpenAIAgentRecovery(ctx, recovery, s.service.openAIWSSessionStickyTTL()); err != nil {
 			return err
 		}
@@ -133,6 +151,9 @@ func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx con
 		return err
 	}
 	refusal := &OpenAIAgentRecoveryError{Reason: reason, RetryAt: retryAt}
+	if recovery.protectsDispatch() || recovery.hasRepairReceipts() {
+		return &openAIInitialOwnerUnavailableError{cause: refusal, cooldown: recovery}
+	}
 	if req.RequiredTransport == OpenAIUpstreamTransportResponsesWebsocketV2Ingress {
 		return &openAIInitialOwnerUnavailableError{cause: refusal}
 	}

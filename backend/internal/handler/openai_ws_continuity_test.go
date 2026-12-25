@@ -60,6 +60,7 @@ type continuityChecks struct {
 	reconnectKey             string
 	desktop                  bool
 	rejectFirstAccount       bool
+	enforceDispatch          bool
 	metadata, window         string
 	limit                    int
 	keys                     *wsRevalidationKeyRepoStub
@@ -158,6 +159,9 @@ func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy st
 			a.Credentials = map[string]any{"access_token": "test-only", "plan_type": "plus"}
 			a.Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": "ctx_pool", "openai_oauth_responses_websockets_v2_enabled": true, "codex_fingerprint_mode": "off"}
 			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			if checks.enforceDispatch {
+				cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+			}
 			cfg.JWT.Secret = checks.reconnectKey
 			if cfg.JWT.Secret == "" {
 				cfg.JWT.Secret = strings.Repeat("x", 32)

@@ -1073,6 +1073,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	var passthroughFailoverState openAIPassthroughFailoverState
 	upstreamAttempted := false
+	var ownerCooldown error
 
 	// 生图意图的 /v1/responses 请求必须调度到确实支持 Responses API 的账号，否则
 	// 会在 forward 阶段被静默降级为无法生图的 Chat Completions 直转（#4417）。
@@ -1173,11 +1174,21 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				h.handleStreamingAwareError(c, status, code, message, streamStarted)
 				return
 			}
-			if !omittedEncryptedHistory && !upstreamAttempted && !streamStarted && !c.Writer.Written() && requestPlatform == service.PlatformOpenAI {
+			if ownerCooldown != nil && !upstreamAttempted && errors.Is(err, service.ErrNoAvailableAccounts) {
+				err = ownerCooldown
+			}
+			ownerID := service.OpenAICooldownOwner(c.Request.Context(), err)
+			if !upstreamAttempted && !streamStarted && !c.Writer.Written() && requestPlatform == service.PlatformOpenAI &&
+				ownerCooldown == nil && ((!omittedEncryptedHistory && ownerID == 0) || (ownerID > 0 && switchCount < maxAccountSwitches)) {
 				if next, clean, changed, rebuildErr := h.gatewayService.TryRebuildOpenAI409History(c.Request.Context(), c, body, sessionHash, forwardModel, err); rebuildErr != nil {
 					err = rebuildErr
 				} else if changed {
 					if mapErr := applyReadableRebuild(next, clean, "selection"); mapErr == nil {
+						if ownerID > 0 {
+							failedAccountIDs[ownerID] = struct{}{}
+							ownerCooldown = err
+							switchCount++
+						}
 						continue
 					}
 				}
@@ -3794,6 +3805,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 建连时刻只用于选号/准入，不作为任何 turn 的计费定价时刻。
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
 	ctx = service.WithOpenAIEncryptedReasoningAffinity(wsPricingCtx, firstMessage)
+	var ownerCooldown error
 
 	for {
 		if !service.OpenAIWSIngressCanFailover(ctx, c) {
@@ -3819,9 +3831,21 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.InsufficientUserBalanceMessage)
 				return
 			}
-			if !initialDispatchStarted && requestPlatform == service.PlatformOpenAI &&
+			if ownerCooldown != nil && !initialDispatchStarted && errors.Is(err, service.ErrNoAvailableAccounts) {
+				err = ownerCooldown
+			}
+			if !initialDispatchStarted && ownerCooldown == nil && requestPlatform == service.PlatformOpenAI &&
 				switchCount < maxAccountSwitches && service.OpenAIWSInitialOwnerCanRebuild(err) {
-				next, clean, changed, rebuildErr := h.gatewayService.RebuildOpenAIWSUnsentTurn(ctx, c, wsAttemptMessage, sessionHash, wsForwardModel)
+				ownerID := service.OpenAICooldownOwner(ctx, err)
+				var next context.Context
+				var clean []byte
+				var changed bool
+				var rebuildErr error
+				if ownerID > 0 {
+					next, clean, changed, rebuildErr = h.gatewayService.TryRebuildOpenAI409History(ctx, c, wsAttemptMessage, sessionHash, wsForwardModel, err)
+				} else {
+					next, clean, changed, rebuildErr = h.gatewayService.RebuildOpenAIWSUnsentTurn(ctx, c, wsAttemptMessage, sessionHash, wsForwardModel)
+				}
 				if rebuildErr != nil {
 					h.handleOpenAIWSAgentRecoveryError(ctx, wsConn, rebuildErr, c)
 					return
@@ -3855,6 +3879,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					c.Request = c.Request.WithContext(ctx)
 					wsAttemptMessage, previousResponseID, previousResponseCanMove = clean, "", true
 					firstTurnQueuePermissions = permissions
+					if ownerID > 0 {
+						failedAccountIDs[ownerID] = struct{}{}
+						ownerCooldown = err
+					}
 					switchCount++
 					continue
 				}

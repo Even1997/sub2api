@@ -313,11 +313,11 @@ func (s *OpenAIGatewayService) claimHTTPRepair(ctx context.Context, r *openAIAge
 	defer cancel()
 	p, err := s.settingService.GetOpenAIWSContinuity(ctx)
 	if err != nil || !p.HTTPRecovery || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) ||
-		!s.ordinaryCodexOAuth(a, r.model) || !s.httpContinuityPool(ctx, r) || !r.omittedHistory || !r.ownerBindingRequired() || !sameOpenAIAgentRecoveryRoute(*r.owner, r.httpRepair.owner) {
+		!s.ordinaryCodexOAuth(a, r.model) || !s.httpContinuityPool(ctx, r) || !r.omittedHistory || r.owner == nil || !sameOpenAIAgentRecoveryRoute(*r.owner, r.httpRepair.owner) {
 		return openAIAgentRecoveryError("route_changed")
 	}
 	if previous := r.httpRepair.previous; previous != "" {
-		if err := s.checkHTTPRepairPointer(ctx, r, previous, a.ID); err != nil {
+		if err := s.checkHTTPRepairPointer(ctx, r, previous, r.httpRepair.owner.accountID); err != nil {
 			return err
 		}
 	}

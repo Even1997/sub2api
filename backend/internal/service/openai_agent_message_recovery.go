@@ -786,12 +786,22 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 	if err := s.recheckOpenAIToolProofs(ctx, request); err != nil {
 		return noop, err
 	}
-	if request.omittedSource != nil {
+	for original := request.omittedSource; original != nil; original = original.omittedSource {
 		// Re-read every original item at the actual send, even though opaque
 		// bytes were removed. Losing history must not lose a delivery fence.
-		source := *request.omittedSource
+		source := *original
 		source.disableOwnerBinding = true
-		if err := s.checkOpenAIAgentRecoveryRecords(ctx, &source, openAIAgentRecoveryBinding{}); err != nil {
+		var producer openAIAgentRecoveryBinding
+		if original.protectsDispatch() && original.owner != nil && !original.mixedOwners {
+			producer = *original.owner
+			source.disableOwnerBinding = false
+			if original.dispatchParent != nil {
+				if err := s.checkOpenAIAgentRecoveryRecords(ctx, original.dispatchParent, producer); err != nil {
+					return noop, err
+				}
+			}
+		}
+		if err := s.checkOpenAIAgentRecoveryRecords(ctx, &source, producer); err != nil {
 			return noop, err
 		}
 	}
@@ -913,7 +923,7 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 	}
 	// A text projection contains client-reported tool data. It must not
 	// become a new readable shadow under an opaque response.
-	if request.httpRepair == nil && (request.historyRepair == nil || request.historyRepair.receipts == nil) {
+	if !request.hasRepairReceipts() {
 		s.prepareOpenAIReadableShadow(ctx, request, body)
 	}
 	delivery := newOpenAIAgentRecoveryDelivery(s, ctx, request, binding)

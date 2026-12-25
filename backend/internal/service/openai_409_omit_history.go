@@ -143,7 +143,8 @@ func (s *OpenAIGatewayService) TryRebuildOpenAI409History(ctx context.Context, c
 	// A known owner's cooldown is another pre-send availability failure. Under
 	// the explicit lossy policy, rebuild readable context for normal selection
 	// without clearing that cooldown or retrying a dispatched generation.
-	if !allowed || s == nil || r == nil || r.disallowLearning || r.omittedHistory || r.delivery != nil || s.settingService == nil ||
+	cooldown := OpenAICooldownOwner(ctx, cause) > 0
+	if !allowed || s == nil || r == nil || r.disallowLearning || (r.omittedHistory && !cooldown) || r.delivery != nil || s.settingService == nil ||
 		!s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
 		return ctx, body, false, nil
 	}
@@ -155,6 +156,9 @@ func (s *OpenAIGatewayService) TryRebuildOpenAI409History(ctx context.Context, c
 	}
 	if r.owner != nil && (r.owner.pending != "" || r.owner.failed || r.owner.conflicted) {
 		return ctx, body, false, openAIRecoveryDiagnosticError("owner_conflict", openAIRecoveryOwnerDetail(*r.owner, true), r)
+	}
+	if cooldown {
+		return s.rebuildOpenAICooledOwner(ctx, c, body, r)
 	}
 	// Only drop a confirmed older prefix. Never resolve an unavailable current
 	// producer, provider pointer or changed wire by discarding its task.
@@ -196,7 +200,7 @@ func (s *OpenAIGatewayService) TryRebuildOpenAI409History(ctx context.Context, c
 	if protected {
 		limit = r.dispatch.boundary
 	}
-	clean, changed := omitOpenAIHistoricalCiphertextBefore(body, limit)
+	clean, changed := omitOpenAIHistoricalCiphertextBefore(body, limit, nil)
 	if ctx.Err() != nil {
 		return ctx, body, false, openAIAgentRecoveryError("store_unavailable")
 	}
@@ -669,14 +673,14 @@ func openAIBodyMayNeedCiphertextOmission(raw []byte) bool {
 // determines whether loss is possible. Tool calls/results and readable input
 // remain; provider pointers are detached only as part of this same rebuild.
 func omitOpenAIHistoricalCiphertext(raw []byte) ([]byte, bool) {
-	return omitOpenAIHistoricalCiphertextBefore(raw, -1)
+	return omitOpenAIHistoricalCiphertextBefore(raw, -1, nil)
 }
 
-func omitOpenAIHistoricalCiphertextBefore(raw []byte, limit int) ([]byte, bool) {
+func omitOpenAIHistoricalCiphertextBefore(raw []byte, limit int, dispatch *openAIAgentDispatch) ([]byte, bool) {
 	if !openAIBodyMayNeedCiphertextOmission(raw) {
 		return raw, false
 	}
-	if !utf8.Valid(raw) || !openAIEncryptedJSONUnambiguous(raw) || !openAI409HasReadableIntent(raw) {
+	if !utf8.Valid(raw) || !openAIEncryptedJSONUnambiguous(raw) || (dispatch == nil && !openAI409HasReadableIntent(raw)) {
 		return raw, false
 	}
 	var source map[string]any
@@ -761,6 +765,12 @@ func omitOpenAIHistoricalCiphertextBefore(raw []byte, limit int) ([]byte, bool) 
 			}
 		}
 		if kind == "agent_message" {
+			if dispatch != nil && i > dispatch.boundary {
+				// Keep a verified readable assignment in its native envelope.
+				// Only its opaque fields were replaced with omission markers.
+				changed = changed || itemChanged
+				continue
+			}
 			// Native Responses accepts ordinary user context without requiring an
 			// opaque agent envelope. Keep attribution explicit in readable text.
 			metadata, _ := json.Marshal(map[string]any{"author": item["author"], "recipient": item["recipient"]})
