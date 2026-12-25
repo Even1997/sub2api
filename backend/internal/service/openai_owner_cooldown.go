@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -15,7 +16,9 @@ func (r *openAIAgentRecoveryRequest) hasRepairReceipts() bool {
 // The scheduler has checked the original account and retained its evidence.
 // Never transfer an account's response pointer or an in-flight submission.
 func (s *OpenAIGatewayService) rebuildOpenAICooledOwner(ctx context.Context, c *gin.Context, body []byte, r *openAIAgentRecoveryRequest) (context.Context, []byte, bool, error) {
-	if c == nil || r.mixedOwners || r.omitted400History || r.shadowObservation != nil ||
+	// A readable restart clears parent affinity. Never let its new sticky
+	// binding overwrite the parent's own session (including legacy aliases).
+	if c == nil || preserveOpenAIGuardianParentBinding(ctx, r.session) || r.mixedOwners || r.omitted400History || r.shadowObservation != nil ||
 		r.previousResponseID != "" || openAI409HasProviderState(body) || len(body) > openAIWSLocalHistoryLimit ||
 		r.userID <= 0 || r.userID != openAIReadableRecoveryUser(c, r.keyID) || r.keyID != getAPIKeyIDFromContext(c) || r.groupID != getOpenAIGroupIDFromContext(c) ||
 		r.inputDigest != openAIAgentRecoveryInputDigest(body) || r.replayControlsDigest != openAI409ControlsDigest(body) {
@@ -39,7 +42,21 @@ func (s *OpenAIGatewayService) rebuildOpenAICooledOwner(ctx context.Context, c *
 	if !r.protectsDispatch() || !r.dispatch.intact(body) || !r.dispatch.encrypted {
 		return ctx, body, false, nil
 	}
-	for i, item := range gjson.GetBytes(body, "input").Array() {
+	// The OAuth producer may only have consumed the metadata-stripped
+	// representation. Require the projection frozen at intake and keep the
+	// original request (including both key sets) for final send checks.
+	source := body
+	if p := r.dispatchMetadata; p != nil {
+		if gjson.GetBytes(body, "prompt").Exists() || gjson.GetBytes(body, "commands").Exists() {
+			return ctx, body, false, nil
+		}
+		projected, changed, err := normalizeOpenAIOAuthResponsesCompatibilityBody(body)
+		if err != nil || !changed || !p.dispatch.intact(projected) || !slices.Equal(p.items, openAIAgentRecoveryItemDigests(projected)) {
+			return ctx, body, false, r.dispatch.refuse()
+		}
+		source = projected
+	}
+	for i, item := range gjson.GetBytes(source, "input").Array() {
 		if i <= r.dispatch.boundary {
 			continue
 		}
@@ -67,7 +84,7 @@ func (s *OpenAIGatewayService) rebuildOpenAICooledOwner(ctx context.Context, c *
 	if err := s.verifyOpenAIToolInputs(ctx, r, body); err != nil {
 		return ctx, body, false, err
 	}
-	clean, changed := omitOpenAIHistoricalCiphertextBefore(body, -1, r.dispatch)
+	clean, changed := omitOpenAIHistoricalCiphertextBefore(source, -1, r.dispatch)
 	if !changed {
 		return ctx, body, false, nil
 	}

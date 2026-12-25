@@ -512,7 +512,12 @@ func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string,
 
 // waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
 func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+	return h.waitForSlot(c.Request.Context(), c, slotType, id, maxConcurrency, timeout, isStream, streamStarted, tryImmediate)
+}
+
+// The WS admission worker uses its cancellable gate context, never Gin or SSE.
+func (h *ConcurrencyHelper) waitForSlot(parent context.Context, c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	acquireSlot := func() (*service.AcquireResult, error) {
@@ -564,7 +569,7 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 	for {
 		select {
 		case <-ctx.Done():
-			if parentErr := c.Request.Context().Err(); parentErr != nil {
+			if parentErr := parent.Err(); parentErr != nil {
 				return nil, parentErr
 			}
 			return nil, &ConcurrencyError{

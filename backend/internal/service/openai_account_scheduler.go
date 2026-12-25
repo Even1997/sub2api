@@ -459,7 +459,7 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	if recovery != nil && recovery.owner != nil {
 		if req.Platform != PlatformOpenAI || req.SessionHash != recovery.session ||
 			derefGroupID(req.GroupID) != recovery.groupID || req.RequestedModel != recovery.model {
-			return nil, decision, openAIAgentRecoveryError("owner_unavailable")
+			return nil, decision, openAIRecoveryDiagnosticError("owner_unavailable", "owner_scope_mismatch", recovery)
 		}
 
 		req.StickyWeighted = false
@@ -477,7 +477,7 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		var pointerErr error
 		pointerOwner, pointerErr = s.service.getOpenAIWSStateStore().GetResponseAccount(ctx, recovery.groupID, recovery.previousResponseID)
 		if pointerErr != nil || pointerOwner <= 0 || req.PreviousResponseID != recovery.previousResponseID {
-			return nil, decision, openAIAgentRecoveryError("owner_unavailable")
+			return nil, decision, openAIRecoveryDiagnosticError("owner_unavailable", "owner_pointer_mismatch", recovery)
 		}
 		req.StickyAccountID = pointerOwner
 		req.StickyWeighted = false
@@ -684,12 +684,12 @@ func (s *defaultOpenAIAccountScheduler) Select(
 			req.PreviousResponseCanMove = false
 		}
 		if req.GuardianParentAccountID > 0 && req.GuardianParentAccountID != ownerID {
-			return nil, decision, openAIAgentRecoveryError("owner_unavailable")
+			return nil, decision, openAIRecoveryDiagnosticError("owner_unavailable", "owner_parent_mismatch", recovery)
 		}
 		if previousResponseID != "" {
 			previousOwner, readErr := s.service.getOpenAIWSStateStore().GetResponseAccount(ctx, derefGroupID(req.GroupID), previousResponseID)
 			if readErr != nil || previousOwner != ownerID {
-				return nil, decision, openAIAgentRecoveryError("owner_unavailable")
+				return nil, decision, openAIRecoveryDiagnosticError("owner_unavailable", "owner_pointer_mismatch", recovery)
 			}
 		}
 		selection, _, err = s.selectBySessionHash(ctx, req)
@@ -700,7 +700,7 @@ func (s *defaultOpenAIAccountScheduler) Select(
 			if retry.accountID > 0 {
 				return nil, decision, ErrNoAvailableAccounts
 			}
-			return nil, decision, openAIAgentRecoveryError("owner_unavailable")
+			return nil, decision, openAIRecoveryDiagnosticError("owner_unavailable", "owner_not_schedulable", recovery)
 		}
 		// Reject a changed producer route before entering Forward. This also
 		// gives the explicit history-omission policy a pre-send refusal to handle.
@@ -3030,7 +3030,22 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	recovery := openAIAgentRecoveryFromContext(ctx)
 	recoveryRouting := recovery != nil && (recovery.owner != nil || recovery.conflict || recovery.lookupErr != nil || recovery.previousResponseID != "")
 	retry := openAISameAccountRetryFromContext(ctx)
-	scheduler := s.getOpenAIAccountScheduler(ctx, retry.accountID > 0 || platform == PlatformQwen || s.strictOpenAISessionAffinity(groupID, platform, requiredImageCapability) || recoveryRouting || (platform == PlatformOpenAI && requiredImageCapability == "" && useUpstreamTokenCost && priorityApplies(priority, OpenAIAccountScheduleRequest{GroupID: groupID, RequestedModel: requestedModel, HistoryModel: observation.model})))
+	strict := s.strictOpenAISessionAffinity(groupID, platform, requiredImageCapability)
+	// Resolve the hint once, before cooldown, priority and ordinary selection.
+	// Keep the lineage in ctx for proof checks and parent binding protection.
+	if guardianParentAccountID > 0 && !preserveGuardianParentBinding && !strict && retry.accountID == 0 &&
+		platform == PlatformOpenAI && requiredImageCapability == "" && recovery != nil && recovery.userID > 0 &&
+		recovery.previousResponseID == "" && recovery.session == sessionHash && recovery.groupID == derefGroupID(groupID) && recovery.model == requestedModel {
+		if recovery.verifiedChildOwner() {
+			guardianParentAccountID = 0
+		} else if !recoveryRouting && recovery.protectsDispatch() && recovery.dispatch.encrypted && recovery.dispatch.toolResult &&
+			stickyAccountID > 0 && stickyAccountID != guardianParentAccountID {
+			// A completed tool result is a continuation. Conflicting sticky
+			// accounts alone cannot prove who received the encrypted task.
+			return nil, decision, openAIRecoveryDiagnosticError("owner_unavailable", "owner_delivery_unknown", recovery)
+		}
+	}
+	scheduler := s.getOpenAIAccountScheduler(ctx, retry.accountID > 0 || platform == PlatformQwen || strict || recoveryRouting || (platform == PlatformOpenAI && requiredImageCapability == "" && useUpstreamTokenCost && priorityApplies(priority, OpenAIAccountScheduleRequest{GroupID: groupID, RequestedModel: requestedModel, HistoryModel: observation.model})))
 	if scheduler == nil {
 		decision.Layer = openAIAccountScheduleLayerLoadBalance
 		if guardianParentAccountID > 0 {

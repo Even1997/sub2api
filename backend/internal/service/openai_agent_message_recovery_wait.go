@@ -47,7 +47,7 @@ func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx con
 	// Use current authoritative state for this diagnosis; never mutate it.
 	account, err := s.service.accountRepo.GetByID(ctx, recovery.owner.accountID)
 	if err != nil || account == nil {
-		return openAIAgentRecoveryError("owner_unavailable")
+		return openAIRecoveryDiagnosticError("owner_unavailable", "owner_lookup_unavailable", recovery)
 	}
 	// HTTP continuation requires an API-key owner even when its authorization
 	// anchors exist. A quota reset cannot make OAuth previous_response_id valid.
@@ -88,7 +88,7 @@ func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx con
 		!pelicanGroupTestModelAllowed(ctx, account, req.RequestedModel) ||
 		!accountSupportsOpenAICapabilitiesForRequest(ctx, account, req.RequestedModel, req.RequiredCapability, req.RequiredImageCapability) ||
 		!s.isAccountTransportCompatible(account, req.RequiredTransport, req.RequestedModel) {
-		return openAIAgentRecoveryError("owner_unavailable")
+		return openAIRecoveryDiagnosticError("owner_unavailable", "owner_not_schedulable", recovery)
 	}
 	if req.GroupID != nil && s.service.needsUpstreamChannelRestrictionCheck(ctx, req.GroupID) &&
 		s.service.isUpstreamModelRestrictedByChannel(ctx, *req.GroupID, account, req.RequestedModel, req.RequireCompact) {
@@ -101,7 +101,7 @@ func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx con
 		return err
 	}
 	if req.GuardianParentAccountID > 0 && req.GuardianParentAccountID != account.ID {
-		return openAIAgentRecoveryError("owner_unavailable")
+		return openAIRecoveryDiagnosticError("owner_unavailable", "owner_parent_mismatch", recovery)
 	}
 	if _, excluded := req.ExcludedIDs[account.ID]; excluded {
 		return openAIAgentRecoveryError("owner_unavailable")
@@ -150,7 +150,9 @@ func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx con
 	if err := s.service.retainOpenAIAgentRecovery(storeCtx, recovery, ttl); err != nil {
 		return err
 	}
-	refusal := &OpenAIAgentRecoveryError{Reason: reason, RetryAt: retryAt}
+	diagnostic := recovery.diagnostics
+	diagnostic.subreason = reason
+	refusal := &OpenAIAgentRecoveryError{Reason: reason, RetryAt: retryAt, diagnostic: &diagnostic}
 	if recovery.protectsDispatch() || recovery.hasRepairReceipts() {
 		return &openAIInitialOwnerUnavailableError{cause: refusal, cooldown: recovery}
 	}

@@ -340,6 +340,36 @@ func mapOpenAIWSTurnAdmissionError(err error) error {
 	return openAIWSUserSlotAcquireError(err)
 }
 
+// Only a protected child can wait on an already selected account. Keep the
+// single WS reader active, and never move an in-flight turn to a free peer.
+func (h *OpenAIGatewayHandler) acquireWSAccountSlot(ctx context.Context, c *gin.Context, accountID int64, limit int, plan *service.AccountWaitPlan) (func(), bool, error) {
+	helper := h.concurrencyHelper
+	release, acquired, err := helper.TryAcquireAccountSlot(ctx, accountID, limit)
+	if err != nil || acquired || !service.OpenAIWSChildCanWait(ctx) {
+		return release, acquired, err
+	}
+	if plan == nil && h.cfg != nil {
+		cfg := h.cfg.Gateway.Scheduling
+		plan = &service.AccountWaitPlan{MaxWaiting: cfg.StickySessionMaxWaiting, Timeout: cfg.StickySessionWaitTimeout}
+	}
+	if plan == nil || plan.Timeout <= 0 || plan.MaxWaiting <= 0 {
+		return nil, false, nil
+	}
+	canWait, err := helper.IncrementAccountWaitCount(ctx, accountID, plan.MaxWaiting)
+	if err != nil || !canWait {
+		return nil, false, err
+	}
+	defer helper.DecrementAccountWaitCount(ctx, accountID)
+	release, err = service.WaitOpenAIWSAccountAdmission(ctx, c, func(waitCtx context.Context) (func(), error) {
+		return helper.waitForSlot(waitCtx, nil, "account", accountID, limit, min(plan.Timeout, maxConcurrencyWait), false, nil, false)
+	})
+	var timeout *ConcurrencyError
+	if errors.As(err, &timeout) && timeout.IsTimeout {
+		return nil, false, nil
+	}
+	return release, err == nil, err
+}
+
 // admitOpenAIWSTurnForPricing admits a subsequent WS turn: it waits for the
 // API key slot while the connection's single reader stays responsive, takes
 // the user and account slots, and only then rechecks the profit gate and
@@ -367,12 +397,12 @@ func (h *OpenAIGatewayHandler) admitOpenAIWSTurnForPricing(
 	if !userAcquired {
 		return nil, nil, service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "too many concurrent requests, please retry later", nil)
 	}
-	accountRelease, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, account.ID, accountConcurrency)
+	accountRelease, accountAcquired, err := h.acquireWSAccountSlot(ctx, c, account.ID, accountConcurrency, nil)
 	if err != nil {
 		if userRelease != nil {
 			userRelease()
 		}
-		return nil, nil, service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire account concurrency slot", err)
+		return nil, nil, mapOpenAIWSTurnAdmissionError(err)
 	}
 	if !accountAcquired {
 		if userRelease != nil {
@@ -3956,14 +3986,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
 				return
 			}
-			fastReleaseFunc, fastAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(
-				ctx,
-				account.ID,
-				selection.WaitPlan.MaxConcurrency,
-			)
+			fastReleaseFunc, fastAcquired, err := h.acquireWSAccountSlot(ctx, c, account.ID, selection.WaitPlan.MaxConcurrency, selection.WaitPlan)
 			if err != nil {
-				reqLog.Warn("openai.websocket_account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-				closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "failed to acquire account concurrency slot")
+				closeOpenAIWSAdmissionError(wsConn, reqLog, "openai.websocket_account_slot_acquire_failed", err)
 				return
 			}
 			if !fastAcquired {

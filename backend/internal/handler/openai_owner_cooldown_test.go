@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strings"
@@ -22,7 +23,7 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 	const task = "Read the project status and report the build number for 472."
 	agent := strings.Replace(issue715Agent, "Task: update ledger\\nPayload:\\n", task, 1)
 	for _, name := range []string{
-		"dispatch", "agent_only", "parent", "older_prefix", "paired", "tool", "tool_pointer", "overload",
+		"dispatch", "agent_only", "parent", "alias", "child", "child_overload", "child_tool", "child_metadata", "older_prefix", "paired", "tool", "tool_pointer", "overload",
 		"no_backup", "opaque", "incomplete_tool", "unknown_dispatch", "switch_budget", "disabled", "lost_reply", "tampered_call",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -33,7 +34,7 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 			if name == "opaque" {
 				firstOutput = strings.Replace(agent, task, "continue", 1)
 			}
-			tool := name == "tool" || name == "tool_pointer"
+			tool := name == "tool" || name == "tool_pointer" || name == "child_tool"
 			if tool {
 				firstOutput = continuityCall
 			} else if name == "paired" || name == "tampered_call" {
@@ -49,9 +50,25 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 			if !tool {
 				require.Len(t, owners, 1)
 			}
+			var opts []func(*gin.Context)
+			if strings.HasPrefix(name, "child") {
+				const parent = "separate-parent"
+				key := "openai:" + service.DeriveSessionHashFromSeed(parent)
+				cache := repository.NewGatewayCache(client)
+				require.NoError(t, cache.SetSessionAccountID(t.Context(), 3132, key, accounts[1].ID, time.Hour))
+				opts = append(opts, func(c *gin.Context) {
+					c.Request.Header.Set("x-openai-subagent", "worker")
+					c.Request.Header.Set("x-codex-parent-thread-id", parent)
+				})
+				t.Cleanup(func() {
+					id, err := cache.GetSessionAccountID(context.Background(), 3132, key)
+					require.NoError(t, err)
+					require.Equal(t, int64(2), id)
+				})
+			}
 			until := time.Now().Add(3 * time.Hour)
 			accounts[0].RateLimitResetAt = &until
-			if name == "overload" {
+			if name == "overload" || name == "child_overload" {
 				accounts[0].RateLimitResetAt, accounts[0].OverloadUntil = nil, &until
 			}
 			if name == "no_backup" {
@@ -64,8 +81,9 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 			}
 			next.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
 			input := continuityGoal + "," + firstOutput
-			var opts []func(*gin.Context)
 			switch name {
+			case "child_metadata":
+				input = strings.TrimSuffix(input, "}") + `,"internal_chat_message_metadata_passthrough":{"fixture":true}}`
 			case "agent_only":
 				input = agent
 			case "switch_budget":
@@ -78,6 +96,11 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 				input += "," + strings.Replace(agent, "fixture-task-reference-715", "unknown-task", 1)
 			case "paired":
 				input += "," + continuityOutput
+			case "alias":
+				opts = append(opts, func(c *gin.Context) {
+					c.Request.Header.Set("x-openai-subagent", "worker")
+					c.Request.Header.Set("x-codex-parent-thread-id", "continuity-http")
+				})
 			case "parent":
 				opts = append(opts, func(c *gin.Context) {
 					c.Request.Header.Set("session_id", "worker")
@@ -90,7 +113,7 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 				input = older + "," + input
 			case "incomplete_tool":
 				input += "," + continuityCall
-			case "tool", "tool_pointer":
+			case "tool", "tool_pointer", "child_tool":
 				input = continuityOutput + "," + httpContinuityGoal
 				if name == "tool_pointer" {
 					opts = append(opts, httpContinuityExtra(t, `"previous_response_id":"resp_http_1"`))
@@ -98,7 +121,7 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 			}
 			reply := httpContinuityRequest(t, next, true, input, opts...)
 			require.Equal(t, owners, issue805Owners(t, client))
-			if name == "overload" {
+			if name == "overload" || name == "child_overload" {
 				require.Equal(t, until, *accounts[0].OverloadUntil)
 			} else {
 				require.Equal(t, until, *accounts[0].RateLimitResetAt)
@@ -112,7 +135,7 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 				require.Equal(t, http.StatusConflict, reply.Code)
 				require.Equal(t, []int64{1}, upstream.ids)
 				return
-			case "no_backup", "opaque", "incomplete_tool", "unknown_dispatch", "switch_budget", "disabled":
+			case "no_backup", "opaque", "incomplete_tool", "unknown_dispatch", "switch_budget", "disabled", "alias":
 				require.Equal(t, http.StatusTooManyRequests, reply.Code, reply.Body.String())
 				require.NotEmpty(t, reply.Header().Get("Retry-After"))
 				require.Equal(t, []int64{1}, upstream.ids)
@@ -124,6 +147,7 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 			wire := upstream.bodies[1]
 			require.NotContains(t, wire, "previous_response_id")
 			require.NotContains(t, wire, "fixture-task-reference-715")
+			require.NotContains(t, wire, "internal_chat_message_metadata_passthrough")
 			require.NotContains(t, wire, "old-task")
 			if name == "older_prefix" {
 				require.Equal(t, 1, strings.Count(wire, "Check the earlier build."))

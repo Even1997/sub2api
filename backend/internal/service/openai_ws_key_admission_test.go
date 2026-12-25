@@ -80,6 +80,39 @@ func waitKeyAdmissionResult(t *testing.T, resultCh <-chan keyAdmissionResult) ke
 	}
 }
 
+func TestOpenAIWSChildWaitReleasesLateAccountSlot(t *testing.T) {
+	client, serverConn := startKeyAdmissionWSServer(t)
+	c := newKeyAdmissionGinContext()
+	EnsureOpenAIWSIngressReader(c, serverConn)
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	released := 0
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	go func() {
+		release, err := WaitOpenAIWSAccountAdmission(ctx, c, func(wait context.Context) (func(), error) {
+			close(started)
+			<-wait.Done()
+			// The slot became available as the waiting client disconnected.
+			return func() { released++ }, nil
+		})
+		if release != nil {
+			release()
+			err = nil
+		}
+		done <- err
+	}()
+	<-started
+	require.NoError(t, client.CloseNow())
+	select {
+	case err := <-done:
+		require.True(t, IsOpenAIWSClientGoneError(err))
+		require.Equal(t, 1, released)
+	case <-ctx.Done():
+		t.Fatal("account admission did not stop on disconnect")
+	}
+}
+
 func TestOpenAIWSKeyAdmissionStopsPromptlyWhenClientCloses(t *testing.T) {
 	client, serverConn := startKeyAdmissionWSServer(t)
 	c := newKeyAdmissionGinContext()

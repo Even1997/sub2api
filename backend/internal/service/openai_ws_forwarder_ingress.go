@@ -229,7 +229,15 @@ func openAIWSAdmissionWaitFrame(mode openAIWSWaitFrameMode, frame openAIWSClient
 	}
 }
 
-// WaitOpenAIWSKeyAdmission runs one key-slot admission on a worker while the
+func WaitOpenAIWSKeyAdmission(ctx context.Context, c *gin.Context, acquire func(context.Context) (*APIKeySlotReservation, error)) (*APIKeySlotReservation, error) {
+	return waitOpenAIWSAdmission(ctx, c, "API key", acquire, (*APIKeySlotReservation).Release)
+}
+
+func WaitOpenAIWSAccountAdmission(ctx context.Context, c *gin.Context, acquire func(context.Context) (func(), error)) (func(), error) {
+	return waitOpenAIWSAdmission(ctx, c, "account", acquire, func(release func()) { release() })
+}
+
+// Run a single slot admission on a worker while the
 // calling goroutine remains the connection's single frame consumer. The gate
 // listens to the request control context and the shared reader, so a peer that
 // leaves during the wait stops admission promptly. The gate consumes frames
@@ -240,13 +248,15 @@ func openAIWSAdmissionWaitFrame(mode openAIWSWaitFrameMode, frame openAIWSClient
 // preserved so the bounded backlog never grows a second queue. A grant is only
 // handed over when neither control nor the reader ended first; otherwise it is
 // released because no upstream work started.
-func WaitOpenAIWSKeyAdmission(
+func waitOpenAIWSAdmission[T *APIKeySlotReservation | func()](
 	ctx context.Context,
 	c *gin.Context,
-	acquire func(context.Context) (*APIKeySlotReservation, error),
-) (*APIKeySlotReservation, error) {
+	slot string,
+	acquire func(context.Context) (T, error),
+	release func(T),
+) (T, error) {
 	if acquire == nil {
-		return nil, errors.New("missing API key admission function")
+		return nil, errors.New("missing " + slot + " admission function")
 	}
 	reader := openAIWSIngressReaderFromContext(c)
 	if reader == nil {
@@ -258,7 +268,7 @@ func WaitOpenAIWSKeyAdmission(
 	}
 	waitFrameMode := reader.currentWaitFrameMode()
 	type admissionResult struct {
-		reservation *APIKeySlotReservation
+		reservation T
 		err         error
 	}
 	gateCtx, cancelGate := context.WithCancelCause(ctx)
@@ -290,22 +300,14 @@ func WaitOpenAIWSKeyAdmission(
 		}
 		return cause
 	}
-	settleCancel := func(cause error) (*APIKeySlotReservation, error) {
+	settleCancel := func(cause error) (T, error) {
 		cancelGate(cause)
 		result := <-resultCh
 		if result.reservation != nil {
 			// Cancelled before any upstream write: a late grant is not handed on.
-			result.reservation.Release()
+			release(result.reservation)
 		}
 		return nil, cause
-	}
-	stopForReader := func() (*APIKeySlotReservation, error) {
-		cancelGate(errOpenAIWSClientGone)
-		result := <-resultCh
-		if result.reservation != nil {
-			result.reservation.Release()
-		}
-		return nil, reader.admissionStopError()
 	}
 
 	var frames <-chan openAIWSClientRead
@@ -327,17 +329,18 @@ func WaitOpenAIWSKeyAdmission(
 			if err := controlErr(); err != nil {
 				return settleCancel(err)
 			}
-			return stopForReader()
+			settleCancel(errOpenAIWSClientGone)
+			return nil, reader.admissionStopError()
 		case result := <-resultCh:
 			if err := controlErr(); err != nil {
 				if result.reservation != nil {
-					result.reservation.Release()
+					release(result.reservation)
 				}
 				return nil, err
 			}
 			if reader.isDone() {
 				if result.reservation != nil {
-					result.reservation.Release()
+					release(result.reservation)
 				}
 				return nil, reader.admissionStopError()
 			}
@@ -350,7 +353,7 @@ func WaitOpenAIWSKeyAdmission(
 			case openAIWSAdmissionFrameCancel:
 				return settleCancel(NewOpenAIWSClientCloseError(
 					coderws.StatusNormalClosure,
-					"pending response canceled while waiting for API key concurrency slot",
+					"pending response canceled while waiting for "+slot+" concurrency slot",
 					nil,
 				))
 			case openAIWSAdmissionFrameOverlap:

@@ -16,13 +16,15 @@ import (
 // A dispatch is an integrity constraint, never evidence of ownership. No
 // material from the client, including a claimed parent, can mint a binding.
 type openAIAgentDispatch struct {
-	enforce   bool
-	boundary  int // index of the latest independent user goal, or -1
-	older     bool
-	agents    int
-	encrypted bool
-	sequence  [][32]byte
-	invalid   bool
+	enforce      bool
+	boundary     int // index of the latest independent user goal, or -1
+	older        bool
+	agents       int
+	encrypted    bool
+	toolResult   bool // A result after this assignment, excluding the parent's history.
+	conversation bool
+	sequence     [][32]byte
+	invalid      bool
 }
 
 func (s *OpenAIGatewayService) agentDispatchMode(groupID int64) string {
@@ -81,7 +83,7 @@ func inspectOpenAIAgentDispatch(body []byte) *openAIAgentDispatch {
 	if !input.IsArray() && !input.IsObject() {
 		return nil
 	}
-	d := &openAIAgentDispatch{boundary: -1}
+	d := &openAIAgentDispatch{boundary: -1, conversation: root.Get("conversation").Type != gjson.Null}
 	// Keep only short-lived views until the boundary is known. In particular,
 	// do not hash large tool outputs belonging to an earlier user goal.
 	var pending []string
@@ -91,14 +93,16 @@ func inspectOpenAIAgentDispatch(body []byte) *openAIAgentDispatch {
 		case "", "message":
 			if openAIDispatchGoal(item) {
 				d.older = d.older || d.agents > 0
-				d.boundary, d.agents, d.encrypted, pending = i, 0, false, pending[:0]
+				d.boundary, d.agents, d.encrypted, d.toolResult, pending = i, 0, false, false, pending[:0]
 			}
 			return
 		case "agent_message":
 			d.agents++
 			d.encrypted = d.encrypted || item.Get("encrypted_content").Type != gjson.Null || item.Get(`content.#(type=="encrypted_content")`).Exists()
 		default:
-			if !strings.HasSuffix(kind, "_call") && !isCodexToolCallOutputItemType(kind) {
+			if isCodexToolCallOutputItemType(kind) {
+				d.toolResult = d.agents > 0
+			} else if !strings.HasSuffix(kind, "_call") {
 				return
 			}
 		}

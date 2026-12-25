@@ -116,6 +116,37 @@ func preserveOpenAIGuardianParentBinding(ctx context.Context, sessionHash string
 	return sessionHash != "" && (sessionHash == affinity.currentSessionHash || sessionHash == affinity.legacySessionHash)
 }
 
+// A thread hint cannot override a completed assignment. Resolve both the
+// original and the metadata-stripped HTTP representation, just as admission
+// does. The original records are checked again immediately before sending.
+func (r *openAIAgentRecoveryRequest) verifiedChildOwner() bool {
+	if !r.ownerBindingRequired() || r.conflict || r.mixedOwners || r.lookupErr != nil {
+		return false
+	}
+	if r.hasRepairReceipts() {
+		return true
+	}
+	if !r.protectsDispatch() || !r.dispatch.encrypted || r.dispatch.conversation || len(r.items) == 0 {
+		return false
+	}
+	known := func(item [32]byte) bool {
+		return r.known[r.itemKey(item)] || (r.dispatchParent != nil && r.dispatchParent.known[r.dispatchParent.itemKey(item)])
+	}
+	for i, item := range r.items {
+		if !known(item) && (r.dispatchMetadata == nil || !known(r.dispatchMetadata.items[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+// Only opt protected child turns into waiting on the selected WS account.
+func OpenAIWSChildCanWait(ctx context.Context) bool {
+	_, ok := openAIGuardianParentAffinityFromContext(ctx)
+	r := openAIAgentRecoveryFromContext(ctx)
+	return ok && r.protectsDispatch() && r.userID > 0 && r.session != "" && !preserveOpenAIGuardianParentBinding(ctx, r.session)
+}
+
 func (s *OpenAIGatewayService) resolveOpenAIGuardianParentAccountID(ctx context.Context, groupID *int64) int64 {
 	if s == nil || s.cache == nil {
 		return 0
