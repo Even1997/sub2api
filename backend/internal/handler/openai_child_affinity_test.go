@@ -95,6 +95,60 @@ func TestOpenAIChildAffinityHTTPAcrossNodes(t *testing.T) {
 	require.Equal(t, int64(1), id)
 }
 
+func TestOpenAIChildAffinityHTTPCompletedHistory(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, name := range []string{"child", "alias", "new_goal", "new_goal_alias", "plaintext", "partial_alias", "paused_alias"} {
+		t.Run(name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			accounts := issue715Accounts()
+			calls, results := continuityBatch(4)
+			upstream := &continuityHTTPUpstream{first: issue715Agent + "," + calls}
+			first, _ := newHTTPContinuity(t, client, upstream, httpContinuityPolicy, accounts[0])
+			first.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+			reply := httpContinuityRequest(t, first, true, continuityGoal)
+			require.Equal(t, http.StatusOK, reply.Code, reply.Body.String())
+			parent := "other-parent"
+			if name == "alias" || name == "new_goal_alias" || name == "partial_alias" || name == "paused_alias" {
+				parent = "continuity-http"
+			}
+			if name == "paused_alias" {
+				accounts[0].Schedulable = false
+			}
+			cache := repository.NewGatewayCache(client)
+			key := "openai:" + service.DeriveSessionHashFromSeed(parent)
+			require.NoError(t, cache.SetSessionAccountID(t.Context(), 3132, key, accounts[1].ID, time.Hour))
+			next, _ := newHTTPContinuity(t, clients(), upstream, httpContinuityPolicy, accounts...)
+			next.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+			input := continuityGoal + "," + upstream.first + "," + results
+			if name == "new_goal" || name == "new_goal_alias" || name == "plaintext" {
+				input += `,{"role":"user","content":"Check the next build for project 473."}`
+			}
+			if name == "plaintext" {
+				input += `,{"type":"agent_message","author":"/root","recipient":"/root/worker","content":"Read the project status for project 473."}`
+			}
+			if name == "partial_alias" {
+				input += `,{"type":"agent_message","encrypted_content":"unobserved-task"}`
+			}
+			reply = httpContinuityRequest(t, next, true, input, func(c *gin.Context) {
+				c.Request.Header.Set("x-openai-subagent", "worker")
+				c.Request.Header.Set("x-codex-parent-thread-id", parent)
+			})
+			id, err := cache.GetSessionAccountID(t.Context(), 3132, key)
+			require.NoError(t, err)
+			require.Equal(t, accounts[1].ID, id)
+			if name == "partial_alias" || name == "paused_alias" {
+				require.Equal(t, http.StatusConflict, reply.Code, reply.Body.String())
+				require.Equal(t, []int64{1}, upstream.ids)
+				return
+			}
+			require.Equal(t, http.StatusOK, reply.Code, reply.Body.String())
+			require.Equal(t, []int64{1, 1}, upstream.ids)
+			require.Contains(t, upstream.bodies[1], "fixture-task-reference-715")
+		})
+	}
+}
+
 type childSlotCache struct {
 	helperConcurrencyCacheStub
 	queued int

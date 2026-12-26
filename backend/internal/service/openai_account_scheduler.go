@@ -3039,12 +3039,14 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	strict := s.strictOpenAISessionAffinity(groupID, platform, requiredImageCapability)
 	// Resolve the hint once, before cooldown, priority and ordinary selection.
 	// Keep the lineage in ctx for proof checks and parent binding protection.
-	if guardianParentAccountID > 0 && !preserveGuardianParentBinding && !strict && retry.accountID == 0 &&
+	if guardianParentAccountID > 0 && !strict && retry.accountID == 0 &&
 		platform == PlatformOpenAI && requiredImageCapability == "" && recovery != nil && recovery.userID > 0 &&
 		recovery.previousResponseID == "" && recovery.session == sessionHash && recovery.groupID == derefGroupID(groupID) && recovery.model == requestedModel {
-		if recovery.verifiedChildOwner() {
+		// For an authenticated HTTP child sharing the parent's session, skip
+		// only the hint. PreserveStickyBinding still prevents parent writes.
+		if (!preserveGuardianParentBinding || recovery.httpChildHistory) && recovery.verifiedChildOwner() {
 			guardianParentAccountID = 0
-		} else if !recoveryRouting && recovery.protectsDispatch() && recovery.dispatch.encrypted && recovery.dispatch.toolResult &&
+		} else if !preserveGuardianParentBinding && !recoveryRouting && recovery.protectsDispatch() && recovery.dispatch.encrypted && recovery.dispatch.toolResult &&
 			stickyAccountID > 0 && stickyAccountID != guardianParentAccountID {
 			// A completed tool result is a continuation. Conflicting sticky
 			// accounts alone cannot prove who received the encrypted task.

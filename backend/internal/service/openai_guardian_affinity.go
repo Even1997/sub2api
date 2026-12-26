@@ -126,7 +126,9 @@ func (r *openAIAgentRecoveryRequest) verifiedChildOwner() bool {
 	if r.hasRepairReceipts() {
 		return true
 	}
-	if !r.protectsDispatch() || !r.dispatch.encrypted || r.dispatch.conversation || len(r.items) == 0 {
+	// A new user goal can end the dispatch while retaining its encrypted
+	// history. The completed owner still has to serve every opaque item.
+	if len(r.items) == 0 || (!r.httpChildHistory && (!r.protectsDispatch() || !r.dispatch.encrypted || r.dispatch.conversation)) {
 		return false
 	}
 	known := func(item [32]byte) bool {

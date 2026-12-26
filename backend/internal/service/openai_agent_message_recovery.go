@@ -92,6 +92,7 @@ type openAIAgentRecoveryRequest struct {
 	keyID                int64
 	userID               int64
 	httpResponsePointer  bool
+	httpChildHistory     bool // authenticated child with explicit session and no provider state
 	delivery             *openAIAgentRecoveryDelivery
 	outputs              [][32]byte
 	disallowLearning     bool
@@ -236,6 +237,10 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 		} else {
 			request.items = openAIAgentRecoveryItemDigests(body)
 		}
+	}
+	if _, child := openAIGuardianParentAffinityFromContext(ctx); child && request.httpResponsePointer &&
+		len(request.items) > 0 && !request.disallowLearning && s.agentDispatchMode(request.groupID) == "enforce" {
+		request.httpChildHistory = explicitOpenAIRequestSessionID(c, body) != "" && !openAI409HasProviderState(body)
 	}
 	request.diagnostics.tools, _ = inspectOpenAIWSCompletedTools(body)
 	request.dispatchMetadata = request.freezeDispatchMetadata(c, body)
