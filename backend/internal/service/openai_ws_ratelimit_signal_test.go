@@ -46,6 +46,25 @@ func TestOpenAIWSQuotaReplayable(t *testing.T) {
 	}
 }
 
+func TestOpenAIWSQuotaHistoryFences(t *testing.T) {
+	const q = `{"role":"user","content":"review earlier output"}`
+	const call = `{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"}`
+	const output = `{"type":"function_call_output","call_id":"a","output":"result-42"}`
+	for _, extra := range []string{
+		call, output, call + "," + call + "," + output,
+		strings.Replace(call, `"name":`, `"status":"in_progress","name":`, 1) + "," + output,
+		`{"type":"agent_message","encrypted_content":"opaque","content":"hello"}`,
+		`{"type":"compaction","encrypted_content":"opaque"}`,
+		`{"type":"item_reference","id":"msg_prev"}`,
+		`{"type":"message","role":"user","content":"hey","encrypted_content":"opaque"}`,
+		`{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file_old"}]}`,
+	} {
+		history, why := openAIWSQuotaHistory([]byte(`{"input":[` + q + "," + extra + `]}`))
+		require.Empty(t, history, extra)
+		require.NotEmpty(t, why, extra)
+	}
+}
+
 func TestOpenAIWSQuotaRejected(t *testing.T) {
 	const quota = `"error":{"type":"usage_limit_reached","message":"limit reached"}`
 	const event = `{"type":"error",` + quota

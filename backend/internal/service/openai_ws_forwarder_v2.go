@@ -1061,19 +1061,29 @@ readLoop:
 			}
 			// error 事件后连接不再可复用，避免回池后污染下一请求。
 			lease.MarkBroken()
-			if accelerateHTTPSSE && firstFrame && len(pendingJSONDocuments) == 0 && attempt == 1 &&
-				fallbackReason == "upstream_rate_limited" && openAIWSQuotaRejected(message) &&
-				!wroteDownstream && !clientDisconnected && c != nil && c.Writer != nil && !c.Writer.Written() && c.Request != nil && c.Request.Context().Err() == nil &&
-				anchor == nil && previousResponseID == "" && turnState == "" && handshakeTurnState == "" && wsHeaders.Get(openAIWSTurnStateHeader) == "" &&
-				responseID == "" && len(bufferedStreamEvents) == 0 && imageCounter.Count() == 0 && !mediaStreamHasUsage(usage) &&
-				openAIWSSSEQuotaReplayable(ctx, payloadAsJSONBytes(reqBody)) {
-				// Hand the rejection to the account scheduler. Never retry the
-				// same WS or downgrade to HTTP after writing response.create.
-				failure := s.newOpenAIWSRateLimitFailoverError(account, openAIWSSemantic429Headers(account, mappedModel, lease.HandshakeHeaders()), message, errMsg)
-				if failure.IsAccountQuotaExhausted() && !failure.RetryableOnSameAccount {
-					failure.Reason = openAIWSSSEQuotaRejectedReason
-					return nil, failure
+			if accelerateHTTPSSE && firstFrame && fallbackReason == "upstream_rate_limited" && openAIWSQuotaRejected(message) {
+				// Only the handler can switch accounts. Never reconnect on the
+				// same account or downgrade its transport after a physical write.
+				reason := "quota_classification"
+				switch {
+				case len(pendingJSONDocuments) != 0 || attempt != 1 || wroteDownstream || responseID != "" ||
+					len(bufferedStreamEvents) != 0 || imageCounter.Count() != 0 || mediaStreamHasUsage(usage):
+					reason = "ambiguous_delivery"
+				case clientDisconnected || c == nil || c.Writer == nil || c.Writer.Written() || c.Request == nil || c.Request.Context().Err() != nil:
+					reason = "downstream_unavailable"
+				case anchor != nil || previousResponseID != "" || turnState != "" || handshakeTurnState != "" || wsHeaders.Get(openAIWSTurnStateHeader) != "":
+					reason = "provider_state"
+				default:
+					failure := s.newOpenAIWSRateLimitFailoverError(account, openAIWSSemantic429Headers(account, mappedModel, lease.HandshakeHeaders()), message, errMsg)
+					if failure.ShouldRetryNextAccount() && failure.IsAccountQuotaExhausted() && !failure.RetryableOnSameAccount {
+						failure.Reason = openAIWSSSEQuotaRejectedReason
+						if !openAIWSSSEQuotaReplayable(ctx, payloadAsJSONBytes(reqBody)) {
+							failure.NextAccountAction = NextAccountStop
+						}
+						return nil, failure
+					}
 				}
+				logOpenAIWSModeInfo("quota_switch_skipped transport=sse reason=%s", reason)
 			}
 			if !wroteDownstream && isOpenAIRequestScopedCapacityShed(errCodeRaw, message) {
 				failover := s.openAIUpstreamFailoverError(http.StatusServiceUnavailable, lease.HandshakeHeaders(), message, errMsg, false)

@@ -67,10 +67,66 @@ func (s *OpenAIGatewayService) resolveOpenAIHTTPWSSSEDecision(
 // Check both the original request and the account projection, since conversion
 // may strip a provider reference or an unsupported history item.
 func openAIWSSSEQuotaReplayable(ctx context.Context, body []byte) bool {
+	return openAIWSSSEQuotaUnbound(ctx, body) && openAIWSQuotaText(body) && openAI409HasReadableIntent(body)
+}
+
+func openAIWSSSEQuotaUnbound(ctx context.Context, body []byte) bool {
 	return ctx != nil && ctx.Err() == nil && !isControlledExperiment(ctx) && codexWSAnchorFromContext(ctx) == nil &&
 		!openAIAgentRecoveryBound(ctx) && !OpenAIAgentRecoveryNoReplay(ctx) && OpenAIWSAgentRecoveryCanRetry(ctx) &&
 		len(body) <= openAIWSLocalHistoryLimit && openAIEncryptedJSONUnambiguous(body) && !openAI409HasProviderState(body) &&
-		openAIWSQuotaText(body) && openAI409HasReadableIntent(body)
+		!gjson.GetBytes(body, "conversation_id").Exists() && !gjson.GetBytes(body, "messages").Exists() && !gjson.GetBytes(body, "prompt").Exists()
+}
+
+func (e *UpstreamFailoverError) NeedsOpenAIWSQuotaHistory() bool {
+	return e != nil && e.wsQuotaHistory && !e.ShouldRetryNextAccount() && e.IsAccountQuotaExhausted() && !e.RetryableOnSameAccount
+}
+
+// The original attempt stays non-retryable. Only the authenticated handler
+// can supply the unmodified client history, never the provider projection.
+func (s *OpenAIGatewayService) RebuildOpenAIWSQuotaHistory(ctx context.Context, c *gin.Context, body []byte, session, model string, failure *UpstreamFailoverError) (context.Context, []byte, bool) {
+	if !failure.NeedsOpenAIWSQuotaHistory() {
+		return ctx, body, false
+	}
+	reason := "policy"
+	defer func() {
+		if reason != "" {
+			logOpenAIWSModeInfo("quota_switch_skipped transport=sse reason=%s", reason)
+		}
+	}()
+	r := openAIAgentRecoveryFromContext(ctx)
+	if r == nil || !s.cfg.OpenAIWSClientHistoryRecoveryEnabled() || s.settingService == nil ||
+		!s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) || !s.settingService.openAIWSContinuityPolicy(ctx).HTTPRecovery {
+		return ctx, body, false
+	}
+	reason = "scope"
+	if !openAIWSSSEQuotaUnbound(ctx, body) || c == nil || c.Request == nil || c.Writer == nil || c.Writer.Written() ||
+		!openAIWSContinuityFrame(body) || session == "" || model == "" || r.keyID <= 0 || r.userID <= 0 ||
+		r.keyID != getAPIKeyIDFromContext(c) || r.userID != openAIReadableRecoveryUser(c, r.keyID) ||
+		r.groupID != getOpenAIGroupIDFromContext(c) || r.session != session || r.model != model ||
+		len(r.items) != 0 || r.disallowLearning || r.hasRepairReceipts() || r.historyRepair != nil || r.shadowObservation != nil ||
+		r.toolProofStatus == openAIToolProofRejected || s.protectsAgentDispatch(c, body) {
+		return ctx, body, false
+	}
+	clean, why := openAIWSQuotaHistory(body)
+	if why != "" {
+		reason = why
+		return ctx, body, false
+	}
+	next := WithRecoveredContextPrivacy(ctx)
+	next = context.WithValue(next, openAIReadableShadowContextKey{}, (*openAIReadableShadowObservation)(nil))
+	next = context.WithValue(next, openAIGuardianParentAffinityContextKey{}, openAIGuardianParentAffinity{})
+	next = WithOpenAIEncryptedReasoningAffinity(next, clean)
+	next = s.WithOpenAIAgentMessageRecovery(next, c, clean, session, model)
+	recovered := openAIAgentRecoveryFromContext(next)
+	if recovered == nil || openAIAgentRecoveryBound(next) || recovered.toolResult || recovered.disallowLearning || next.Err() != nil {
+		reason = "recheck"
+		return ctx, body, false
+	}
+	recovered.omittedHistory = true
+	recovered.inputDigest, recovered.replayControlsDigest = openAIAgentRecoveryInputDigest(clean), openAI409ControlsDigest(clean)
+	recovered.controlFingerprints = openAI409FingerprintControls(clean)
+	reason = ""
+	return next, clean, true
 }
 
 // A failed handshake precedes response.create and can safely fall back to HTTP.

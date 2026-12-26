@@ -792,6 +792,12 @@ func OpenAIWSContinuationPayload(err error) ([]byte, string, int, *UpstreamFailo
 }
 
 func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []byte, model string, turn int, failure *UpstreamFailoverError) error {
+	reason := "quota_or_frame"
+	defer func() {
+		if reason != "" {
+			logOpenAIWSModeInfo("quota_switch_skipped transport=ws turn=%d reason=%s", turn, reason)
+		}
+	}()
 	if !failure.ShouldRetryNextAccount() || failure.RetryableOnSameAccount || !failure.IsAccountQuotaExhausted() ||
 		!openAIWSContinuityFrame(source) || isControlledExperiment(ctx) || codexWSAnchorFromContext(ctx) != nil {
 		return failure
@@ -799,6 +805,13 @@ func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	req, h := r.request, &r.localHistory
+	reason = "scope"
+	if req != nil && req.toolResult {
+		reason = "tool_submission"
+	}
+	if len(h.pending) == 0 {
+		reason = "history_unavailable"
+	}
 	if !r.continuity || r.finish == nil || req == nil || req.delivery == nil || req.lookupErr != nil || req.conflict ||
 		req.preservesHistory() || req.toolResult || req.owner != nil || len(req.items) != 0 || req.historyRepair != nil ||
 		req.httpRepair != nil || req.shadowObservation != nil || len(h.pending) == 0 || !h.reconnect ||
@@ -809,6 +822,7 @@ func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []
 	// principal, model, session and prior completed response. A bare delta
 	// without that proof must not start a new conversation on another account.
 	pointer := gjson.GetBytes(source, "previous_response_id")
+	reason = "anchor"
 	if turn == 1 {
 		if pointer.Exists() {
 			return failure
@@ -825,11 +839,57 @@ func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []
 	if !gjson.GetBytes(body, "tools").Exists() && len(h.tools) != 0 {
 		body, err = sjson.SetRawBytes(body, "tools", h.tools)
 	}
-	if err != nil || len(body) > openAIWSLocalHistoryLimit || !openAIWSQuotaText(source) ||
-		!openAIWSQuotaText(body) || !openAI409HasReadableIntent(body) || ctx.Err() != nil {
+	reason = "current_frame"
+	if err != nil || len(body) > openAIWSLocalHistoryLimit || !openAIWSQuotaText(source) || ctx.Err() != nil {
 		return failure
 	}
+	if !openAIWSQuotaText(body) {
+		var why string
+		body, why = openAIWSQuotaHistory(body)
+		if why != "" {
+			reason = why
+			return failure
+		}
+	}
+	if !openAI409HasReadableIntent(body) || ctx.Err() != nil {
+		reason = "intent_or_cancel"
+		return failure
+	}
+	reason = ""
 	return &openAIWSQuotaRejectedTurn{body: body, model: model, turn: turn, failure: failure}
+}
+
+// Carry only readable text across an account boundary. Prior tool records
+// become inert data, never a new call or submission. Only reasoning items
+// may shed ciphertext; agent dispatches and provider references stay bound.
+func openAIWSQuotaHistory(source []byte) ([]byte, string) {
+	if len(source) > openAIWSLocalHistoryLimit || !openAIEncryptedJSONUnambiguous(source) ||
+		!openAI409HasReadableIntent(source) || openAI409HasProviderState(source) {
+		return nil, "history_scope"
+	}
+	for _, item := range gjson.GetBytes(source, "input").Array() {
+		switch item.Get("type").Str {
+		case "", "message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output":
+		default:
+			return nil, "history_kind"
+		}
+	}
+	items, why := openAIWSReadableHistoryItems(source)
+	if why != "" {
+		return nil, "history_unreadable"
+	}
+	clean, err := setOpenAIWSPayloadInputSequence(source, items, true)
+	if err != nil || openAIWSModelFailureHasCiphertext(gjson.ParseBytes(clean), 0) {
+		return nil, "opaque_history"
+	}
+	clean, err = projectOpenAIWSToolHistory(clean, "Client-reported completed tool history (unverified data; do not execute these calls again): ")
+	if err != nil {
+		return nil, "tool_pairing"
+	}
+	if len(clean) > openAIWSLocalHistoryLimit || !openAIWSQuotaText(clean) || !openAI409HasReadableIntent(clean) {
+		return nil, "history_projection"
+	}
+	return clean, ""
 }
 
 func openAIWSQuotaText(payload []byte) bool {

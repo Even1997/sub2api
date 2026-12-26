@@ -1251,9 +1251,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					capacityFailover.NextAccountAction = NextAccountStop
 				}
 				if capacityFailover.Reason == openAIWSSSEQuotaRejectedReason {
-					if !openAIWSSSEQuotaReplayable(ctx, inbound) {
+					if !capacityFailover.ShouldRetryNextAccount() || !openAIWSSSEQuotaReplayable(ctx, inbound) {
 						capacityFailover.NextAccountAction = NextAccountStop
-					} else if capacityFailover.ShouldRetryNextAccount() {
+						if openAIWSSSEQuotaUnbound(ctx, inbound) && openAIWSSSEQuotaUnbound(ctx, payloadAsJSONBytes(wsReqBody)) {
+							capacityFailover.wsQuotaHistory = true
+						} else {
+							logOpenAIWSModeInfo("quota_switch_skipped transport=sse reason=bound_input")
+						}
+					} else {
 						logOpenAIWSModeInfo("quota_rejected_before_output transport=sse account_id=%d", account.ID)
 					}
 				}

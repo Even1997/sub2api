@@ -1412,7 +1412,36 @@ func TestDesktopTransportUnauthorizedBeforeWrite(t *testing.T) {
 	require.Equal(t, 1, socket.refusals)
 }
 
-const continuityQuota = `{"type":"error","error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":666}}`
+const continuityQuota = `{"type":"error","status_code":429,"headers":{},"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":666}}`
+const continuityPriorReasoning = `{"type":"reasoning","encrypted_content":"opaque-prior-only","summary":[]}`
+
+func TestOpenAIWSContinuityQuotaCompletedHistory(t *testing.T) {
+	client := issue805Redis(t)()
+	socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
+		if n == 2 {
+			return []string{continuityQuota}
+		}
+		return []string{continuityCompleted(n, continuityAnswer)}
+	}, continuityChecks{backup: true, desktop: true, enforceDispatch: true})
+	first := strings.Join([]string{continuityGoal, continuityCall, continuityOutput, continuityAnswer, continuityGoal}, ",")
+	require.Equal(t, "completed", socket.send(t, continuityFrame(first, "", "A", "")))
+	require.Equal(t, "completed", socket.send(t, continuityFrame(`{"role":"user","content":"next question"}`, "resp_continuity_1", "A", "")))
+	frames := socket.received()
+	require.Len(t, frames, 3)
+	require.Contains(t, frames[2], "next question")
+	assertQuotaHistory(t, frames[2])
+}
+
+func assertQuotaHistory(t *testing.T, body string) {
+	t.Helper()
+	require.NotContains(t, body, "opaque-prior-only")
+	require.False(t, gjson.Get(body, "previous_response_id").Exists())
+	require.Equal(t, 1, strings.Count(body, "lookup marker 937"))
+	require.Contains(t, body, "9007199254740993")
+	for _, item := range gjson.Get(body, "input").Array() {
+		require.NotContains(t, item.Get("type").Str, "call")
+	}
+}
 
 func TestOpenAIWSContinuityQuota(t *testing.T) {
 	clients := issue805Redis(t)
@@ -1571,8 +1600,15 @@ func newDesktopSSEQuotaHarness(t *testing.T, server *httptest.Server, client *re
 	h, _ := newHTTPContinuity(t, client, httpOut, httpContinuityPolicy, accounts[:count]...)
 	h.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
 	ws := &h.cfg.Gateway.OpenAIWS
+	ws.ClientHistoryRecoveryEnabled = true
 	ws.Enabled, ws.OAuthEnabled, ws.ResponsesWebsocketsV2 = true, true, true
 	h.gatewayService.UseDesktopWSForTest()
+	h.gatewayService.UseDesktopHTTPForTest(func(id int64, body string) {
+		httpOut.mu.Lock()
+		defer httpOut.mu.Unlock()
+		httpOut.ids = append(httpOut.ids, id)
+		httpOut.bodies = append(httpOut.bodies, body)
+	}, "data: "+continuityCompleted(2, continuityAnswer)+"\n\n")
 	h.gatewayService.UseLoopbackWSPoolForTest(uint16(server.Listener.Addr().(*net.TCPAddr).Port))
 	return h, httpOut
 }
@@ -1588,6 +1624,8 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 		{"quota", []string{continuityQuota}, 2, true},
 		{"unversioned", []string{continuityQuota}, 2, true},
 		{"text_history", []string{continuityQuota}, 2, true},
+		{"completed_history", []string{continuityQuota}, 2, true},
+		{"history_off", []string{continuityQuota}, 2, false},
 		{"turn_state", []string{continuityQuota}, 2, false},
 		{"ambiguous_batch", []string{continuityQuota + continuityCompleted(1, continuityAnswer)}, 2, false},
 		{"exhausted", []string{continuityQuota}, 1, false},
@@ -1633,6 +1671,10 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 			if tc.name == "text_history" {
 				input += "," + continuityAnswer + "," + continuityGoal
 			}
+			if tc.name == "completed_history" || tc.name == "history_off" {
+				input = strings.Join([]string{continuityGoal, continuityPriorReasoning, continuityCall, continuityOutput, continuityAnswer, continuityGoal}, ",")
+				h.cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = tc.name != "history_off"
+			}
 			rec := httpContinuityRequest(t, h, true, input, func(c *gin.Context) {
 				switch tc.name {
 				case "unversioned":
@@ -1641,10 +1683,17 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					c.Request.Header.Set("x-codex-turn-state", "bound-to-account")
 				}
 			})
-			require.Empty(t, httpOut.bodies)
+			if tc.name == "completed_history" {
+				require.Equal(t, []int64{2}, httpOut.ids, rec.Body.String())
+				assertQuotaHistory(t, httpOut.bodies[0])
+			} else {
+				require.Empty(t, httpOut.bodies)
+			}
 			want := []string{"Bearer fixture-token-one"}
 			if tc.recover {
-				want = append(want, "Bearer fixture-token-two")
+				if tc.name != "completed_history" {
+					want = append(want, "Bearer fixture-token-two")
+				}
 				require.Equal(t, 200, rec.Code, rec.Body.String())
 				require.Equal(t, 1, strings.Count(rec.Body.String(), `"type":"response.completed"`), rec.Body.String())
 				require.NotContains(t, rec.Body.String(), "usage_limit_reached")

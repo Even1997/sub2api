@@ -1560,7 +1560,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, nil), false, nil, err)
 					}
-					if !service.OpenAIAgentToolResultCanFailover(c.Request.Context(), failoverErr) {
+					if failoverErr.NeedsOpenAIWSQuotaHistory() {
+						if !firstForward || forwardCalls != 1 || result != nil || switchCount >= maxAccountSwitches || requestPlatform != service.PlatformOpenAI {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						next, clean, changed := h.gatewayService.RebuildOpenAIWSQuotaHistory(c.Request.Context(), c, body, sessionHash, forwardModel, failoverErr)
+						if !changed || applyReadableRebuild(next, clean, "ws_quota_history") != nil {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						failoverErr.NextAccountAction = service.NextAccountRetry
+					} else if !service.OpenAIAgentToolResultCanFailover(c.Request.Context(), failoverErr) {
 						if !firstForward || forwardCalls != 1 || result != nil || switchCount >= maxAccountSwitches ||
 							requestPlatform != service.PlatformOpenAI || !failoverErr.ShouldRetryNextAccount() || failoverErr.RetryableOnSameAccount {
 							h.handleFailoverExhausted(c, failoverErr, streamStarted)

@@ -2320,12 +2320,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if !wroteDownstream && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
 					lease.MarkBroken()
 					failure := s.newOpenAIWSRateLimitFailoverError(account, lease.HandshakeHeaders(), upstreamMessage, errMsgRaw)
-					if turnPilot && firstWrite && firstFrame && !repair && !clientDisconnected && turnStoreDisabled &&
-						turnState == "" && wsHeaders.Get(openAIWSTurnStateHeader) == "" && responseID == "" && !mediaStreamHasUsage(&usage) && imageCounter.Count() == 0 &&
-						fallbackReason == "upstream_rate_limited" && openAIWSQuotaRejected(upstreamMessage) &&
-						turnPreviousResponseID == gjson.GetBytes(clientPayload, "previous_response_id").Str &&
-						OpenAIWSIngressCanFailover(ctx, c) {
-						return nil, agentRecovery.quotaRejectedTurn(ctx, clientPayload, originalModel, turn, failure)
+					if firstFrame && fallbackReason == "upstream_rate_limited" && openAIWSQuotaRejected(upstreamMessage) {
+						switch {
+						case !turnPilot || !firstWrite || repair || clientDisconnected || !OpenAIWSIngressCanFailover(ctx, c):
+							logOpenAIWSModeInfo("quota_switch_skipped transport=ws turn=%d reason=turn_guard pilot=%t repair=%t", turn, turnPilot, repair)
+						case !turnStoreDisabled || turnState != "" || wsHeaders.Get(openAIWSTurnStateHeader) != "" || responseID != "" ||
+							mediaStreamHasUsage(&usage) || imageCounter.Count() != 0 || turnPreviousResponseID != gjson.GetBytes(clientPayload, "previous_response_id").Str:
+							logOpenAIWSModeInfo("quota_switch_skipped transport=ws turn=%d reason=provider_state", turn)
+						default:
+							return nil, agentRecovery.quotaRejectedTurn(ctx, clientPayload, originalModel, turn, failure)
+						}
 					}
 					return nil, failure
 				}
