@@ -972,6 +972,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			normalized = next
 		}
 		normalized = s.normalizeRequestTimezone(ctx, account, normalized, "ws")
+		// Codex can omit store on later frames. Make the enforced OAuth
+		// policy explicit so the strict comparison retains the same pointer.
+		if turnPilot && account.UsesOpenAICodexProtocol() && !s.isOpenAIWSStoreRecoveryAllowed(account) && !gjson.GetBytes(normalized, "store").Exists() {
+			next, err := sjson.SetBytes(normalized, "store", false)
+			if err != nil {
+				return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", err)
+			}
+			normalized = next
+		}
 		// Defer orphan cleanup only for result-only frames that must pass
 		// the socket's delivery checks below before they can leave this parser.
 		responsesLite := isOpenAIResponsesLiteWebSocketPayload(normalized)

@@ -40,13 +40,29 @@ func (r *openAIWSAgentRecovery) prepareTurnRepair(a *Account, source, before, wi
 	}
 	h := &r.localHistory
 	previous := gjson.GetBytes(source, "previous_response_id").Str
+	lite := isOpenAIResponsesLiteWebSocketPayload(source)
 	if !h.ready || h.anchor != r.completedBridge || previous == "" ||
 		h.anchor != openAIWSBridgeAnchor(r.request, a, previous) ||
 		gjson.GetBytes(before, "previous_response_id").Str != previous ||
-		!openAIWSContinuityFrame(source) || !openAIWSContinuityFrame(before) ||
+		!openAIWSStatelessFrame(source) || !openAIWSStatelessFrame(before) || lite != isOpenAIResponsesLiteWebSocketPayload(before) ||
 		!utf8.Valid(source) || openAIWSHasOpaqueField(gjson.GetBytes(source, "input"), 0) ||
-		openAIAgentRecoveryInputDigest(source) != openAIAgentRecoveryInputDigest(before) ||
-		openAI409ControlsDigest(source) != openAI409ControlsDigest(before) {
+		openAIAgentRecoveryInputDigest(source) != openAIAgentRecoveryInputDigest(before) {
+		return withoutPrevious, nil
+	}
+	// After a quota switch the first full create may have different defaults.
+	// Only a same-window text delta may use the Lite control projection.
+	controls := source
+	if lite {
+		if reason != "non_input_changed" || !openAIWSQuotaText(source) {
+			return withoutPrevious, nil
+		}
+		var err error
+		controls, _, err = normalizeOpenAIResponsesLiteToolsPayload(source)
+		if err != nil || openAIAgentRecoveryInputDigest(controls) != openAIAgentRecoveryInputDigest(source) {
+			return withoutPrevious, nil
+		}
+	}
+	if openAI409ControlsDigest(controls) != openAI409ControlsDigest(before) {
 		return withoutPrevious, nil
 	}
 	if model := gjson.GetBytes(source, "model"); model.Exists() && model.Str != h.clientModel {
@@ -61,7 +77,7 @@ func (r *openAIWSAgentRecovery) prepareTurnRepair(a *Account, source, before, wi
 	// Build the only allowed root independently of the existing replay
 	// collector. Do not bless the collector's output by hashing it directly.
 	root, removed, err := dropPreviousResponseIDFromRawPayload(before)
-	if err != nil || !removed || !openAIWSContinuityFrame(root) || gjson.GetBytes(root, "previous_response_id").Exists() {
+	if err != nil || !removed || !openAIWSStatelessFrame(root) || gjson.GetBytes(root, "previous_response_id").Exists() {
 		return withoutPrevious, nil
 	}
 	if reason == "window_changed" {

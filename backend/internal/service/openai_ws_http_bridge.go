@@ -633,7 +633,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		// Independently reproduce permitted changes from the original frame.
 		normalizedSource, _, normalizationErr := sanitizeOpenAIResponsesInputItemIDs(source)
 		if oauthReplay && normalizationErr == nil {
-			normalizedSource, normalizationErr = normalizeOpenAIWSOAuthInput(normalizedSource, prior.delivered)
+			normalizedSource, normalizationErr = prior.normalizeDelta(normalizedSource, account)
 		}
 		originalInput, historyInput := parseRawJSONView(normalizedSource).Get("input"), parseRawJSONView(payload).Get("input")
 		if previous != "" && gjson.GetBytes(payload, "previous_response_id").String() == previous &&
@@ -642,7 +642,8 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			originalInput.IsArray() && historyInput.IsArray() {
 			current := originalInput.Array()
 			history := historyInput.Array()
-			if len(history) < len(current) {
+			if len(history) < len(current) || (oauthReplay && len(history) != len(current) &&
+				len(history) != prior.inputCount+len(prior.delivered)+len(current)) {
 				return nil, openAIAgentRecoveryError("wire_changed")
 			}
 			var tail []json.RawMessage

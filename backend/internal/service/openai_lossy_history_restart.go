@@ -166,10 +166,10 @@ func openAILossyHasOpaqueField(value gjson.Result, depth int) bool {
 }
 
 func projectOpenAIWSToolHistory(body []byte, label string) ([]byte, error) {
-	return projectOpenAIToolHistory(body, label, false)
+	return projectOpenAIToolHistory(body, label, "")
 }
 
-func projectOpenAIToolHistory(body []byte, label string, keepDispatch bool) ([]byte, error) {
+func projectOpenAIToolHistory(body []byte, label string, preserveKind string) ([]byte, error) {
 	if !openAIWSCompletedToolInputs(body) {
 		return nil, openAIAgentRecoveryError("owner_conflict")
 	}
@@ -202,8 +202,8 @@ func projectOpenAIToolHistory(body []byte, label string, keepDispatch bool) ([]b
 			input = append(input, message)
 		case "", "message":
 			input = append(input, json.RawMessage(item.Raw))
-		case "agent_message":
-			if !keepDispatch || !openAIReadableAssignment(item) {
+		case "agent_message", "additional_tools":
+			if item.Get("type").Str != preserveKind || (preserveKind == "agent_message" && !openAIReadableAssignment(item)) {
 				return nil, openAIAgentRecoveryError("readable_history_unsupported")
 			}
 			input = append(input, json.RawMessage(item.Raw))

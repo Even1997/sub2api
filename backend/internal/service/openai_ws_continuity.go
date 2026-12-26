@@ -129,9 +129,12 @@ func openAIWSInitialWindow(c *gin.Context) string {
 }
 
 func openAIWSContinuityFrame(body []byte) bool {
+	return openAIWSStatelessFrame(body) && !isOpenAIResponsesLiteWebSocketPayload(body)
+}
+
+func openAIWSStatelessFrame(body []byte) bool {
 	return len(body) <= openAIWSLocalHistoryLimit && openAIEncryptedJSONUnambiguous(body) &&
-		gjson.GetBytes(body, "store").Type == gjson.False && !gjson.GetBytes(body, "conversation").Exists() &&
-		!isOpenAIResponsesLiteWebSocketPayload(body)
+		gjson.GetBytes(body, "store").Type == gjson.False && !gjson.GetBytes(body, "conversation").Exists()
 }
 
 // openAIWSHistoryRepaired lets the ingress re-run its first-turn checks only

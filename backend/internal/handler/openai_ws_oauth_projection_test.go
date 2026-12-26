@@ -17,6 +17,7 @@ import (
 func TestOAuthBridgeToolContinuation(t *testing.T) {
 	const call = `{"type":"function_call","call_id":"call_pending","name":"lookup","arguments":"{}","status":"completed"}`
 	const result = `{"type":"function_call_output","id":"old_invalid_id","call_id":"call_pending","output":"answer"}`
+	metadataResult := strings.Replace(result, `"output":`, `"internal_chat_message_metadata_passthrough":{"private":true},"output":`, 1)
 	const prior = `{"type":"custom_tool_call","call_id":"ctc_prior","name":"editor","input":"edit"},{"type":"custom_tool_call_output","call_id":"ctc_prior","output":"already saved"},`
 	const user = `{"role":"user","content":"continue"}`
 	const searchCall = `{"type":"tool_search_call","call_id":"search_1","status":"completed","execution":"client","arguments":{"query":"find"}}`
@@ -32,6 +33,11 @@ func TestOAuthBridgeToolContinuation(t *testing.T) {
 		valid                bool
 	}{
 		{"short", "", result, true},
+		{"metadata_487", strings.Repeat(user+",", 484), metadataResult, true},
+		{"metadata_491", strings.Repeat(user+",", 487), metadataResult + "," + user, true},
+		{"full_prefix", "", user + "," + call + "," + metadataResult, true},
+		{"lite_namespace", "", result, true},
+		{"metadata_foreign", "", strings.Replace(metadataResult, "call_pending", "foreign", 1), false},
 		{"long", prior + strings.Repeat(user+",", 554), result + "," + user, true},
 		{"custom", "", strings.Replace(result, "function_call_output", "custom_tool_call_output", 1), true},
 		{"custom_legacy", "", result, true},
@@ -92,6 +98,9 @@ func TestOAuthBridgeToolContinuation(t *testing.T) {
 			first := issue715WSRead(t, h.clientConn)
 			require.Equal(t, "resp_1", gjson.GetBytes(first, "response.id").String(), string(first))
 			next := frame + `"previous_response_id":"resp_1","input":[` + tc.delta + `]}`
+			if tc.name == "lite_namespace" {
+				next = strings.Replace(next, `"input":`, `"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"},"tools":[{"type":"namespace","name":"client","tools":[{"type":"function","name":"fetch"}]}],"input":`, 1)
+			}
 			if tc.name == "model_changed" {
 				next = strings.Replace(next, "gpt-6.3-astra", "gpt-6.2-sol", 1)
 			}
@@ -105,6 +114,13 @@ func TestOAuthBridgeToolContinuation(t *testing.T) {
 			}
 			require.Equal(t, "resp_2", gjson.GetBytes(second, "response.id").String(), string(second))
 			require.Len(t, bodies, 2)
+			require.NotContains(t, string(bodies[1]), "internal_chat_message_metadata_passthrough")
+			if tc.name == "lite_namespace" {
+				require.Equal(t, "client", gjson.GetBytes(bodies[1], `input.#(type=="additional_tools").tools.0.name`).Str)
+			}
+			if strings.HasPrefix(tc.name, "metadata_") {
+				require.Equal(t, tc.name, "metadata_"+gjson.GetBytes(bodies[1], "input.#").String())
+			}
 			require.False(t, gjson.GetBytes(bodies[1], "previous_response_id").Exists())
 			pair := `["function_call","function_call_output"]`
 			if custom {

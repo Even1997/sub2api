@@ -66,6 +66,42 @@ func TestOpenAIWSQuotaHistoryFences(t *testing.T) {
 	}
 }
 
+func TestOpenAIWSQuotaBoundHistory(t *testing.T) {
+	const decl = `{"type":"additional_tools","role":"developer","id":"at_local","tools":[{"type":"namespace","name":"repo","tools":[{"type":"function","name":"read"}]}]}`
+	const ref = `{"type":"item_reference","id":"at_local"}`
+	const old = `{"type":"agent_message","status":"completed","content":"prior result"}`
+	const user = `{"role":"user","content":"new question"}`
+	build := func(input ...string) []byte {
+		return []byte(`{"store":false,"input":[` + strings.Join(input, ",") + `]}`)
+	}
+	source := build(decl, ref, old, user)
+	out, why := openAIWSQuotaHistory(source)
+	require.Empty(t, why)
+	require.JSONEq(t, decl, gjson.GetBytes(out, "input.0").Raw)
+	require.Equal(t, "assistant", gjson.GetBytes(out, "input.1.role").Str)
+	require.Contains(t, gjson.GetBytes(out, "input.1.content").Str, "prior result")
+	require.JSONEq(t, user, gjson.GetBytes(out, "input.2").Raw)
+	require.False(t, openAIWSQuotaText(out))
+	require.False(t, openAIWSSSEQuotaReplayable(t.Context(), source))
+	_, reason := openAIWSReadableHistoryItems(source)
+	require.NotEmpty(t, reason)
+	for _, raw := range [][]byte{
+		build(ref, decl, user), build(decl, decl, user), build(decl, ref, ref, user),
+		build(decl, strings.Replace(ref, "at_local", "at_unknown", 1), user),
+		build(decl, strings.Replace(ref, `"id":`, `"content":"hidden","id":`, 1), user),
+		build(strings.Replace(decl, "developer", "user", 1), user),
+		build(strings.Replace(decl, "function", "mcp", 1), user),
+		build(strings.Replace(decl, `"name":"read"`, `"name":"read","file_id":"secret"`, 1), user),
+		build(strings.Replace(decl, `"id":`, `"encrypted_content":"secret","id":`, 1), user),
+		build(old), build(user, old), build(strings.Replace(old, "completed", "in_progress", 1), user),
+		build(strings.Replace(old, `"content":`, `"encrypted_content":"secret","content":`, 1), user),
+	} {
+		result, reason := openAIWSQuotaHistory(raw)
+		require.NotEmpty(t, reason, string(raw))
+		require.Empty(t, result)
+	}
+}
+
 func TestOpenAIWSQuotaSearchHistory(t *testing.T) {
 	const call = `{"type":"tool_search_call","call_id":"lookup","status":"completed","arguments":{"query":"fetch libraries"}}`
 	const output = `{"type":"tool_search_output","call_id":"lookup","tools":[{"type":"namespace","name":"lib","tools":[{"type":"function","name":"lookup_lib"}]}]}`

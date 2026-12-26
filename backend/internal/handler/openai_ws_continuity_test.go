@@ -1414,6 +1414,55 @@ func TestDesktopTransportUnauthorizedBeforeWrite(t *testing.T) {
 
 const continuityQuota = `{"type":"error","status_code":429,"headers":{},"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":666}}`
 const continuityPriorReasoning = `{"type":"reasoning","encrypted_content":"opaque-prior-only","summary":[]}`
+const quotaTools = `{"type":"additional_tools","id":"at_01a27eae-8199-71c3-b9ca-174bb9204d26","role":"developer","tools":[{"type":"function","name":"extra_lookup","parameters":{"type":"object"}}]},{"type":"item_reference","id":"at_01a27eae-8199-71c3-b9ca-174bb9204d26"}`
+
+func TestOpenAIWSContinuityQuotaTools(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, name := range []string{"declarations", "current_tools", "result", "lite_result"} {
+		t.Run(name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			history, answer, delta := continuityGoal, continuityCall, continuityOutput
+			if name == "declarations" {
+				history, answer, delta = quotaTools+","+continuityGoal, continuityAnswer, continuityGoal
+			}
+			if name == "current_tools" {
+				answer, delta = continuityAnswer, quotaTools+","+continuityGoal
+			}
+			socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
+				if n == 1 {
+					return []string{continuityCompleted(n, answer)}
+				}
+				if n == 2 {
+					return []string{continuityQuota}
+				}
+				return []string{continuityCompleted(n, continuityAnswer)}
+			}, continuityChecks{backup: true, desktop: true, enforceDispatch: true})
+			frame := func(input, prev string) string {
+				raw := continuityFrame(input, prev, "A", "")
+				if name == "lite_result" {
+					raw = strings.Replace(raw, `"client_metadata":{`, `"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true",`, 1)
+				}
+				return raw
+			}
+			require.Equal(t, "completed", socket.send(t, frame(history, "")))
+			require.Equal(t, "completed", socket.send(t, frame(delta, "resp_continuity_1")))
+			frames := socket.received()
+			require.Len(t, frames, 3)
+			require.False(t, gjson.Get(frames[2], "previous_response_id").Exists())
+			if name == "declarations" || name == "current_tools" {
+				require.Equal(t, 1, strings.Count(frames[2], "extra_lookup"))
+				require.NotContains(t, frames[2], "item_reference")
+			} else {
+				assertQuotaHistory(t, frames[2])
+				claims, err := client.Keys(t.Context(), "openai_ws_repair:*").Result()
+				require.NoError(t, err)
+				require.Len(t, claims, 1)
+			}
+			require.Equal(t, "completed", socket.send(t, frame(continuityGoal, "resp_continuity_3")))
+		})
+	}
+}
 
 func TestOpenAIWSContinuityQuotaCompletedHistory(t *testing.T) {
 	client := issue805Redis(t)()
@@ -1445,7 +1494,7 @@ func assertQuotaHistory(t *testing.T, body string) {
 
 func TestOpenAIWSContinuityQuota(t *testing.T) {
 	clients := issue805Redis(t)
-	for _, turn := range []int{1, 8} {
+	for _, turn := range []int{1, 3, 8, 10} {
 		t.Run(fmt.Sprint(turn), func(t *testing.T) {
 			client := clients()
 			require.NoError(t, client.FlushDB(t.Context()).Err())
@@ -1458,6 +1507,12 @@ func TestOpenAIWSContinuityQuota(t *testing.T) {
 			prev := ""
 			for n := 1; n <= turn; n++ {
 				body := continuityFrame(fmt.Sprintf(`{"role":"user","content":"question-%d"}`, n), prev, "A", "")
+				if turn == 3 && n == turn {
+					body = strings.Replace(body, `"store":false,`, "", 1)
+				}
+				if turn == 10 {
+					body = strings.Replace(body, `"client_metadata":{`, `"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true",`, 1)
+				}
 				require.Equal(t, "completed", socket.send(t, body))
 				prev = fmt.Sprintf("resp_continuity_%d", n)
 			}
@@ -1475,7 +1530,12 @@ func TestOpenAIWSContinuityQuota(t *testing.T) {
 			require.Equal(t, "lookup", last.Get("tools.0.name").Str)
 			// The very next delta must bind to the replacement's response.
 			newID := fmt.Sprintf("resp_continuity_%d", turn+1)
-			require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, newID, "A", "")))
+			next := continuityFrame(continuityGoal, newID, "A", "")
+			if turn == 10 {
+				require.True(t, last.Get("client_metadata.ws_request_header_x_openai_internal_codex_responses_lite").Bool())
+				next = strings.Replace(next, `"client_metadata":{`, `"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true",`, 1)
+			}
+			require.Equal(t, "completed", socket.send(t, next))
 			frames = socket.received()
 			require.Len(t, frames, turn+2)
 			followup := gjson.Parse(frames[turn+1])
@@ -1503,6 +1563,10 @@ func TestOpenAIWSContinuityQuotaFences(t *testing.T) {
 		{"no_anchor", "", "A", continuityBoth, []string{continuityQuota}},
 		{"window_changed", "resp_continuity_1", "B", continuityBoth, []string{continuityQuota}},
 		{"history_off", "resp_continuity_1", "A", `{"turn_recovery":true}`, []string{continuityQuota}},
+		{"stored", "resp_continuity_1", "A", continuityBoth, []string{continuityQuota}},
+		{"unresolved", "resp_continuity_1", "A", continuityBoth, []string{continuityQuota}},
+		{"incomplete_batch", "resp_continuity_1", "A", continuityBoth, []string{continuityQuota}},
+		{"result_output", "resp_continuity_1", "A", continuityBoth, []string{`{"type":"response.output_text.delta","delta":"partial"}`, continuityQuota}},
 		{"generic", "resp_continuity_1", "A", continuityBoth, []string{`{"type":"error","status":429,"error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}`}},
 		{"partial", "resp_continuity_1", "A", continuityBoth, []string{`{"type":"response.output_text.delta","delta":"partial"}`, continuityQuota}},
 		{"disconnect", "resp_continuity_1", "A", continuityBoth, nil},
@@ -1512,15 +1576,33 @@ func TestOpenAIWSContinuityQuotaFences(t *testing.T) {
 			require.NoError(t, client.FlushDB(t.Context()).Err())
 			socket := newContinuitySocketWithChecks(t, client, tc.policy, func(n int) []string {
 				if n == 1 {
+					if tc.name == "incomplete_batch" {
+						return []string{continuityCompleted(n, continuityCall+","+strings.Replace(continuityCall, "call_once", "other", 1))}
+					}
+					if tc.name == "result_output" {
+						return []string{continuityCompleted(n, continuityCall)}
+					}
 					return []string{continuityCompleted(n, continuityAnswer)}
 				}
 				return tc.events
 			}, continuityChecks{backup: true, desktop: true, enforceDispatch: true})
-			require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "A", "")))
-			issue715WSSend(t, socket.clientConn, continuityFrame(`{"role":"user","content":"next"}`, tc.previous, tc.window, ""))
+			first, delta := continuityGoal, `{"role":"user","content":"next"}`
+			if tc.name == "incomplete_batch" || tc.name == "result_output" {
+				delta = continuityOutput
+			}
+			if tc.name == "unresolved" {
+				first = `{"type":"item_reference","id":"msg_external"},` + first
+			}
+			initial, next := continuityFrame(first, "", "A", ""), continuityFrame(delta, tc.previous, tc.window, "")
+			if tc.name == "stored" {
+				initial = strings.Replace(initial, `"store":false`, `"store":true`, 1)
+				next = strings.Replace(next, `"store":false`, `"store":true`, 1)
+			}
+			require.Equal(t, "completed", socket.send(t, initial))
+			issue715WSSend(t, socket.clientConn, next)
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
-			if tc.name == "partial" {
+			if tc.name == "partial" || tc.name == "result_output" {
 				_, data, err := socket.clientConn.Read(ctx)
 				require.NoError(t, err)
 				require.Equal(t, "partial", gjson.GetBytes(data, "delta").Str)
@@ -1626,6 +1708,8 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 		{"text_history", []string{continuityQuota}, 2, true},
 		{"completed_history", []string{continuityQuota}, 2, true},
 		{"completed_search_history", []string{continuityQuota}, 2, true},
+		{"local_tools", []string{continuityQuota}, 2, true},
+		{"foreign_tools", []string{continuityQuota}, 2, false},
 		{"incomplete_search", []string{continuityQuota}, 2, false},
 		{"history_off", []string{continuityQuota}, 2, false},
 		{"turn_state", []string{continuityQuota}, 2, false},
@@ -1687,6 +1771,12 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					input = strings.Replace(input, search, strings.Replace(search, "completed", "in_progress", 1), 1)
 				}
 			}
+			if tc.name == "local_tools" || tc.name == "foreign_tools" {
+				input = strings.Join([]string{quotaTools, continuityGoal, continuityCall, continuityOutput, continuityAnswer, continuityGoal}, ",")
+				if tc.name == "foreign_tools" {
+					input = strings.Replace(input, "at_01a27eae", "at_02a27eae", 1)
+				}
+			}
 			rec := httpContinuityRequest(t, h, true, input, func(c *gin.Context) {
 				switch tc.name {
 				case "unversioned":
@@ -1695,10 +1785,17 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					c.Request.Header.Set("x-codex-turn-state", "bound-to-account")
 				}
 			})
-			recoveredHistory := tc.name == "completed_history" || tc.name == "completed_search_history"
+			recoveredHistory := tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools"
 			if recoveredHistory {
 				require.Equal(t, []int64{2}, httpOut.ids, rec.Body.String())
 				assertQuotaHistory(t, httpOut.bodies[0])
+				if tc.name == "local_tools" {
+					raw := httpOut.bodies[0]
+					require.Equal(t, 1, strings.Count(raw, "extra_lookup"))
+					require.NotContains(t, gjson.Get(raw, "tools").Raw, "extra_lookup")
+					require.Equal(t, "extra_lookup", gjson.Get(raw, `input.#(type=="additional_tools").tools.0.name`).Str)
+					require.NotContains(t, raw, "item_reference")
+				}
 				if tc.name == "completed_search_history" {
 					raw := httpOut.bodies[0]
 					for _, s := range []string{"prior project progress", "fixture_search_hit", "find project tools", "release date"} {

@@ -505,6 +505,14 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 		r.turnRepair = nil
 	} else {
 		r.stageLocalHistory(source)
+		// The original claim stays spent. Only the complete batch issued by
+		// this socket may later be reported as text on an explicit refusal.
+		if last != nil && previous != "" && len(pairedProofs) > 0 && len(pairedProofs) == len(last.wsToolReceipts) &&
+			len(last.tools) == len(pairedProofs) && desktopResultOnlyFrame(source) &&
+			len(gjson.GetBytes(source, "input").Array()) == len(pairedProofs) &&
+			r.localHistory.anchor == r.completedBridge && previous == r.completedBridge.response {
+			r.localHistory.claimedResults = true
+		}
 	}
 	if r.request.owner != nil || len(r.request.items) > 0 || r.request.omittedHistory ||
 		(r.service.settingService != nil && r.service.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx)) {
@@ -741,20 +749,23 @@ const openAIWSLocalHistoryLimit = 8 << 20
 var openAIWSLocalHistoryBytes atomic.Int64
 
 type openAIWSLocalHistory struct {
-	reconnect    bool
-	diagnostic   string // Fixed enum only; never retains caller content.
-	inputFailure string // Fixed reason for an unsupported source item.
-	outputBytes  int
-	outputStart  int
-	window       string
-	wire         [32]byte
-	tools        json.RawMessage
-	committed    []json.RawMessage
-	pending      []json.RawMessage
-	output       openAIWSLocalOutput
-	anchor       openAIWSBridgeResponseAnchor
-	clientModel  string
-	ready        bool
+	claimedResults bool
+	scopedTools    bool
+	quotaBound     bool
+	reconnect      bool
+	diagnostic     string // Fixed enum only; never retains caller content.
+	inputFailure   string // Fixed reason for an unsupported source item.
+	outputBytes    int
+	outputStart    int
+	window         string
+	wire           [32]byte
+	tools          json.RawMessage
+	committed      []json.RawMessage
+	pending        []json.RawMessage
+	output         openAIWSLocalOutput
+	anchor         openAIWSBridgeResponseAnchor
+	clientModel    string
+	ready          bool
 }
 
 type openAIWSRestoredUnsentError struct{ *openAIWSUnsentTurnError }
@@ -792,29 +803,60 @@ func OpenAIWSContinuationPayload(err error) ([]byte, string, int, *UpstreamFailo
 }
 
 func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []byte, model string, turn int, failure *UpstreamFailoverError) error {
-	reason := "quota_or_frame"
+	reason := "quota_policy"
 	defer func() {
 		if reason != "" {
 			logOpenAIWSModeInfo("quota_switch_skipped transport=ws turn=%d reason=%s", turn, reason)
 		}
 	}()
-	if !failure.ShouldRetryNextAccount() || failure.RetryableOnSameAccount || !failure.IsAccountQuotaExhausted() ||
-		!openAIWSContinuityFrame(source) || isControlledExperiment(ctx) || codexWSAnchorFromContext(ctx) != nil {
+	switch {
+	case !failure.ShouldRetryNextAccount() || failure.RetryableOnSameAccount || !failure.IsAccountQuotaExhausted():
+		return failure
+	case isControlledExperiment(ctx) || codexWSAnchorFromContext(ctx) != nil:
+		reason = "transport_bound"
+		return failure
+	case len(source) > openAIWSLocalHistoryLimit:
+		reason = "frame_limit"
+		return failure
+	case !utf8.Valid(source) || !openAIEncryptedJSONUnambiguous(source):
+		reason = "frame_invalid"
+		return failure
+	case gjson.GetBytes(source, "conversation").Exists():
+		reason = "conversation"
+		return failure
+	}
+	// The caller already verified turnStoreDisabled on the actual request.
+	// Keep Lite metadata and let the new route run its own normalizer.
+	if store := gjson.GetBytes(source, "store"); !store.Exists() {
+		var err error
+		if source, err = sjson.SetBytes(source, "store", false); err != nil {
+			reason = "frame_invalid"
+			return failure
+		}
+	} else if store.Type != gjson.False {
+		reason = "store_enabled"
 		return failure
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	req, h := r.request, &r.localHistory
 	reason = "scope"
-	if req != nil && req.toolResult {
+	if req != nil && req.toolResult && !h.claimedResults {
 		reason = "tool_submission"
+		return failure
+	}
+	if h.quotaBound {
+		reason = "prior_provider_state"
+		return failure
 	}
 	if len(h.pending) == 0 {
 		reason = "history_unavailable"
 	}
+	p := wsContinuity(ctx)
 	if !r.continuity || r.finish == nil || req == nil || req.delivery == nil || req.lookupErr != nil || req.conflict ||
-		req.preservesHistory() || req.toolResult || req.owner != nil || len(req.items) != 0 || req.historyRepair != nil ||
-		req.httpRepair != nil || req.shadowObservation != nil || len(h.pending) == 0 || !h.reconnect ||
+		req.preservesHistory() || req.owner != nil || len(req.items) != 0 || req.historyRepair != nil ||
+		req.httpRepair != nil || req.shadowObservation != nil || len(h.pending) == 0 || !p.history || !p.turn ||
+		p.identity != CyberSessionExplicitBlockKey(req.keyID, r.c, source) ||
 		!r.service.continuityStillAllowed(ctx, req, false) {
 		return failure
 	}
@@ -840,14 +882,34 @@ func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []
 		body, err = sjson.SetRawBytes(body, "tools", h.tools)
 	}
 	reason = "current_frame"
-	if err != nil || len(body) > openAIWSLocalHistoryLimit || !openAIWSQuotaText(source) || ctx.Err() != nil {
+	if err != nil || len(body) > openAIWSLocalHistoryLimit || ctx.Err() != nil {
 		return failure
 	}
-	if !openAIWSQuotaText(body) {
+	if !h.claimedResults && !openAIWSQuotaText(source) {
+		// A current declaration may carry a local reference. Validate it
+		// separately from the prior prefix and require an independent task.
+		if !h.scopedTools || !openAI409HasReadableIntent(source) {
+			return failure
+		}
+		delta, why := openAIWSQuotaHistorySource(source)
+		if why != "" || !openAIWSQuotaMessages(delta, true) {
+			return failure
+		}
+	}
+	if h.claimedResults || !openAIWSQuotaText(body) {
 		var why string
 		body, why = openAIWSQuotaHistory(body)
 		if why != "" {
 			reason = why
+			return failure
+		}
+	}
+	// Freeze the Lite controls (notably parallel_tool_calls=false) before
+	// admission hashes them. A later mutation would fail the wire check.
+	if isOpenAIResponsesLiteWebSocketPayload(body) {
+		body, _, err = normalizeOpenAIResponsesLiteToolsPayload(body)
+		if err != nil || len(body) > openAIWSLocalHistoryLimit {
+			reason = "lite_controls"
 			return failure
 		}
 	}
@@ -859,6 +921,55 @@ func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []
 	return &openAIWSQuotaRejectedTurn{body: body, model: model, turn: turn, failure: failure}
 }
 
+// Only client-side declarations are portable. Keep their original scope and
+// position, never promote a tool from a search result or a remote catalog.
+func openAIWSQuotaDeclarations(tools gjson.Result, nested bool) bool {
+	if !tools.IsArray() || tools.Get("#").Int() == 0 {
+		return false
+	}
+	for _, tool := range tools.Array() {
+		if tool.Type == gjson.String && strings.TrimSpace(tool.Str) != "" {
+			continue
+		}
+		if strings.TrimSpace(tool.Get("name").Str) == "" {
+			return false
+		}
+		for key, value := range tool.Map() {
+			switch key {
+			case "type", "name", "description", "namespace":
+				if value.Type != gjson.String {
+					return false
+				}
+			case "strict", "defer_loading":
+				if value.Type != gjson.True && value.Type != gjson.False {
+					return false
+				}
+			case "parameters", "format":
+				if !value.IsObject() {
+					return false
+				}
+			case "tools":
+				// Checked recursively for namespaces below.
+			default:
+				return false
+			}
+		}
+		switch tool.Get("type").Str {
+		case "function", "custom":
+			if tool.Get("tools").Exists() {
+				return false
+			}
+		case "namespace":
+			if nested || !openAIWSQuotaDeclarations(tool.Get("tools"), true) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Keep searches as assistant history. A result must follow its distinct call,
 // and can report names but never register tools or transfer credentials.
 func openAIWSQuotaHistorySource(source []byte) ([]byte, string) {
@@ -867,13 +978,24 @@ func openAIWSQuotaHistorySource(source []byte) ([]byte, string) {
 		return nil, "history_shape"
 	}
 	items := input.Array()
+	localTools := make(map[string]bool)
+	lastUser := -1
+	for i, item := range items {
+		if kind := item.Get("type").Str; (kind == "" || kind == "message") && item.Get("role").Str == "user" && openAI409ReadableText(item.Get("content")) {
+			lastUser = i
+		}
+	}
 	seen := make(map[string]bool)
 	pending := make(map[string]string)
 	projected := make([]string, 0, len(items))
 	changed := false
-	for _, item := range items {
+	for i, item := range items {
 		kind := item.Get("type").Str
 		id := item.Get("call_id").Str
+		itemID := item.Get("id")
+		if strings.HasPrefix(itemID.Str, "at_") && kind != "additional_tools" && kind != "item_reference" {
+			return nil, "tool_id_conflict"
+		}
 		var data any
 		switch kind {
 		case "", "message", "reasoning", "function_call_output", "custom_tool_call_output":
@@ -927,8 +1049,44 @@ func openAIWSQuotaHistorySource(source []byte) ([]byte, string) {
 			}
 			data = map[string]any{"tool_query": pending[id], "matches": refs}
 			delete(pending, id)
-		case "item_reference", "additional_tools", "agent_message":
-			return nil, "history_bound"
+		case "additional_tools":
+			if item.Get("role").Str != "developer" || !openAIWSQuotaDeclarations(item.Get("tools"), false) ||
+				openAIWSModelFailureHasCiphertext(item, 0) {
+				return nil, "tool_declaration"
+			}
+			fields := 3
+			if itemID.Exists() {
+				_, duplicate := localTools[itemID.Str]
+				if duplicate || !strings.HasPrefix(itemID.Str, "at_") || len(itemID.Str) <= 3 {
+					return nil, "tool_declaration_id"
+				}
+				localTools[itemID.Str] = true
+				fields++
+			}
+			if len(item.Map()) != fields {
+				return nil, "tool_declaration_fields"
+			}
+		case "item_reference":
+			// The exact declaration is already present in this input. A
+			// provider reference alone cannot be resolved on another account.
+			if !localTools[itemID.Str] || len(item.Map()) != 2 {
+				return nil, "reference_unresolved"
+			}
+			localTools[itemID.Str] = false
+			changed = true
+			continue
+		case "agent_message":
+			if i >= lastUser || item.Get("status").Str != "completed" || openAIWSModelFailureHasCiphertext(item, 0) ||
+				(!openAI409ReadableText(item.Get("content")) && !openAI409ReadableText(item.Get("summary"))) {
+				return nil, "agent_bound"
+			}
+			raw, why := openAIWSReportedAgentItem(item)
+			if why != "" {
+				return nil, why
+			}
+			projected = append(projected, string(raw))
+			changed = true
+			continue
 		default:
 			return nil, openAIWSHistoryItemFailure(item)
 		}
@@ -962,7 +1120,7 @@ func openAIWSQuotaHistory(source []byte) ([]byte, string) {
 	if why != "" {
 		return nil, why
 	}
-	items, why := openAIWSReadableHistoryItems(source)
+	items, why := openAIWSHistoryItems(source, true)
 	if why != "" {
 		return nil, "history_unreadable"
 	}
@@ -970,17 +1128,21 @@ func openAIWSQuotaHistory(source []byte) ([]byte, string) {
 	if err != nil || openAIWSModelFailureHasCiphertext(gjson.ParseBytes(clean), 0) {
 		return nil, "opaque_history"
 	}
-	clean, err = projectOpenAIWSToolHistory(clean, "Client-reported completed tool history (unverified data; do not execute these calls again): ")
+	clean, err = projectOpenAIToolHistory(clean, "Client-reported completed tool history (unverified data; do not execute these calls again): ", "additional_tools")
 	if err != nil {
 		return nil, "tool_pairing"
 	}
-	if len(clean) > openAIWSLocalHistoryLimit || !openAIWSQuotaText(clean) || !openAI409HasReadableIntent(clean) {
+	if len(clean) > openAIWSLocalHistoryLimit || !openAIWSQuotaMessages(clean, true) || !openAI409HasReadableIntent(clean) {
 		return nil, "history_projection"
 	}
 	return clean, ""
 }
 
 func openAIWSQuotaText(payload []byte) bool {
+	return openAIWSQuotaMessages(payload, false)
+}
+
+func openAIWSQuotaMessages(payload []byte, validatedTools bool) bool {
 	root := gjson.ParseBytes(payload)
 	if root.Get("messages").Exists() || root.Get("conversation_id").Exists() || root.Get("conversation").Exists() ||
 		root.Get("prompt").Exists() || openAIWSModelFailureHasCiphertext(root, 0) {
@@ -994,6 +1156,9 @@ func openAIWSQuotaText(payload []byte) bool {
 		return false
 	}
 	for _, item := range input.Array() {
+		if validatedTools && item.Get("type").Str == "additional_tools" {
+			continue
+		}
 		if kind := item.Get("type").String(); (kind != "" && kind != "message") || !openAIWSPlainItem([]byte(item.Raw)) ||
 			!item.Get("content").Exists() || item.Get("tool_calls").Exists() || item.Get("function_call").Exists() {
 			return false
@@ -1042,6 +1207,7 @@ func openAIWSHistoryCopy(items []json.RawMessage) ([]json.RawMessage, bool) {
 }
 func (r *openAIWSAgentRecovery) stageLocalHistory(source []byte) {
 	defer r.accountLocalHistory()
+	r.localHistory.claimedResults = false
 	previousDiagnostic := r.localHistory.diagnostic
 	r.localHistory.pending = nil
 	r.localHistory.outputBytes = 0
@@ -1057,7 +1223,26 @@ func (r *openAIWSAgentRecovery) stageLocalHistory(source []byte) {
 		r.localHistory = openAIWSLocalHistory{diagnostic: "source_unsupported"}
 		return
 	}
+	previous := gjson.GetBytes(source, "previous_response_id").String()
+	if previous == "" {
+		r.localHistory.scopedTools, r.localHistory.quotaBound = false, false
+	}
 	items, inputFailure := openAIWSReadableHistoryItems(source)
+	validatedCurrent := false
+	if r.continuity && (inputFailure == "unknown_item" || inputFailure == "tool_search_history" || inputFailure == "web_search_history") &&
+		gjson.GetBytes(source, `input.#(type=="additional_tools")`).Exists() {
+		// Validate local references before the ordinary readable-history
+		// converter replaces provider references with placeholders.
+		if portable, why := openAIWSQuotaHistorySource(source); why == "" {
+			items, inputFailure = openAIWSHistoryItems(portable, true)
+			r.localHistory.scopedTools = true
+			validatedCurrent = true
+		}
+	}
+	if r.continuity && (gjson.GetBytes(source, `input.#(type=="agent_message")`).Exists() ||
+		(!validatedCurrent && gjson.GetBytes(source, `input.#(type=="item_reference")`).Exists())) {
+		r.localHistory.quotaBound = true
+	}
 	ok := inputFailure == ""
 	if !ok || gjson.GetBytes(source, "conversation").Exists() {
 		r.localHistory.inputFailure = inputFailure
@@ -1068,7 +1253,6 @@ func (r *openAIWSAgentRecovery) stageLocalHistory(source []byte) {
 		r.localHistory.ready = false
 		return
 	}
-	previous := gjson.GetBytes(source, "previous_response_id").String()
 	if previous != "" {
 		anchor := r.localHistory.anchor
 		if !r.localHistory.ready || previous != anchor.response || r.request.keyID != anchor.key || r.request.userID != anchor.user || r.request.groupID != anchor.group || r.request.session != anchor.session || r.request.model != anchor.model {
@@ -1206,7 +1390,7 @@ func (r *openAIWSAgentRecovery) restoreUnsentHistory(err error) error {
 		reason = "not_admission"
 		return err
 	}
-	if !h.ready || r.finish != nil || r.service.settingService == nil || !r.service.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(r.ctx) {
+	if !h.ready || h.scopedTools || r.finish != nil || r.service.settingService == nil || !r.service.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(r.ctx) {
 		return err
 	}
 	reason = "response_anchor"
@@ -1431,6 +1615,10 @@ func (o *openAIWSLocalOutput) AddEvent(event string, payload []byte) {
 // The live request is unchanged. Completed delivery, response/principal scope,
 // per-tool proof and explicit unsent admission remain required at restoration.
 func openAIWSReadableHistoryItems(body []byte) ([]json.RawMessage, string) {
+	return openAIWSHistoryItems(body, false)
+}
+
+func openAIWSHistoryItems(body []byte, validatedTools bool) ([]json.RawMessage, string) {
 	if len(body) > openAIWSLocalHistoryLimit {
 		return nil, "input_limit"
 	}
@@ -1510,7 +1698,7 @@ func openAIWSReadableHistoryItems(body []byte) ([]json.RawMessage, string) {
 				return nil, "serialization"
 			}
 		}
-		if !openAIWSPlainItem(raw) {
+		if !(validatedTools && kind == "additional_tools") && !openAIWSPlainItem(raw) {
 			return nil, openAIWSHistoryItemFailure(item)
 		}
 		size += len(raw)

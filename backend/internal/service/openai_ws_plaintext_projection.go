@@ -24,6 +24,29 @@ type openAIWSOAuthPrior struct {
 	delivered  []json.RawMessage
 }
 
+// Repeat only the deterministic item transformations from parseClientPayload.
+// Never authorize dropped results, truncated text or a replacement prompt.
+func (p openAIWSOAuthPrior) normalizeDelta(source []byte, account *Account) ([]byte, error) {
+	if !openAIEncryptedJSONUnambiguous(source) || !gjson.GetBytes(source, "input").Exists() {
+		return nil, errors.New("ambiguous bridge delta")
+	}
+	body, _, err := normalizeOpenAIOAuthResponsesCompatibilityBody(source)
+	if err != nil {
+		return nil, err
+	}
+	body, _, _, err = aliasOpenAIOAuthReservedToolNamesBody(body)
+	if err != nil {
+		return nil, err
+	}
+	if isOpenAIResponsesLiteWebSocketPayload(body) {
+		body, _, err = normalizeOpenAIResponsesLitePayloadForAccount(body, account)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return normalizeOpenAIWSOAuthInput(body, p.delivered)
+}
+
 // Derive the same representation from the original frame and the ingress
 // payload. Never infer a call from the result itself or from the final request.
 func normalizeOpenAIWSOAuthInput(body []byte, delivered []json.RawMessage) ([]byte, error) {
