@@ -34,7 +34,7 @@ func openAIWSUnsentTurn(err error, body []byte, model string, turn int) error {
 		return err
 	}
 	switch denied.Reason {
-	case "account_ineligible", "account_unavailable", "account_binding_changed", "credential_parent_ineligible", "group_membership_changed":
+	case "account_busy", "account_ineligible", "account_unavailable", "account_binding_changed", "credential_parent_ineligible", "group_membership_changed":
 	default:
 		return err // Auth, quota, model policy, store failures and sent work stay terminal.
 	}
@@ -130,6 +130,11 @@ func OpenAIWSUnsentTurnKeepsAccount(err error) bool {
 func OpenAIWSUnsentTurnPayload(err error) ([]byte, string, int, bool) {
 	var unsent *openAIWSUnsentTurnError
 	if !errors.As(err, &unsent) {
+		return nil, "", 0, false
+	}
+	var admission *OpenAITurnAdmissionError
+	var restored *openAIWSRestoredUnsentError
+	if errors.As(err, &admission) && admission.Reason == "account_busy" && !errors.As(err, &restored) {
 		return nil, "", 0, false
 	}
 	return append([]byte(nil), unsent.body...), unsent.model, unsent.turn, true

@@ -48,6 +48,11 @@ func TestOpenAIWSQuotaReplayable(t *testing.T) {
 }
 
 func TestOpenAIWSQuotaHistoryFences(t *testing.T) {
+	for _, goal := range []string{"继续", "continue", ""} {
+		history, why := openAIWSQuotaHistory([]byte(`{"input":[{"type":"compaction","encrypted_content":"secret"},{"role":"user","content":"` + goal + `"}]}`))
+		require.Empty(t, history)
+		require.NotEmpty(t, why)
+	}
 	const q = `{"role":"user","content":"review earlier output"}`
 	const call = `{"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"}`
 	const output = `{"type":"function_call_output","call_id":"a","output":"result-42"}`
@@ -114,6 +119,7 @@ func TestOpenAIWSQuotaSearchHistory(t *testing.T) {
 		call + "," + output: "lookup_lib",
 		web:                 "release notes",
 		compact:             "three releases",
+		`{"type":"compaction","encrypted_content":"secret"}`: openAIHistoricalCiphertextOmitted,
 	} {
 		raw, why := build(history)
 		require.Empty(t, why, history)
@@ -133,7 +139,8 @@ func TestOpenAIWSQuotaSearchHistory(t *testing.T) {
 		strings.Replace(web, `"id":"web"`, `"id":"lookup"`, 1) + "," + call + "," + output,
 		strings.Replace(web, `"query":`, `"encrypted_content":"private","query":`, 1),
 		strings.Replace(compact, "summary_text", "input_file", 1),
-		`{"type":"compaction","encrypted_content":"secret"}`,
+		`{"type":"compaction","encrypted_content":"secret","status":"in_progress"}`,
+		`{"type":"compaction","encrypted_content":"secret","file_id":"private"}`,
 		`{"type":"item_reference","id":"prior"}`,
 	} {
 		raw, why := build(history)

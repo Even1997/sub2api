@@ -54,44 +54,79 @@ func normalizeOpenAIWSOAuthInput(body []byte, delivered []json.RawMessage) ([]by
 	if input.Type == gjson.String {
 		return sjson.SetRawBytes(body, "input", []byte(`[{"type":"message","role":"user","content":`+input.Raw+`}]`))
 	}
-	if !input.IsArray() || (!strings.Contains(input.Raw, "function_call_output") && !jsonfast.HasASCIIIdentUnicodeEscape(body)) {
+	if !input.IsArray() || (!strings.Contains(input.Raw, "call_output") && !jsonfast.HasASCIIIdentUnicodeEscape(body)) {
 		return body, nil
 	}
 	custom := make(map[string]bool)
+	issued := make(map[string]string)
 	for _, raw := range delivered {
 		item := parseRawJSONView(raw)
-		if item.Get("type").String() == "custom_tool_call" {
-			custom[item.Get("call_id").String()] = true
+		kind, id := item.Get("type").Str, item.Get("call_id").Str
+		if kind == "custom_tool_call" {
+			custom[id] = true
+		}
+		if kind == "function_call" || kind == "custom_tool_call" {
+			pair := codexToolPairID(kind, id)
+			if _, exists := issued[pair]; exists {
+				return nil, errors.New("ambiguous delivered tool alias")
+			}
+			issued[pair] = id
 		}
 	}
 	var repaired bytes.Buffer
 	start := 0
+	initial := !parseRawJSONView(body).Get("previous_response_id").Exists()
+	normalizeNamed := false
 	for _, item := range input.Array() {
 		id := item.Get("call_id")
-		if id.Type != gjson.String || strings.TrimSpace(id.String()) == "" {
+		kind := item.Get("type")
+		if initial && kind.Str == "function_call_output" && !id.Exists() && !item.Get("tool_call_id").Exists() && item.Get("name").Str != "" {
+			normalizeNamed = true
+		}
+		if id.Type != gjson.String || strings.TrimSpace(id.Str) == "" {
 			continue
 		}
-		kind := item.Get("type")
-		switch kind.String() {
+		switch kind.Str {
 		case "custom_tool_call":
-			custom[id.String()] = true
-		case "function_call_output":
-			if !custom[id.String()] {
-				continue
+			custom[id.Str] = true
+		case "function_call_output", "custom_tool_call_output":
+			// Invert only the exact call_ <-> fc_/ctc_ spelling of a
+			// unique call delivered by this bridge.
+			prefix := openAIResponsesToolCallIDPrefix(kind.Str) + "_"
+			pair := codexToolPairID(kind.Str, id.Str)
+			original := issued[pair]
+			legacy := "call_" + strings.TrimPrefix(pair, prefix)
+			if len(pair) > len(prefix) && strings.HasPrefix(pair, prefix) && ((original == legacy && id.Str == pair) || (original == pair && id.Str == legacy)) {
+				if item.Get("tool_call_id").Exists() {
+					return nil, errors.New("conflicting bridge result identity")
+				}
+				encoded, _ := json.Marshal(original)
+				repaired.Write(body[start:id.Index])
+				repaired.Write(encoded)
+				start = id.Index + len(id.Raw)
+			} else if kind.Str == "function_call_output" && custom[id.Str] {
+				repaired.Write(body[start:kind.Index])
+				repaired.WriteString(`"custom_tool_call_output"`)
+				start = kind.Index + len(kind.Raw)
 			}
-			repaired.Write(body[start:kind.Index])
-			repaired.WriteString(`"custom_tool_call_output"`)
-			start = kind.Index + len(kind.Raw)
 		}
 	}
-	if start == 0 {
+	if start == 0 && !normalizeNamed {
 		return body, nil
 	}
 	if !jsonfast.HasUniqueKeys(body, 10000) {
 		return nil, errors.New("ambiguous custom_tool_call history")
 	}
 	repaired.Write(body[start:])
-	fixed, _, err := sanitizeOpenAIResponsesInputItemIDs(repaired.Bytes())
+	normalized := repaired.Bytes()
+	if normalizeNamed {
+		var why string
+		normalized, why = NormalizeOpenAIClientToolInputs(normalized, body)
+		if why != "" {
+			return nil, errors.New("invalid named bridge input")
+		}
+	}
+	fixed, _, err := sanitizeOpenAIResponsesInputItemIDs(normalized)
 	return fixed, err
 }
 

@@ -58,6 +58,7 @@ func newContinuitySocket(t *testing.T, client *redis.Client, policy string, resp
 }
 
 type continuityChecks struct {
+	slots                    *childSlotCache
 	session, principalChange string
 	reconnectKey             string
 	desktop                  bool
@@ -153,6 +154,12 @@ func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy st
 		},
 		func(h *OpenAIGatewayHandler) {
 			h.gatewayService.UseLoopbackWSPoolForTest(uint16(server.Listener.Addr().(*net.TCPAddr).Port))
+			if checks.slots != nil {
+				h.cfg = &config.Config{}
+				h.concurrencyHelper = NewConcurrencyHelper(service.NewConcurrencyService(checks.slots), SSEPingFormatComment, time.Millisecond)
+				h.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 1
+				h.cfg.Gateway.Scheduling.StickySessionWaitTimeout = time.Second
+			}
 			if checks.desktop {
 				h.gatewayService.UseDesktopWSForTest()
 			}
@@ -1020,6 +1027,38 @@ func TestOpenAIWSContinuityRedis(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestOpenAIWSContinuityBusy(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, name := range []string{"wait", "switch"} {
+		t.Run(name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			slots := &childSlotCache{}
+			slots.userSeq = []bool{true, true, true, true}
+			// The test scheduler admits the initial connection directly.
+			slots.accountSeq = []bool{false, true}
+			if name == "switch" {
+				slots.queued = 1
+			}
+			socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
+				return []string{continuityCompleted(n, continuityAnswer)}
+			}, continuityChecks{backup: true, slots: slots})
+			require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "A", "")))
+			require.Equal(t, "completed", socket.send(t, continuityFrame(`{"role":"user","content":"Explain task 472"}`, "resp_continuity_1", "A", "")))
+			frames := socket.received()
+			require.Len(t, frames, 2)
+			require.Contains(t, frames[1], "Explain task 472")
+			if name == "switch" {
+				require.Equal(t, 1, socket.backupWrites)
+				require.NotContains(t, frames[1], "previous_response_id")
+				require.Contains(t, frames[1], "Check the project status")
+			} else {
+				require.Zero(t, socket.backupWrites)
+			}
+		})
+	}
+}
+
 func TestOpenAIWSContinuityAdmission(t *testing.T) {
 	clients := issue805Redis(t)
 	for _, name := range []string{"audit_rebuilt", "context_limit", "key_revoked", "account_disabled", "credential_changed"} {
@@ -1418,11 +1457,17 @@ const quotaTools = `{"type":"additional_tools","id":"at_01a27eae-8199-71c3-b9ca-
 
 func TestOpenAIWSContinuityQuotaTools(t *testing.T) {
 	clients := issue805Redis(t)
-	for _, name := range []string{"declarations", "current_tools", "result", "lite_result"} {
+	for _, name := range []string{"declarations", "current_tools", "result", "lite_result", "result_and_goal", "local_receipt"} {
 		t.Run(name, func(t *testing.T) {
 			client := clients()
 			require.NoError(t, client.FlushDB(t.Context()).Err())
 			history, answer, delta := continuityGoal, continuityCall, continuityOutput
+			if name == "local_receipt" {
+				answer = strings.Replace(answer, `"status":`, `"metadata":{},"status":`, 1)
+			}
+			if name == "result_and_goal" {
+				delta += `,{"role":"user","content":"Explain the project status"}`
+			}
 			if name == "declarations" {
 				history, answer, delta = quotaTools+","+continuityGoal, continuityAnswer, continuityGoal
 			}
@@ -1455,6 +1500,9 @@ func TestOpenAIWSContinuityQuotaTools(t *testing.T) {
 				require.NotContains(t, frames[2], "item_reference")
 			} else {
 				assertQuotaHistory(t, frames[2])
+				if name == "result_and_goal" {
+					require.Equal(t, 1, strings.Count(frames[2], "Explain the project status"))
+				}
 				claims, err := client.Keys(t.Context(), "openai_ws_repair:*").Result()
 				require.NoError(t, err)
 				require.Len(t, claims, 1)
@@ -1708,6 +1756,7 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 		{"text_history", []string{continuityQuota}, 2, true},
 		{"completed_history", []string{continuityQuota}, 2, true},
 		{"completed_search_history", []string{continuityQuota}, 2, true},
+		{"opaque_prior", []string{continuityQuota}, 2, true},
 		{"local_tools", []string{continuityQuota}, 2, true},
 		{"foreign_tools", []string{continuityQuota}, 2, false},
 		{"incomplete_search", []string{continuityQuota}, 2, false},
@@ -1761,6 +1810,9 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 				input = strings.Join([]string{continuityGoal, continuityPriorReasoning, continuityCall, continuityOutput, continuityAnswer, continuityGoal}, ",")
 				h.cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = tc.name != "history_off"
 			}
+			if tc.name == "opaque_prior" {
+				input = strings.Join([]string{`{"type":"compaction","encrypted_content":"opaque-prior-only"}`, continuityCall, continuityOutput, continuityGoal}, ",")
+			}
 			if tc.name == "completed_search_history" || tc.name == "incomplete_search" {
 				const search = `{"type":"tool_search_call","call_id":"call_search","execution":"client","status":"completed","arguments":{"query":"find project tools"}}`
 				const found = `{"type":"tool_search_output","call_id":"call_search","execution":"client","status":"completed","tools":[{"type":"function","name":"fixture_search_hit"}]}`
@@ -1785,10 +1837,14 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					c.Request.Header.Set("x-codex-turn-state", "bound-to-account")
 				}
 			})
-			recoveredHistory := tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools"
+			recoveredHistory := tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools" || tc.name == "opaque_prior"
 			if recoveredHistory {
 				require.Equal(t, []int64{2}, httpOut.ids, rec.Body.String())
 				assertQuotaHistory(t, httpOut.bodies[0])
+				if tc.name == "opaque_prior" {
+					require.Contains(t, httpOut.bodies[0], "Historical encrypted content omitted")
+					require.NotContains(t, httpOut.bodies[0], "opaque-prior-only")
+				}
 				if tc.name == "local_tools" {
 					raw := httpOut.bodies[0]
 					require.Equal(t, 1, strings.Count(raw, "extra_lookup"))

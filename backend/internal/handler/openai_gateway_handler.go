@@ -345,7 +345,7 @@ func mapOpenAIWSTurnAdmissionError(err error) error {
 func (h *OpenAIGatewayHandler) acquireWSAccountSlot(ctx context.Context, c *gin.Context, accountID int64, limit int, plan *service.AccountWaitPlan) (func(), bool, error) {
 	helper := h.concurrencyHelper
 	release, acquired, err := helper.TryAcquireAccountSlot(ctx, accountID, limit)
-	if err != nil || acquired || !service.OpenAIWSChildCanWait(ctx) {
+	if err != nil || acquired || (!service.OpenAIWSChildCanWait(ctx) && !service.OpenAIWSCanWaitForAccount(ctx)) {
 		return release, acquired, err
 	}
 	if plan == nil && h.cfg != nil {
@@ -361,7 +361,7 @@ func (h *OpenAIGatewayHandler) acquireWSAccountSlot(ctx context.Context, c *gin.
 	}
 	defer helper.DecrementAccountWaitCount(ctx, accountID)
 	release, err = service.WaitOpenAIWSAccountAdmission(ctx, c, func(waitCtx context.Context) (func(), error) {
-		return helper.waitForSlot(waitCtx, nil, "account", accountID, limit, min(plan.Timeout, maxConcurrencyWait), false, nil, false)
+		return helper.waitForSlot(waitCtx, nil, "account", accountID, limit, min(plan.Timeout, 2*time.Second, maxConcurrencyWait), false, nil, false)
 	})
 	var timeout *ConcurrencyError
 	if errors.As(err, &timeout) && timeout.IsTimeout {
@@ -407,6 +407,9 @@ func (h *OpenAIGatewayHandler) admitOpenAIWSTurnForPricing(
 	if !accountAcquired {
 		if userRelease != nil {
 			userRelease()
+		}
+		if service.OpenAIWSCanWaitForAccount(ctx) {
+			return nil, nil, &service.OpenAITurnAdmissionError{Reason: "account_busy"}
 		}
 		return nil, nil, service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
 	}
@@ -1100,6 +1103,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var lastAdmissionErr error
+	var busyCode, busyMessage string
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	var passthroughFailoverState openAIPassthroughFailoverState
 	upstreamAttempted := false
@@ -1269,7 +1273,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				h.handleStreamingAwareErrorWithCode(c, cls.Status, cls.ErrType, cls.Code, cls.Message, streamStarted, false)
 				return
 			}
-			if lastAdmissionErr != nil && lastFailoverErr == nil {
+			if busyCode != "" && !upstreamAttempted && errors.Is(err, service.ErrNoAvailableAccounts) {
+				h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", busyCode, busyMessage, streamStarted, false)
+			} else if lastAdmissionErr != nil && lastFailoverErr == nil {
 				h.handleTurnAdmissionError(c, lastAdmissionErr, streamStarted)
 			} else if lastFailoverErr != nil {
 				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
@@ -1344,7 +1350,30 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
-		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
+		busyCode = ""
+		var writeSlotError openAISlotErrorWriter
+		if !selection.Acquired && selection.WaitPlan != nil && !upstreamAttempted && !streamStarted && !c.Writer.Written() &&
+			switchCount < maxAccountSwitches && requestPlatform == service.PlatformOpenAI && !imageIntent &&
+			h.gatewayService.CanReselectBusyOpenAIAccount(c.Request.Context(), c, account, forwardModel, body) {
+			plan := *selection.WaitPlan
+			plan.Timeout = min(plan.Timeout, 2*time.Second)
+			selection.WaitPlan = &plan
+			writeSlotError = func(status int, typ, code, message string) {
+				if status == http.StatusTooManyRequests && (code == gatewayQueueFullCode || code == gatewayConcurrencyLimitCode) &&
+					!streamStarted && !c.Writer.Written() && c.Request.Context().Err() == nil {
+					busyCode, busyMessage = code, message
+					return
+				}
+				h.handleStreamingAwareErrorWithCode(c, status, typ, code, message, streamStarted, false)
+			}
+		}
+		accountReleaseFunc, slotResult := h.acquireOpenAIAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog, writeSlotError)
+		if busyCode != "" {
+			failedAccountIDs[account.ID] = struct{}{}
+			switchCount++
+			h.gatewayService.RecordOpenAIAccountSwitch()
+			continue
+		}
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号，全池耗尽由下一轮选号报错；
 			// 否决次数达上限则直接终止，避免排队抢槽后才终检的延迟放大。
@@ -4014,6 +4043,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return
 			}
 			if !fastAcquired {
+				if previousResponseID == "" && switchCount < maxAccountSwitches && !imageIntent &&
+					service.OpenAIWSCanWaitForAccount(ctx) && service.OpenAIWSIngressCanFailover(ctx, c) &&
+					h.gatewayService.CanReselectBusyOpenAIAccount(ctx, c, account, wsForwardModel, wsAttemptMessage) {
+					failedAccountIDs[account.ID] = struct{}{}
+					switchCount++
+					h.gatewayService.RecordOpenAIAccountSwitch()
+					continue
+				}
 				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
 				return
 			}

@@ -53,6 +53,18 @@ func wsContinuity(ctx context.Context) openAIWSContinuity {
 	return p
 }
 
+func OpenAIWSCanWaitForAccount(ctx context.Context) bool {
+	p := wsContinuity(ctx)
+	return p.turn && p.history && p.matches(openAIAgentRecoveryFromContext(ctx))
+}
+
+// Only before the first upstream attempt. A busy slot does not grant
+// permission to move provider state, dispatches or pending tool results.
+func (s *OpenAIGatewayService) CanReselectBusyOpenAIAccount(ctx context.Context, c *gin.Context, account *Account, model string, body []byte) bool {
+	return c.GetHeader(openAIWSTurnStateHeader) == "" && (s.ordinaryCodexOAuth(account, model) || s.continuityRoute(account, model)) &&
+		!s.protectsAgentDispatch(c, body) && openAIWSSSEQuotaReplayable(ctx, body)
+}
+
 func (p openAIWSContinuity) matches(r *openAIAgentRecoveryRequest) bool {
 	first := p.initial
 	return first != nil && r != nil && first.userID == r.userID && first.keyID == r.keyID &&

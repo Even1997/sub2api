@@ -51,6 +51,32 @@ func (d *openAIAgentRecoveryDelivery) localToolReceipt(key string) string {
 	return "local:" + openAIToolHash(d.pending) + openAIToolHash([]string{key, d.tools[key].fingerprint})
 }
 
+// A client may append a new message to a result batch. Every result must
+// still consume exactly one receipt from the immediately preceding delivery.
+func (d *openAIAgentRecoveryDelivery) completeQuotaSubmission(source []byte, proofs map[string]string) bool {
+	if len(proofs) == 0 || len(proofs) != len(d.tools) || len(proofs) != len(d.wsToolReceipts) {
+		return false
+	}
+	seen := make(map[string]bool, len(proofs))
+	for _, item := range parseRawJSONView(source).Get("input").Array() {
+		switch item.Get("type").Str {
+		case "function_call_output", "custom_tool_call_output":
+			key := d.request.toolKey(item.Get("call_id").Str)
+			if seen[key] || !strings.HasPrefix(proofs[key], "local:") || proofs[key] != d.wsToolReceipts[key] || !d.tools[key].complete {
+				return false
+			}
+			seen[key] = true
+		case "", "message":
+			if item.Get("role").Str != "user" || !openAIWSPlainItem([]byte(item.Raw)) || !openAI409ReadableText(item.Get("content")) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(seen) == len(proofs)
+}
+
 func (d *openAIAgentRecoveryDelivery) submittedWSReceipts(source []byte) map[string]string {
 	var used map[string]string
 	for _, item := range parseRawJSONView(source).Get("input").Array() {

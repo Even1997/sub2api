@@ -379,6 +379,7 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 		return openAIAgentRecoveryError("route_changed")
 	}
 	var pairedProofs map[string]string
+	completeResults := false
 	if policy := wsContinuity(ctx); r.continuity && policy.turn && policy.matches(r.request) && r.turnRepair == nil && r.request.toolResult && mode == "ctx_pool" &&
 		r.service.continuityRoute(account, model) {
 		check, err := r.service.checkSubmittedToolResults(ctx, r.request, source, last != nil)
@@ -390,9 +391,16 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 			if err != nil {
 				return err
 			}
-		} else if last != nil && last.wsBatchKey != "" {
-			// Consume ordinary submissions too, before a reconnect can replay them.
-			pairedProofs = last.submittedWSReceipts(source)
+		} else if last != nil && len(last.wsToolReceipts) != 0 {
+			receipts := last.submittedWSReceipts(source)
+			// An unsealed receipt is usable only on the live socket, never
+			// for reconnect. Claim it before the write just like a sealed batch.
+			completeResults = policy.history && r.completedBridge.response != "" &&
+				gjson.GetBytes(source, "previous_response_id").Str == r.completedBridge.response &&
+				last.completeQuotaSubmission(source, receipts) && openAIAgentRecoveryInputDigest(source) == openAIAgentRecoveryInputDigest(payload)
+			if last.wsBatchKey != "" || completeResults {
+				pairedProofs = receipts
+			}
 		}
 	}
 	previous := gjson.GetBytes(source, "previous_response_id").String()
@@ -507,10 +515,7 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 		r.stageLocalHistory(source)
 		// The original claim stays spent. Only the complete batch issued by
 		// this socket may later be reported as text on an explicit refusal.
-		if last != nil && previous != "" && len(pairedProofs) > 0 && len(pairedProofs) == len(last.wsToolReceipts) &&
-			len(last.tools) == len(pairedProofs) && desktopResultOnlyFrame(source) &&
-			len(gjson.GetBytes(source, "input").Array()) == len(pairedProofs) &&
-			r.localHistory.anchor == r.completedBridge && previous == r.completedBridge.response {
+		if completeResults && r.localHistory.anchor == r.completedBridge {
 			r.localHistory.claimedResults = true
 		}
 	}
@@ -1009,6 +1014,25 @@ func openAIWSQuotaHistorySource(source []byte) ([]byte, string) {
 			if status := item.Get("status"); status.Exists() && status.Str != "completed" {
 				return nil, "compaction_incomplete"
 			}
+			if !content.Exists() && !summary.Exists() && i < lastUser && openAIWSExplicitGoal(items[lastUser].Get("content")) {
+				// Only a historical, ciphertext-only checkpoint can be lost.
+				// The current user task must stand on its own.
+				opaque := item.Get("encrypted_content")
+				if opaque.Type != gjson.String || strings.TrimSpace(opaque.Str) == "" {
+					return nil, "compaction_unreadable"
+				}
+				for field := range item.Map() {
+					switch field {
+					case "type", "id", "status", "encrypted_content":
+					default:
+						return nil, "compaction_unreadable"
+					}
+				}
+				data, _ := json.Marshal(map[string]string{"type": "message", "role": "assistant", "content": openAIHistoricalCiphertextOmitted})
+				projected = append(projected, string(data))
+				changed = true
+				continue
+			}
 			if !openAIReadableShadowTextOnly(content) || !openAIReadableShadowTextOnly(summary) ||
 				(!openAI409ReadableText(content) && !openAI409ReadableText(summary)) ||
 				openAIWSModelFailureHasCiphertext(content, 0) || openAIWSModelFailureHasCiphertext(summary, 0) {
@@ -1122,7 +1146,7 @@ func openAIWSQuotaHistory(source []byte) ([]byte, string) {
 	}
 	items, why := openAIWSHistoryItems(source, true)
 	if why != "" {
-		return nil, "history_unreadable"
+		return nil, "history_" + why
 	}
 	clean, err := setOpenAIWSPayloadInputSequence(source, items, true)
 	if err != nil || openAIWSModelFailureHasCiphertext(gjson.ParseBytes(clean), 0) {

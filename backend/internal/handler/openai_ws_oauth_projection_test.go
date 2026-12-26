@@ -33,6 +33,11 @@ func TestOAuthBridgeToolContinuation(t *testing.T) {
 		valid                bool
 	}{
 		{"short", "", result, true},
+		{"external_input", `{"type":"function_call_output","name":"task","output":"external note"},`, result, true},
+		{"alias_foreign", "", strings.Replace(result, "call_pending", "arbitrary_pending", 1), false},
+		{"ambiguous_issuer", "", result, false},
+		{"alias_384", strings.Repeat(user+",", 381), strings.Replace(result, "call_pending", "fc_pending", 1), true},
+		{"duplicate_alias", "", result + "," + strings.Replace(result, "call_pending", "fc_pending", 1), false},
 		{"metadata_487", strings.Repeat(user+",", 484), metadataResult, true},
 		{"metadata_491", strings.Repeat(user+",", 487), metadataResult + "," + user, true},
 		{"full_prefix", "", user + "," + call + "," + metadataResult, true},
@@ -61,6 +66,9 @@ func TestOAuthBridgeToolContinuation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			issued, setting := call, "true"
+			if tc.name == "ambiguous_issuer" {
+				issued += "," + strings.Replace(call, "call_pending", "fc_pending", 1)
+			}
 			custom := tc.name == "custom" || tc.name == "custom_legacy"
 			if custom {
 				issued = `{"type":"custom_tool_call","call_id":"call_pending","name":"editor","input":"edit","status":"completed"}`
@@ -114,6 +122,9 @@ func TestOAuthBridgeToolContinuation(t *testing.T) {
 			}
 			require.Equal(t, "resp_2", gjson.GetBytes(second, "response.id").String(), string(second))
 			require.Len(t, bodies, 2)
+			if tc.name == "external_input" {
+				require.Equal(t, 1, strings.Count(string(bodies[1]), "external note"))
+			}
 			require.NotContains(t, string(bodies[1]), "internal_chat_message_metadata_passthrough")
 			if tc.name == "lite_namespace" {
 				require.Equal(t, "client", gjson.GetBytes(bodies[1], `input.#(type=="additional_tools").tools.0.name`).Str)

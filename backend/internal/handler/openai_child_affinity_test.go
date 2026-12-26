@@ -166,6 +166,42 @@ func (s *childSlotCache) DecrementAccountWaitCount(context.Context, int64) error
 	return nil
 }
 
+type busyPrimarySlots struct{ childSlotCache }
+
+func (s *busyPrimarySlots) AcquireAccountSlot(_ context.Context, id int64, _ int, _ string) (bool, error) {
+	return id == 2, nil
+}
+
+func TestOpenAIChildBusyResponses(t *testing.T) {
+	for _, name := range []string{"queue_full", "timeout", "no_budget"} {
+		t.Run(name, func(t *testing.T) {
+			slots := &busyPrimarySlots{}
+			slots.queued = 1
+			slots.userSeq = []bool{true}
+			if name == "timeout" {
+				slots.queued = 0
+			}
+			upstream := &continuityHTTPUpstream{}
+			accounts := issue715Accounts()
+			accounts[0].Concurrency, accounts[1].Concurrency = 1, 1
+			h := newOpenAIResponsesFailoverTestHandlerWithConcurrency(t, upstream, nil, nil, nil, service.NewConcurrencyService(slots), accounts...)
+			h.cfg.Gateway.Scheduling.FallbackMaxWaiting = 1
+			h.cfg.Gateway.Scheduling.FallbackWaitTimeout = time.Millisecond
+			if name == "no_budget" {
+				h.maxAccountSwitches = 0
+			}
+			reply := httpContinuityRequest(t, h, true, continuityGoal)
+			if name == "no_budget" {
+				require.Equal(t, http.StatusTooManyRequests, reply.Code)
+				require.Empty(t, upstream.ids)
+				return
+			}
+			require.Equal(t, http.StatusOK, reply.Code, reply.Body.String())
+			require.Equal(t, []int64{2}, upstream.ids)
+		})
+	}
+}
+
 func TestOpenAIChildAffinityWSWait(t *testing.T) {
 	for _, tc := range []string{"first", "subsequent", "full", "timeout", "ordinary"} {
 		t.Run(tc, func(t *testing.T) {
