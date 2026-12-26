@@ -17,6 +17,63 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOpenAIWSQuotaReplayable(t *testing.T) {
+	const input = `"input":[{"role":"user","content":"question"}]`
+	for _, raw := range []string{
+		`{"previous_response_id":"resp_old",` + input + "}",
+		`{"conversation":"old",` + input + "}",
+		`{"conversation_id":"old",` + input + "}",
+		`{"messages":[],` + input + "}",
+		`{"input":[{"type":"function_call_output","call_id":"call_1","output":"done"}]}`,
+		`{"input":[{"role":"assistant","content":"text","tool_calls":[{}]},{"role":"user","content":"go"}]}`,
+		`{"input":[{"role":"user","content":"hello","encrypted_content":"opaque"}]}`,
+		`{"input":[{"role":"user","content":[{"type":"input_file","file_id":"private"}]}]}`,
+		`{"input":"text","input":"again"}`,
+	} {
+		require.False(t, openAIWSSSEQuotaReplayable(t.Context(), []byte(raw)), raw)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.False(t, openAIWSSSEQuotaReplayable(ctx, []byte("{"+input+"}")))
+	for _, request := range []*openAIAgentRecoveryRequest{
+		{owner: &openAIAgentRecoveryBinding{}},
+		{previousResponseID: "resp_old"},
+		{conflict: true},
+		{omittedHistory: true},
+	} {
+		bound := context.WithValue(t.Context(), openAIAgentRecoveryContextKey{}, request)
+		require.False(t, openAIWSSSEQuotaReplayable(bound, []byte("{"+input+"}")))
+	}
+}
+
+func TestOpenAIWSQuotaRejected(t *testing.T) {
+	const quota = `"error":{"type":"usage_limit_reached","message":"limit reached"}`
+	const event = `{"type":"error",` + quota
+	for _, frame := range []string{
+		event + "}",
+		event + `,"status":429}`,
+		`{"type":"error","error":{"code":"insufficient_quota","type":"rate_limit_error"}}`,
+	} {
+		require.True(t, openAIWSQuotaRejected([]byte(frame)), frame)
+	}
+	for _, frame := range []string{
+		`{"type":"error","status":429,"error":{"type":"rate_limit_error","message":"usage limit reached"}}`,
+		`{"type":"error","error":{"type":"usage_limit_reached","code":"websocket_connection_limit_reached"}}`,
+		`{"type":"response.failed",` + quota + "}",
+		event + `,"status":503}`,
+		event + `,"status_code":429,"status":500}`,
+		event + `,"error":{"type":"usage_limit_reached"}}`,
+		event + `,"response":{"id":"resp_already_started"}}`,
+		event + `,"response_id":"resp_already_started"}`,
+		event + `,"output":[{"type":"function_call"}]}`,
+		event + `,"delta":"partial"}`,
+		event + `,"usage":{"output_tokens":4}}`,
+		event + "}{\"type\":\"response.completed\"}",
+	} {
+		require.False(t, openAIWSQuotaRejected([]byte(frame)), frame)
+	}
+}
+
 type openAIWSRateLimitSignalRepo struct {
 	stubOpenAIAccountRepo
 	rateLimitCalls []time.Time

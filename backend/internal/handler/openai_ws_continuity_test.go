@@ -21,6 +21,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -44,10 +45,11 @@ var continuityModeration = sync.OnceValue(func() *service.ContentModerationServi
 
 type continuitySocket struct {
 	*openAIWSPassthroughHandlerHarness
-	mu       sync.Mutex
-	frames   []string
-	accounts *readableWSAccounts
-	refusals int
+	mu           sync.Mutex
+	frames       []string
+	accounts     *readableWSAccounts
+	refusals     int
+	backupWrites int
 }
 
 func newContinuitySocket(t *testing.T, client *redis.Client, policy string, respond func(int) []string) *continuitySocket {
@@ -60,6 +62,7 @@ type continuityChecks struct {
 	reconnectKey             string
 	desktop                  bool
 	rejectFirstAccount       bool
+	backup                   bool
 	enforceDispatch          bool
 	metadata, window         string
 	limit                    int
@@ -92,6 +95,9 @@ func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy st
 			}
 			socket.mu.Lock()
 			socket.frames = append(socket.frames, string(frame))
+			if req.Header.Get("Authorization") == "Bearer backup" {
+				socket.backupWrites++
+			}
 			n := len(socket.frames)
 			socket.mu.Unlock()
 			events := respond(n)
@@ -170,7 +176,7 @@ func newContinuitySocketWithChecks(t *testing.T, client *redis.Client, policy st
 			cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = 15
 			cfg.Gateway.MaxAccountSwitches = 2
 			socket.accounts = &readableWSAccounts{issue600SwitchRepo: &issue600SwitchRepo{&openAIWSFailoverHandlerAccountRepoStub{accounts: []service.Account{*a}}}}
-			if checks.rejectFirstAccount {
+			if checks.rejectFirstAccount || checks.backup {
 				backup := *a
 				backup.ID, backup.Priority = a.ID+1, a.Priority+10
 				backup.Credentials = map[string]any{"access_token": "backup", "plan_type": "plus"}
@@ -1289,6 +1295,7 @@ func TestOpenAIWSContinuityUpstreamFailure(t *testing.T) {
 		events []string
 	}{
 		{"partial_disconnect", []string{delta, ""}},
+		{"claimed_quota", []string{continuityQuota, ""}},
 		{"terminal_failure", []string{`{"type":"response.failed","response":{"id":"resp_bad","status":"failed","error":{"code":"invalid_input"}}}`}},
 		{"rate_limit", []string{`{"type":"error","status":429,"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit exceeded"}}`, ""}},
 		{"bad_request", []string{`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"unsupported_parameter","message":"Unsupported parameter: 'parallel_tool_calls'."}}`, ""}},
@@ -1297,12 +1304,12 @@ func TestOpenAIWSContinuityUpstreamFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client := clients()
 			require.NoError(t, client.FlushDB(t.Context()).Err())
-			socket := newContinuitySocket(t, client, continuityBoth, func(n int) []string {
+			socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
 				if n == 1 {
 					return []string{continuityCompleted(n, continuityCall)}
 				}
 				return tc.events
-			})
+			}, continuityChecks{backup: tc.name == "claimed_quota"})
 			require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "A", goal)))
 			issue715WSSend(t, socket.clientConn, continuityFrame(continuityOutput, "resp_continuity_1", "B", goal))
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
@@ -1405,6 +1412,105 @@ func TestDesktopTransportUnauthorizedBeforeWrite(t *testing.T) {
 	require.Equal(t, 1, socket.refusals)
 }
 
+const continuityQuota = `{"type":"error","error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":666}}`
+
+func TestOpenAIWSContinuityQuota(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, turn := range []int{1, 8} {
+		t.Run(fmt.Sprint(turn), func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
+				if n == turn {
+					return []string{continuityQuota}
+				}
+				return []string{continuityCompleted(n, continuityAnswer)}
+			}, continuityChecks{backup: true, desktop: true, enforceDispatch: true})
+			prev := ""
+			for n := 1; n <= turn; n++ {
+				body := continuityFrame(fmt.Sprintf(`{"role":"user","content":"question-%d"}`, n), prev, "A", "")
+				require.Equal(t, "completed", socket.send(t, body))
+				prev = fmt.Sprintf("resp_continuity_%d", n)
+			}
+			frames := socket.received()
+			require.Len(t, frames, turn+1)
+			last := gjson.Parse(frames[turn])
+			require.False(t, last.Get("previous_response_id").Exists())
+			require.Equal(t, int64(turn*2-1), last.Get("input.#").Int())
+			for i := 0; i < turn; i++ {
+				require.Equal(t, fmt.Sprintf("question-%d", i+1), last.Get(fmt.Sprintf("input.%d.content", 2*i)).Str)
+				if i > 0 {
+					require.Equal(t, "previous answer", last.Get(fmt.Sprintf("input.%d.content", 2*i-1)).Str)
+				}
+			}
+			require.Equal(t, "lookup", last.Get("tools.0.name").Str)
+			// The very next delta must bind to the replacement's response.
+			newID := fmt.Sprintf("resp_continuity_%d", turn+1)
+			require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, newID, "A", "")))
+			frames = socket.received()
+			require.Len(t, frames, turn+2)
+			followup := gjson.Parse(frames[turn+1])
+			if previous := followup.Get("previous_response_id"); previous.Exists() {
+				require.Equal(t, newID, previous.Str)
+			} else {
+				// A strict non-input change can also require a full create.
+				require.Equal(t, int64(turn*2+1), followup.Get("input.#").Int(), followup.Get("input").Raw)
+				require.Equal(t, "question-1", followup.Get("input.0.content").Str)
+				require.Equal(t, "Check the project status: task 472", followup.Get(fmt.Sprintf("input.%d.content", 2*turn)).Str)
+			}
+			socket.mu.Lock()
+			defer socket.mu.Unlock()
+			require.Equal(t, 2, socket.backupWrites)
+		})
+	}
+}
+
+func TestOpenAIWSContinuityQuotaFences(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, tc := range []struct {
+		name, previous, window, policy string
+		events                         []string
+	}{
+		{"no_anchor", "", "A", continuityBoth, []string{continuityQuota}},
+		{"window_changed", "resp_continuity_1", "B", continuityBoth, []string{continuityQuota}},
+		{"history_off", "resp_continuity_1", "A", `{"turn_recovery":true}`, []string{continuityQuota}},
+		{"generic", "resp_continuity_1", "A", continuityBoth, []string{`{"type":"error","status":429,"error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}`}},
+		{"partial", "resp_continuity_1", "A", continuityBoth, []string{`{"type":"response.output_text.delta","delta":"partial"}`, continuityQuota}},
+		{"disconnect", "resp_continuity_1", "A", continuityBoth, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			socket := newContinuitySocketWithChecks(t, client, tc.policy, func(n int) []string {
+				if n == 1 {
+					return []string{continuityCompleted(n, continuityAnswer)}
+				}
+				return tc.events
+			}, continuityChecks{backup: true, desktop: true, enforceDispatch: true})
+			require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "", "A", "")))
+			issue715WSSend(t, socket.clientConn, continuityFrame(`{"role":"user","content":"next"}`, tc.previous, tc.window, ""))
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			if tc.name == "partial" {
+				_, data, err := socket.clientConn.Read(ctx)
+				require.NoError(t, err)
+				require.Equal(t, "partial", gjson.GetBytes(data, "delta").Str)
+			}
+			_, data, err := socket.clientConn.Read(ctx)
+			require.NoError(t, ctx.Err())
+			if err == nil {
+				require.Equal(t, "error", gjson.GetBytes(data, "type").Str)
+			} else {
+				require.Positive(t, int(coderws.CloseStatus(err)))
+			}
+			socket.mu.Lock()
+			defer socket.mu.Unlock()
+			require.Equal(t, 0, socket.backupWrites)
+			require.LessOrEqual(t, len(socket.frames), 2)
+		})
+	}
+}
+
 func TestDesktopTransportSSEUnauthorizedBeforeWrite(t *testing.T) {
 	var mu sync.Mutex
 	var refused, writes int
@@ -1442,17 +1548,7 @@ func TestDesktopTransportSSEUnauthorizedBeforeWrite(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	accounts := issue715Accounts()
-	for i := range accounts {
-		accounts[i].Concurrency = 1
-		accounts[i].Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": "ctx_pool", "openai_oauth_responses_websockets_v2_enabled": true, "openai_oauth_ws_sse_acceleration": true, "codex_fingerprint_mode": "off"}
-	}
-	httpOut := &continuityHTTPUpstream{}
-	h, _ := newHTTPContinuity(t, issue805Redis(t)(), httpOut, httpContinuityPolicy, accounts...)
-	ws := &h.cfg.Gateway.OpenAIWS
-	ws.Enabled, ws.OAuthEnabled, ws.ResponsesWebsocketsV2 = true, true, true
-	h.gatewayService.UseDesktopWSForTest()
-	h.gatewayService.UseLoopbackWSPoolForTest(uint16(server.Listener.Addr().(*net.TCPAddr).Port))
+	h, httpOut := newDesktopSSEQuotaHarness(t, server, issue805Redis(t)(), 2)
 	rec := httpContinuityRequest(t, h, true, continuityGoal)
 	require.Equal(t, 200, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), "response.completed")
@@ -1462,4 +1558,104 @@ func TestDesktopTransportSSEUnauthorizedBeforeWrite(t *testing.T) {
 	defer mu.Unlock()
 	require.Equal(t, 1, refused)
 	require.Equal(t, 1, writes)
+}
+
+func newDesktopSSEQuotaHarness(t *testing.T, server *httptest.Server, client *redis.Client, count int) (*OpenAIGatewayHandler, *continuityHTTPUpstream) {
+	t.Helper()
+	accounts := issue715Accounts()
+	for i := range accounts {
+		accounts[i].Concurrency = 1
+		accounts[i].Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": "ctx_pool", "openai_oauth_responses_websockets_v2_enabled": true, "openai_oauth_ws_sse_acceleration": true, "codex_fingerprint_mode": "off"}
+	}
+	httpOut := &continuityHTTPUpstream{}
+	h, _ := newHTTPContinuity(t, client, httpOut, httpContinuityPolicy, accounts[:count]...)
+	h.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+	ws := &h.cfg.Gateway.OpenAIWS
+	ws.Enabled, ws.OAuthEnabled, ws.ResponsesWebsocketsV2 = true, true, true
+	h.gatewayService.UseDesktopWSForTest()
+	h.gatewayService.UseLoopbackWSPoolForTest(uint16(server.Listener.Addr().(*net.TCPAddr).Port))
+	return h, httpOut
+}
+
+func TestDesktopTransportSSEQuota(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, tc := range []struct {
+		name     string
+		events   []string
+		accounts int
+		recover  bool
+	}{
+		{"quota", []string{continuityQuota}, 2, true},
+		{"unversioned", []string{continuityQuota}, 2, true},
+		{"text_history", []string{continuityQuota}, 2, true},
+		{"turn_state", []string{continuityQuota}, 2, false},
+		{"ambiguous_batch", []string{continuityQuota + continuityCompleted(1, continuityAnswer)}, 2, false},
+		{"exhausted", []string{continuityQuota}, 1, false},
+		{"generic", []string{`{"type":"error","error":{"type":"rate_limit_exceeded","message":"Too many requests"}}`}, 2, false},
+		{"started", []string{`{"type":"response.created","response":{"id":"resp_created"}}`, continuityQuota}, 2, false},
+		{"output", []string{`{"type":"response.output_text.delta","delta":"started"}`, continuityQuota}, 2, false},
+		{"unknown", []string{`{"unknown":true}`, continuityQuota}, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			var mu sync.Mutex
+			var attempts []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				conn, err := coderws.Accept(w, req, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.CloseNow()
+				_, frame, err := conn.Read(req.Context())
+				if err != nil || gjson.GetBytes(frame, "type").Str != "response.create" {
+					t.Errorf("request: %v", err)
+					return
+				}
+				account := req.Header.Get("Authorization")
+				mu.Lock()
+				attempts = append(attempts, account)
+				mu.Unlock()
+				events := tc.events
+				if account == "Bearer fixture-token-two" {
+					events = []string{continuityCompleted(2, continuityAnswer)}
+				}
+				for _, event := range events {
+					if conn.Write(req.Context(), coderws.MessageText, []byte(event)) != nil {
+						return
+					}
+				}
+			}))
+			defer server.Close()
+			h, httpOut := newDesktopSSEQuotaHarness(t, server, client, tc.accounts)
+			input := continuityGoal
+			if tc.name == "text_history" {
+				input += "," + continuityAnswer + "," + continuityGoal
+			}
+			rec := httpContinuityRequest(t, h, true, input, func(c *gin.Context) {
+				switch tc.name {
+				case "unversioned":
+					c.Request.URL.Path = "/responses"
+				case "turn_state":
+					c.Request.Header.Set("x-codex-turn-state", "bound-to-account")
+				}
+			})
+			require.Empty(t, httpOut.bodies)
+			want := []string{"Bearer fixture-token-one"}
+			if tc.recover {
+				want = append(want, "Bearer fixture-token-two")
+				require.Equal(t, 200, rec.Code, rec.Body.String())
+				require.Equal(t, 1, strings.Count(rec.Body.String(), `"type":"response.completed"`), rec.Body.String())
+				require.NotContains(t, rec.Body.String(), "usage_limit_reached")
+				require.NotContains(t, rec.Body.String(), `"type":"error"`)
+			} else {
+				require.NotContains(t, rec.Body.String(), "response.completed")
+				require.NotEmpty(t, rec.Body.String())
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, want, attempts)
+		})
+	}
 }

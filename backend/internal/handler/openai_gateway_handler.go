@@ -4561,10 +4561,20 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				reqLog.Info("openai.websocket_ingress_closed", zap.Int64("account_id", account.ID))
 				return
 			}
-			if raw, currentModel, turn, unsent := service.OpenAIWSUnsentTurnPayload(err); unsent && requestPlatform == service.PlatformOpenAI {
-				// This is an explicitly unsent CURRENT frame returned by the
-				// transport, never the connection's warmup or a failed generation.
+			if raw, currentModel, turn, quota, ok := service.OpenAIWSContinuationPayload(err); ok && requestPlatform == service.PlatformOpenAI {
+				// The transport proved the current frame was unsent or explicitly
+				// refused before generation. Never substitute the connection's warmup.
 				releaseTurnSlots()
+				if quota != nil {
+					if quota.ShouldReportAccountScheduleFailure() {
+						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, wsForwardModel, false, nil), false, nil, quota)
+					}
+					if switchCount >= maxAccountSwitches || h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, quota.StatusCode, switchCount+1, &oauth429FailoverState) {
+						closeOpenAIWSFailoverExhausted(c, wsConn, quota)
+						return
+					}
+					lastFailoverErr = quota
+				}
 				if switchCount >= maxAccountSwitches || !service.OpenAIWSIngressCanFailover(ctx, c) {
 					if h.handleOpenAIWSAgentRecoveryError(ctx, wsConn, err, c) {
 						return
@@ -4672,7 +4682,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if !ensureUserSlotHeld() {
 					return
 				}
-				reqLog.Info("openai.websocket_readable_continuation", zap.Bool("context_loss", true), zap.Int("switch_count", switchCount))
+				reqLog.Info("openai.websocket_readable_continuation", zap.Bool("context_loss", quota == nil), zap.Bool("quota_rejected_before_output", quota != nil), zap.Int("turn", turn), zap.Int("switch_count", switchCount))
 				break
 			}
 			if h.handleOpenAIWSAgentRecoveryError(ctx, wsConn, err, c) {

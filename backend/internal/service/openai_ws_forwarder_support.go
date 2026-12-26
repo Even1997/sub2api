@@ -836,6 +836,33 @@ func (s *OpenAIGatewayService) newOpenAIWSRateLimitFailoverError(account *Accoun
 	)
 }
 
+// An explicit account rejection is stronger evidence than a 429 inferred from
+// text. A response, output or accounting data on the same frame invalidates it.
+func openAIWSQuotaRejected(message []byte) bool {
+	if !openAIEncryptedJSONUnambiguous(message) || !hasOpenAIAccountQuotaCode(message) ||
+		openAIWSFailureEventStatus(message) != http.StatusTooManyRequests {
+		return false
+	}
+	event := gjson.ParseBytes(message)
+	if event.Get("type").Str != "error" || !event.Get("error").IsObject() {
+		return false
+	}
+	for _, obj := range []gjson.Result{event, event.Get("error")} {
+		for _, key := range []string{"status", "status_code"} {
+			if v := obj.Get(key); v.Exists() && v.String() != "429" {
+				return false
+			}
+		}
+		for _, key := range []string{"response", "response_id", "output", "delta", "item", "usage"} {
+			if obj.Get(key).Exists() {
+				return false
+			}
+		}
+	}
+	code := event.Get("error.code")
+	return !code.Exists() || code.Type == gjson.Null || codexQuotaOverdraftQuotaCode(code.Str)
+}
+
 func classifyOpenAIWSErrorEventFromRaw(codeRaw, errTypeRaw, msgRaw string) (string, bool) {
 	code := strings.ToLower(strings.TrimSpace(codeRaw))
 	errType := strings.ToLower(strings.TrimSpace(errTypeRaw))

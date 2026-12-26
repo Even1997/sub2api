@@ -1250,6 +1250,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				if capacityFailover.Reason == "oauth_ws_401" && !openAIMediaInitialInputCanReplay(ctx, inbound) {
 					capacityFailover.NextAccountAction = NextAccountStop
 				}
+				if capacityFailover.Reason == openAIWSSSEQuotaRejectedReason {
+					if !openAIWSSSEQuotaReplayable(ctx, inbound) {
+						capacityFailover.NextAccountAction = NextAccountStop
+					} else if capacityFailover.ShouldRetryNextAccount() {
+						logOpenAIWSModeInfo("quota_rejected_before_output transport=sse account_id=%d", account.ID)
+					}
+				}
 				return nil, capacityFailover
 			}
 			if IsOpenAITurnAdmissionError(wsErr) {

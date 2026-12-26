@@ -2062,6 +2062,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			return nil, openAIWSAgentRecoveryClose(err)
 		}
+		firstWrite := latencyGenerationStartedTurn != turn
 		latencyGenerationStartedTurn = turn
 		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(outboundPayload), s.openAIWSWriteTimeout()); err != nil {
 			if repair {
@@ -2135,7 +2136,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				forwardResult.turnTiming = turnEvents.Finish(turnStart, forwardResult.Duration, account.ID, int64Value(opsUpstreamProxyID(account)), "ctx_pool", timingTerminal(forwardResult.UpstreamTerminalEvent))
 			}
 		}()
-		for {
+		for firstFrame := true; ; firstFrame = false {
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
 			if readErr != nil {
 				lease.MarkBroken()
@@ -2318,7 +2319,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					agentRecovery != nil && agentRecovery.continuity
 				if !wroteDownstream && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
 					lease.MarkBroken()
-					return nil, s.newOpenAIWSRateLimitFailoverError(account, lease.HandshakeHeaders(), upstreamMessage, errMsgRaw)
+					failure := s.newOpenAIWSRateLimitFailoverError(account, lease.HandshakeHeaders(), upstreamMessage, errMsgRaw)
+					if turnPilot && firstWrite && firstFrame && !repair && !clientDisconnected && turnStoreDisabled &&
+						turnState == "" && wsHeaders.Get(openAIWSTurnStateHeader) == "" && responseID == "" && !mediaStreamHasUsage(&usage) && imageCounter.Count() == 0 &&
+						fallbackReason == "upstream_rate_limited" && openAIWSQuotaRejected(upstreamMessage) &&
+						turnPreviousResponseID == gjson.GetBytes(clientPayload, "previous_response_id").Str &&
+						OpenAIWSIngressCanFailover(ctx, c) {
+						return nil, agentRecovery.quotaRejectedTurn(ctx, clientPayload, originalModel, turn, failure)
+					}
+					return nil, failure
 				}
 			}
 			isTokenEvent := isOpenAIWSTokenEvent(eventType)

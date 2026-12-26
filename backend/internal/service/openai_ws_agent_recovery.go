@@ -510,7 +510,8 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 		(r.service.settingService != nil && r.service.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx)) {
 		// In automatic continuation mode, even a plaintext initial generation
 		// becomes non-replayable as it crosses the physical write boundary.
-		// Only a separately proven unsent NEXT frame can change accounts.
+		// A confirmed quota refusal has its own current-turn evidence. It
+		// must never unblock generic retries of the initial frame.
 		r.preventReplay()
 	}
 	return nil
@@ -761,6 +762,96 @@ type openAIWSRestoredUnsentError struct{ *openAIWSUnsentTurnError }
 func (e *openAIWSRestoredUnsentError) Unwrap() error { return e.openAIWSUnsentTurnError }
 func (e *openAIWSRestoredUnsentError) RecoveredWSContext(ctx context.Context) context.Context {
 	return WithRecoveredContextPrivacy(ctx)
+}
+
+// Sent, but explicitly refused. Do not unwrap as a generic failover: its
+// fallback payload is the socket's first frame, not necessarily this turn.
+type openAIWSQuotaRejectedTurn struct {
+	body    []byte
+	model   string
+	turn    int
+	failure *UpstreamFailoverError
+}
+
+func (e *openAIWSQuotaRejectedTurn) Error() string {
+	return "websocket current turn rejected: account quota exhausted"
+}
+func (e *openAIWSQuotaRejectedTurn) RecoveredWSContext(ctx context.Context) context.Context {
+	return WithRecoveredContextPrivacy(ctx)
+}
+
+// Only the two transport proofs below may enter the handler's full current-
+// frame admission path. Keep their budgets and send status distinct.
+func OpenAIWSContinuationPayload(err error) ([]byte, string, int, *UpstreamFailoverError, bool) {
+	var rejected *openAIWSQuotaRejectedTurn
+	if errors.As(err, &rejected) {
+		return rejected.body, rejected.model, rejected.turn, rejected.failure, true
+	}
+	body, model, turn, ok := OpenAIWSUnsentTurnPayload(err)
+	return body, model, turn, nil, ok
+}
+
+func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []byte, model string, turn int, failure *UpstreamFailoverError) error {
+	if !failure.ShouldRetryNextAccount() || failure.RetryableOnSameAccount || !failure.IsAccountQuotaExhausted() ||
+		!openAIWSContinuityFrame(source) || isControlledExperiment(ctx) || codexWSAnchorFromContext(ctx) != nil {
+		return failure
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	req, h := r.request, &r.localHistory
+	if !r.continuity || r.finish == nil || req == nil || req.delivery == nil || req.lookupErr != nil || req.conflict ||
+		req.preservesHistory() || req.toolResult || req.owner != nil || len(req.items) != 0 || req.historyRepair != nil ||
+		req.httpRepair != nil || req.shadowObservation != nil || len(h.pending) == 0 || !h.reconnect ||
+		!r.service.continuityStillAllowed(ctx, req, false) {
+		return failure
+	}
+	// stageLocalHistory built pending before the write, from the exact same
+	// principal, model, session and prior completed response. A bare delta
+	// without that proof must not start a new conversation on another account.
+	pointer := gjson.GetBytes(source, "previous_response_id")
+	if turn == 1 {
+		if pointer.Exists() {
+			return failure
+		}
+	} else if pointer.Str == "" || pointer.Str != h.anchor.response || h.anchor.account != req.delivery.binding.accountID ||
+		h.anchor.config != req.delivery.binding.config || len(h.committed) == 0 || len(h.pending) <= len(h.committed) ||
+		!r.service.continuityStillAllowed(ctx, req, true) {
+		return failure
+	}
+	body, ok, err := buildOpenAIWSCurrentTurnRetryPayload(source, h.pending, true, model)
+	if err != nil || !ok {
+		return failure
+	}
+	if !gjson.GetBytes(body, "tools").Exists() && len(h.tools) != 0 {
+		body, err = sjson.SetRawBytes(body, "tools", h.tools)
+	}
+	if err != nil || len(body) > openAIWSLocalHistoryLimit || !openAIWSQuotaText(source) ||
+		!openAIWSQuotaText(body) || !openAI409HasReadableIntent(body) || ctx.Err() != nil {
+		return failure
+	}
+	return &openAIWSQuotaRejectedTurn{body: body, model: model, turn: turn, failure: failure}
+}
+
+func openAIWSQuotaText(payload []byte) bool {
+	root := gjson.ParseBytes(payload)
+	if root.Get("messages").Exists() || root.Get("conversation_id").Exists() || root.Get("conversation").Exists() ||
+		root.Get("prompt").Exists() || openAIWSModelFailureHasCiphertext(root, 0) {
+		return false
+	}
+	input := root.Get("input")
+	if input.Type == gjson.String {
+		return strings.TrimSpace(input.Str) != ""
+	}
+	if !input.IsArray() || input.Get("#").Int() == 0 {
+		return false
+	}
+	for _, item := range input.Array() {
+		if kind := item.Get("type").String(); (kind != "" && kind != "message") || !openAIWSPlainItem([]byte(item.Raw)) ||
+			!item.Get("content").Exists() || item.Get("tool_calls").Exists() || item.Get("function_call").Exists() {
+			return false
+		}
+	}
+	return true
 }
 
 func openAIWSPlainItems(body []byte) ([]json.RawMessage, bool) {

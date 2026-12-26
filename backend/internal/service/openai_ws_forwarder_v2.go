@@ -784,7 +784,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	var pendingJSONDocuments [][]byte
 
 readLoop:
-	for {
+	for firstFrame := true; ; firstFrame = false {
 		markClientRequestCanceled()
 		var message []byte
 		var readErr error
@@ -1061,6 +1061,20 @@ readLoop:
 			}
 			// error 事件后连接不再可复用，避免回池后污染下一请求。
 			lease.MarkBroken()
+			if accelerateHTTPSSE && firstFrame && len(pendingJSONDocuments) == 0 && attempt == 1 &&
+				fallbackReason == "upstream_rate_limited" && openAIWSQuotaRejected(message) &&
+				!wroteDownstream && !clientDisconnected && c != nil && c.Writer != nil && !c.Writer.Written() && c.Request != nil && c.Request.Context().Err() == nil &&
+				anchor == nil && previousResponseID == "" && turnState == "" && handshakeTurnState == "" && wsHeaders.Get(openAIWSTurnStateHeader) == "" &&
+				responseID == "" && len(bufferedStreamEvents) == 0 && imageCounter.Count() == 0 && !mediaStreamHasUsage(usage) &&
+				openAIWSSSEQuotaReplayable(ctx, payloadAsJSONBytes(reqBody)) {
+				// Hand the rejection to the account scheduler. Never retry the
+				// same WS or downgrade to HTTP after writing response.create.
+				failure := s.newOpenAIWSRateLimitFailoverError(account, openAIWSSemantic429Headers(account, mappedModel, lease.HandshakeHeaders()), message, errMsg)
+				if failure.IsAccountQuotaExhausted() && !failure.RetryableOnSameAccount {
+					failure.Reason = openAIWSSSEQuotaRejectedReason
+					return nil, failure
+				}
+			}
 			if !wroteDownstream && isOpenAIRequestScopedCapacityShed(errCodeRaw, message) {
 				failover := s.openAIUpstreamFailoverError(http.StatusServiceUnavailable, lease.HandshakeHeaders(), message, errMsg, false)
 				return nil, failover

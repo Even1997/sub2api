@@ -12,6 +12,7 @@ import (
 )
 
 const openAIOAuthWSSSEAccelerationReason = "oauth_http_sse_acceleration"
+const openAIWSSSEQuotaRejectedReason = "oauth_ws_quota_rejected"
 
 const openAINamespaceSearchHTTPReason = "oauth_namespace_search_history_requires_http"
 
@@ -60,6 +61,16 @@ func (s *OpenAIGatewayService) resolveOpenAIHTTPWSSSEDecision(
 		return decision
 	}
 	return resolveOpenAIWSDecisionByClientTransport(decision, clientTransport)
+}
+
+// A self-contained text conversation can include earlier assistant turns.
+// Check both the original request and the account projection, since conversion
+// may strip a provider reference or an unsupported history item.
+func openAIWSSSEQuotaReplayable(ctx context.Context, body []byte) bool {
+	return ctx != nil && ctx.Err() == nil && !isControlledExperiment(ctx) && codexWSAnchorFromContext(ctx) == nil &&
+		!openAIAgentRecoveryBound(ctx) && !OpenAIAgentRecoveryNoReplay(ctx) && OpenAIWSAgentRecoveryCanRetry(ctx) &&
+		len(body) <= openAIWSLocalHistoryLimit && openAIEncryptedJSONUnambiguous(body) && !openAI409HasProviderState(body) &&
+		openAIWSQuotaText(body) && openAI409HasReadableIntent(body)
 }
 
 // A failed handshake precedes response.create and can safely fall back to HTTP.
