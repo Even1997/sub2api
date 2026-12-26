@@ -1625,6 +1625,8 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 		{"unversioned", []string{continuityQuota}, 2, true},
 		{"text_history", []string{continuityQuota}, 2, true},
 		{"completed_history", []string{continuityQuota}, 2, true},
+		{"completed_search_history", []string{continuityQuota}, 2, true},
+		{"incomplete_search", []string{continuityQuota}, 2, false},
 		{"history_off", []string{continuityQuota}, 2, false},
 		{"turn_state", []string{continuityQuota}, 2, false},
 		{"ambiguous_batch", []string{continuityQuota + continuityCompleted(1, continuityAnswer)}, 2, false},
@@ -1675,6 +1677,16 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 				input = strings.Join([]string{continuityGoal, continuityPriorReasoning, continuityCall, continuityOutput, continuityAnswer, continuityGoal}, ",")
 				h.cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = tc.name != "history_off"
 			}
+			if tc.name == "completed_search_history" || tc.name == "incomplete_search" {
+				const search = `{"type":"tool_search_call","call_id":"call_search","execution":"client","status":"completed","arguments":{"query":"find project tools"}}`
+				const found = `{"type":"tool_search_output","call_id":"call_search","execution":"client","status":"completed","tools":[{"type":"function","name":"fixture_search_hit"}]}`
+				const web = `{"type":"web_search_call","status":"completed","id":"ws_fixture","action":{"type":"search","query":"release date"}}`
+				const summary = `{"type":"compaction","summary":"prior project progress","encrypted_content":"opaque-prior-only"}`
+				input = strings.Join([]string{summary, continuityGoal, continuityPriorReasoning, web, search, found, continuityCall, continuityOutput, continuityAnswer, continuityGoal}, ",")
+				if tc.name == "incomplete_search" {
+					input = strings.Replace(input, search, strings.Replace(search, "completed", "in_progress", 1), 1)
+				}
+			}
 			rec := httpContinuityRequest(t, h, true, input, func(c *gin.Context) {
 				switch tc.name {
 				case "unversioned":
@@ -1683,15 +1695,25 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					c.Request.Header.Set("x-codex-turn-state", "bound-to-account")
 				}
 			})
-			if tc.name == "completed_history" {
+			recoveredHistory := tc.name == "completed_history" || tc.name == "completed_search_history"
+			if recoveredHistory {
 				require.Equal(t, []int64{2}, httpOut.ids, rec.Body.String())
 				assertQuotaHistory(t, httpOut.bodies[0])
+				if tc.name == "completed_search_history" {
+					raw := httpOut.bodies[0]
+					for _, s := range []string{"prior project progress", "fixture_search_hit", "find project tools", "release date"} {
+						require.Equal(t, 1, strings.Count(raw, s), s)
+					}
+					require.NotContains(t, gjson.Get(raw, "tools").Raw, "fixture_search_hit")
+					require.NotContains(t, raw, "call_search")
+					require.NotContains(t, raw, "ws_fixture")
+				}
 			} else {
 				require.Empty(t, httpOut.bodies)
 			}
 			want := []string{"Bearer fixture-token-one"}
 			if tc.recover {
-				if tc.name != "completed_history" {
+				if !recoveredHistory {
 					want = append(want, "Bearer fixture-token-two")
 				}
 				require.Equal(t, 200, rec.Code, rec.Body.String())

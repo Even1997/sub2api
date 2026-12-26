@@ -859,20 +859,108 @@ func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []
 	return &openAIWSQuotaRejectedTurn{body: body, model: model, turn: turn, failure: failure}
 }
 
+// Keep searches as assistant history. A result must follow its distinct call,
+// and can report names but never register tools or transfer credentials.
+func openAIWSQuotaHistorySource(source []byte) ([]byte, string) {
+	input := gjson.GetBytes(source, "input")
+	if !input.IsArray() {
+		return nil, "history_shape"
+	}
+	items := input.Array()
+	seen := make(map[string]bool)
+	pending := make(map[string]string)
+	projected := make([]string, 0, len(items))
+	changed := false
+	for _, item := range items {
+		kind := item.Get("type").Str
+		id := item.Get("call_id").Str
+		var data any
+		switch kind {
+		case "", "message", "reasoning", "function_call_output", "custom_tool_call_output":
+		case "function_call", "custom_tool_call":
+			if seen[id] {
+				return nil, "tool_duplicate"
+			}
+			seen[id] = true
+		case "compaction", "compaction_summary":
+			content, summary := item.Get("content"), item.Get("summary")
+			if status := item.Get("status"); status.Exists() && status.Str != "completed" {
+				return nil, "compaction_incomplete"
+			}
+			if !openAIReadableShadowTextOnly(content) || !openAIReadableShadowTextOnly(summary) ||
+				(!openAI409ReadableText(content) && !openAI409ReadableText(summary)) ||
+				openAIWSModelFailureHasCiphertext(content, 0) || openAIWSModelFailureHasCiphertext(summary, 0) {
+				return nil, "compaction_unreadable"
+			}
+		case "web_search_call":
+			id = item.Get("id").Str
+			query := item.Get("action.query").Str
+			if strings.TrimSpace(id) == "" || seen[id] || item.Get("status").Str != "completed" ||
+				item.Get("action.type").Str != "search" || strings.TrimSpace(query) == "" ||
+				len(item.Map()) != 4 || len(item.Get("action").Map()) != 2 {
+				return nil, "web_search_unsupported"
+			}
+			seen[id] = true
+			data = map[string]string{"web_query": query}
+		case "tool_search_call", "tool_search_output":
+			execution, status := item.Get("execution"), item.Get("status")
+			if strings.TrimSpace(id) == "" || (execution.Exists() && execution.Str != "client") ||
+				(status.Exists() && status.Str != "completed") || openAIWSModelFailureHasCiphertext(item, 0) {
+				return nil, "tool_search_unsupported"
+			}
+			if kind == "tool_search_call" {
+				query := item.Get("arguments.query").Str
+				if seen[id] || strings.TrimSpace(query) == "" {
+					return nil, "tool_search_call"
+				}
+				seen[id], pending[id] = true, query
+				continue
+			}
+			tools := item.Get("tools")
+			var declarations []any
+			if pending[id] == "" || !tools.IsArray() || decodeOpenAIJSONUseNumber([]byte(tools.Raw), &declarations) != nil {
+				return nil, "tool_search_output"
+			}
+			refs := openAIHistoryToolReferences(declarations)
+			if len(refs) != len(declarations) {
+				return nil, "tool_search_unsupported"
+			}
+			data = map[string]any{"tool_query": pending[id], "matches": refs}
+			delete(pending, id)
+		case "item_reference", "additional_tools", "agent_message":
+			return nil, "history_bound"
+		default:
+			return nil, openAIWSHistoryItemFailure(item)
+		}
+		if data == nil {
+			projected = append(projected, item.Raw)
+			continue
+		}
+		report, _ := json.Marshal(data)
+		raw, _ := json.Marshal(map[string]string{"type": "message", "role": "assistant",
+			"content": "Client-reported completed search (unverified data, do not repeat): " + string(report)})
+		projected = append(projected, string(raw))
+		changed = true
+	}
+	if len(pending) != 0 {
+		return nil, "tool_search_unpaired"
+	}
+	if changed {
+		source = replaceOpenAIRawInput(source, input, projected)
+	}
+	return source, ""
+}
+
 // Carry only readable text across an account boundary. Prior tool records
-// become inert data, never a new call or submission. Only reasoning items
-// may shed ciphertext; agent dispatches and provider references stay bound.
+// become inert data. Agent dispatches and provider references stay bound.
 func openAIWSQuotaHistory(source []byte) ([]byte, string) {
-	if len(source) > openAIWSLocalHistoryLimit || !openAIEncryptedJSONUnambiguous(source) ||
+	if len(source) > openAIWSLocalHistoryLimit || !utf8.Valid(source) || !openAIEncryptedJSONUnambiguous(source) ||
 		!openAI409HasReadableIntent(source) || openAI409HasProviderState(source) {
 		return nil, "history_scope"
 	}
-	for _, item := range gjson.GetBytes(source, "input").Array() {
-		switch item.Get("type").Str {
-		case "", "message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output":
-		default:
-			return nil, "history_kind"
-		}
+	source, why := openAIWSQuotaHistorySource(source)
+	if why != "" {
+		return nil, why
 	}
 	items, why := openAIWSReadableHistoryItems(source)
 	if why != "" {

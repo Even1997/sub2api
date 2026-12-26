@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestOpenAIWSQuotaReplayable(t *testing.T) {
@@ -62,6 +63,47 @@ func TestOpenAIWSQuotaHistoryFences(t *testing.T) {
 		history, why := openAIWSQuotaHistory([]byte(`{"input":[` + q + "," + extra + `]}`))
 		require.Empty(t, history, extra)
 		require.NotEmpty(t, why, extra)
+	}
+}
+
+func TestOpenAIWSQuotaSearchHistory(t *testing.T) {
+	const call = `{"type":"tool_search_call","call_id":"lookup","status":"completed","arguments":{"query":"fetch libraries"}}`
+	const output = `{"type":"tool_search_output","call_id":"lookup","tools":[{"type":"namespace","name":"lib","tools":[{"type":"function","name":"lookup_lib"}]}]}`
+	const web = `{"type":"web_search_call","id":"web","status":"completed","action":{"type":"search","query":"release notes"}}`
+	const compact = `{"type":"compaction_summary","encrypted_content":"secret","content":[{"type":"summary_text","text":"three releases"}]}`
+	build := func(history string) ([]byte, string) {
+		return openAIWSQuotaHistory([]byte(`{"store":false,"input":[` + history + `,{"role":"user","content":"summarize the results"}]}`))
+	}
+	for history, want := range map[string]string{
+		call + "," + output: "lookup_lib",
+		web:                 "release notes",
+		compact:             "three releases",
+	} {
+		raw, why := build(history)
+		require.Empty(t, why, history)
+		require.Equal(t, "assistant", gjson.GetBytes(raw, "input.0.role").Str)
+		require.Contains(t, gjson.GetBytes(raw, "input.0.content").Str, want)
+		require.NotContains(t, string(raw), "secret")
+		require.Equal(t, "summarize the results", gjson.GetBytes(raw, "input.1.content").Str)
+	}
+	for _, history := range []string{
+		call, output, output + "," + call, call + "," + output + "," + output, call + "," + call + "," + output,
+		call + "," + strings.Replace(output, `"tools":`, `"status":"failed","tools":`, 1),
+		call + "," + strings.Replace(output, `"tools":`, `"file_id":"private","tools":`, 1),
+		strings.Replace(call, "completed", "in_progress", 1) + "," + output,
+		strings.Replace(call, `"arguments":`, `"execution":"server","arguments":`, 1) + "," + output,
+		strings.Replace(web, "completed", "in_progress", 1), web + "," + web,
+		strings.Replace(web, "web_search_call", "user_supplied_kind", 1),
+		strings.Replace(web, `"id":"web"`, `"id":"lookup"`, 1) + "," + call + "," + output,
+		strings.Replace(web, `"query":`, `"encrypted_content":"private","query":`, 1),
+		strings.Replace(compact, "summary_text", "input_file", 1),
+		`{"type":"compaction","encrypted_content":"secret"}`,
+		`{"type":"item_reference","id":"prior"}`,
+	} {
+		raw, why := build(history)
+		require.Empty(t, raw, history)
+		require.NotEmpty(t, why, history)
+		require.NotContains(t, why, "user_supplied_kind")
 	}
 }
 
