@@ -700,6 +700,12 @@ func (s *defaultOpenAIAccountScheduler) Select(
 			if retry.accountID > 0 {
 				return nil, decision, ErrNoAvailableAccounts
 			}
+			if recovery.protectsDispatch() && recovery.verifiedChildOwner() && previousResponseID == "" &&
+				req.RequiredTransport != OpenAIUpstreamTransportResponsesWebsocketV2Ingress && latencyOwnerID == 0 {
+				if err := s.checkOpenAIAgentOwnerAvailability(ctx, req, recovery, true); err != nil {
+					return nil, decision, err
+				}
+			}
 			return nil, decision, openAIRecoveryDiagnosticError("owner_unavailable", "owner_not_schedulable", recovery)
 		}
 		// Reject a changed producer route before entering Forward. This also

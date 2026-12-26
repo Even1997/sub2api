@@ -31,6 +31,24 @@ type OpenAIAgentRecoveryEpochCache interface {
 	GetOpenAIAgentRecoveryEpoch(context.Context, string) (string, error)
 }
 
+// Keep only delivery metadata for long-running protected assignments. Readable
+// shadows and claimable HTTP/WS receipts still expire after 30 minutes.
+const OpenAIDispatchProofTTL = 24 * time.Hour
+
+func OpenAIProofRecordLimit(ttl time.Duration) int {
+	if ttl > OpenAIReadableShadowTTL {
+		return 2048
+	}
+	return 128
+}
+
+func (d *openAIAgentRecoveryDelivery) proofTTL() time.Duration {
+	if d.toolEnabled && d.service.agentDispatchMode(d.request.groupID) == "enforce" {
+		return OpenAIDispatchProofTTL
+	}
+	return min(OpenAIReadableShadowTTL, d.service.openAIWSSessionStickyTTL())
+}
+
 type openAIAgentRecoveryDelivery struct {
 	httpNative   bool
 	httpResponse string
@@ -127,13 +145,13 @@ func (d *openAIAgentRecoveryDelivery) reserve(items [][32]byte) error {
 		epochKey := d.request.shadowEpochKey(item)
 		if shared, ok := d.service.cache.(OpenAIAgentRecoveryEpochCache); ok && d.request.userID > 0 && !d.epochs[epochKey] {
 			d.epochs[epochKey] = true
-			if err := shared.ReserveOpenAIAgentRecoveryEpoch(ctx, epochKey, d.pending, d.service.openAIWSSessionStickyTTL()); err != nil {
+			if err := shared.ReserveOpenAIAgentRecoveryEpoch(ctx, epochKey, d.pending, d.proofTTL()); err != nil {
 				return openAIAgentRecoveryError("store_unavailable")
 			}
 		}
 		if d.service.cache == nil && d.toolEnabled && !d.epochs[epochKey] {
 			d.epochs[epochKey] = true
-			d.service.localToolEpoch(epochKey, d.pending, false, false)
+			d.service.localToolEpoch(epochKey, d.pending, false, false, d.proofTTL())
 		}
 		if (d.request.canSwitchAccount() || d.request.omitted400History) && d.request.known[key] {
 			// An echoed completed input is still its original producer's item.
@@ -220,6 +238,9 @@ func (d *openAIAgentRecoveryDelivery) finish(completed bool) {
 		for key := range d.keys {
 			commit := final[key]
 			ttl := d.service.openAIWSSessionStickyTTL()
+			if proofTTL := d.proofTTL(); commit && proofTTL > ttl {
+				ttl = proofTTL
+			}
 			if shared, ok := d.service.cache.(OpenAIAgentRecoveryDeliveryCache); ok {
 				route := encodeOpenAIAgentRecoveryBinding(d.binding)
 				if err := shared.FinishOpenAIAgentRecovery(ctx, hex.EncodeToString(key[:]), route, d.pending, commit, ttl); err != nil {
@@ -252,7 +273,7 @@ func (d *openAIAgentRecoveryDelivery) finish(completed bool) {
 			for key := range d.epochs {
 				// Failed/unknown publication leaves no eligible record matching
 				// this epoch. An ambiguous CAS cannot restore an older epoch.
-				_ = shared.FinishOpenAIAgentRecoveryEpoch(ctx, key, d.pending, eligible[key], d.service.openAIWSSessionStickyTTL())
+				_ = shared.FinishOpenAIAgentRecoveryEpoch(ctx, key, d.pending, eligible[key], d.proofTTL())
 			}
 		}
 		if d.service.cache == nil && d.toolEnabled {
@@ -263,7 +284,7 @@ func (d *openAIAgentRecoveryDelivery) finish(completed bool) {
 				}
 			}
 			for key := range d.epochs {
-				d.service.localToolEpoch(key, d.pending, true, eligible[key])
+				d.service.localToolEpoch(key, d.pending, true, eligible[key], d.proofTTL())
 			}
 		}
 		d.finishTools(ctx, completed)

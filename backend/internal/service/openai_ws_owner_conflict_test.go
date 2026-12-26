@@ -202,11 +202,11 @@ func TestOpenAIToolProvenanceDeliveryAndScope(t *testing.T) {
 			// Exhaust the no-shared-cache budget before a provider reissues the
 			// proven call. Capacity must block new grants, not old revocations.
 			for i := 0; i < 127; i++ {
-				require.NoError(t, svc.toolProofReserve(context.Background(), openAIToolHash(i), "pending:fixture-budget"))
+				require.NoError(t, svc.toolProofReserve(context.Background(), openAIToolHash(i), "pending:fixture-budget", OpenAIReadableShadowTTL))
 			}
-			require.Error(t, svc.toolProofReserve(context.Background(), "fixture-over-capacity", "pending:fixture-budget"))
-			require.NoError(t, svc.toolProofReserve(context.Background(), key, "pending:another-delivery"))
-			svc.toolProofFinish(context.Background(), key, "pending:another-delivery", raw, true)
+			require.Error(t, svc.toolProofReserve(context.Background(), "fixture-over-capacity", "pending:fixture-budget", OpenAIReadableShadowTTL))
+			require.NoError(t, svc.toolProofReserve(context.Background(), key, "pending:another-delivery", OpenAIReadableShadowTTL))
+			svc.toolProofFinish(context.Background(), key, "pending:another-delivery", raw, true, OpenAIReadableShadowTTL)
 			conflict, err := svc.toolProofGet(context.Background(), key)
 			require.NoError(t, err)
 			require.Equal(t, "conflict", conflict)

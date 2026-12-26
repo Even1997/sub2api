@@ -37,6 +37,10 @@ func OpenAICooldownOwner(ctx context.Context, err error) int64 {
 // A cooldown is not evidence of incompatible ciphertext. Preserve the existing
 // evidence while waiting, without admitting a request or guessing another owner.
 func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx context.Context, req OpenAIAccountScheduleRequest, recovery *openAIAgentRecoveryRequest) error {
+	return s.checkOpenAIAgentOwnerAvailability(ctx, req, recovery, false)
+}
+
+func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentOwnerAvailability(ctx context.Context, req OpenAIAccountScheduleRequest, recovery *openAIAgentRecoveryRequest, selectionMiss bool) error {
 	if recovery == nil || recovery.owner == nil || s.service.accountRepo == nil {
 		return nil
 	}
@@ -71,7 +75,7 @@ func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx con
 		retryAt, reason = until, "owner_overloaded"
 	}
 	pausedWSOwner := !account.Schedulable && req.RequiredTransport == OpenAIUpstreamTransportResponsesWebsocketV2Ingress
-	if retryAt.IsZero() && !pausedWSOwner {
+	if retryAt.IsZero() && !pausedWSOwner && !selectionMiss {
 		return nil
 	}
 	// Revocation, manual pauses and credential/route changes still require
@@ -105,6 +109,12 @@ func (s *defaultOpenAIAccountScheduler) checkOpenAIAgentRecoveryCooldown(ctx con
 	}
 	if _, excluded := req.ExcludedIDs[account.ID]; excluded {
 		return openAIAgentRecoveryError("owner_unavailable")
+	}
+	// A quota threshold or runtime filter can remove the owner without a
+	// persisted reset time. Never invent a deadline or relax a hard veto.
+	if selectionMiss && retryAt.IsZero() && !pausedWSOwner {
+		cause := openAIRecoveryDiagnosticError("owner_unavailable", "owner_not_schedulable", recovery)
+		return &openAIInitialOwnerUnavailableError{cause: cause, cooldown: recovery}
 	}
 	if pausedWSOwner {
 		if recovery.hasRepairReceipts() {

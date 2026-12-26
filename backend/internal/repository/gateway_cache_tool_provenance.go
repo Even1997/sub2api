@@ -26,7 +26,7 @@ local old = redis.call('GET', KEYS[1])
 local ttl = math.max(tonumber(ARGV[2]), redis.call('PTTL', KEYS[1]))
 if old == ARGV[1] then return 1 end
 if not old then
- while redis.call('ZCARD', KEYS[2]) >= 128 do
+ while redis.call('ZCARD', KEYS[2]) >= tonumber(ARGV[3]) do
   local oldest = redis.call('ZRANGE', KEYS[2], 0, 0)
   redis.call('DEL', oldest[1]); redis.call('ZREM', KEYS[2], oldest[1])
  end
@@ -34,7 +34,9 @@ end
 local value = ARGV[1]
 if old then value = 'conflict' end
 redis.call('SET', KEYS[1], value, 'PX', ttl)
-redis.call('ZADD', KEYS[2], millis + ttl, KEYS[1])
+-- Rank reservations with completed proofs, otherwise each call in a batch
+-- evicts the preceding pending call as soon as the index fills.
+redis.call('ZADD', KEYS[2], millis + math.max(ttl, tonumber(ARGV[4])), KEYS[1])
 redis.call('PEXPIRE', KEYS[2], math.max(ttl, redis.call('PTTL', KEYS[2])))
 return 1
 `)
@@ -71,7 +73,9 @@ func (c *gatewayCache) ReserveOpenAIToolProvenance(ctx context.Context, scope, t
 	if !strings.HasPrefix(token, "pending:") || len(token) > 1024 || ttl <= 0 {
 		return errors.New("invalid tool provenance reservation")
 	}
-	return reserveOpenAIToolProvenance.Run(ctx, c.rdb, []string{key, index}, token, min(ttl, service.OpenAIReadableShadowTTL).Milliseconds()).Err()
+	ttl = min(ttl, service.OpenAIDispatchProofTTL)
+	return reserveOpenAIToolProvenance.Run(ctx, c.rdb, []string{key, index}, token,
+		min(ttl, service.OpenAIReadableShadowTTL).Milliseconds(), service.OpenAIProofRecordLimit(ttl), ttl.Milliseconds()).Err()
 }
 func (c *gatewayCache) FinishOpenAIToolProvenance(ctx context.Context, scope, token, record string, completed bool, ttl time.Duration) error {
 	key, index, err := openAIToolProvenanceKeys(scope)
@@ -85,7 +89,7 @@ func (c *gatewayCache) FinishOpenAIToolProvenance(ctx context.Context, scope, to
 	if completed {
 		flag = 1
 	}
-	return finishOpenAIToolProvenance.Run(ctx, c.rdb, []string{key, index}, token, record, flag, min(ttl, service.OpenAIReadableShadowTTL).Milliseconds()).Err()
+	return finishOpenAIToolProvenance.Run(ctx, c.rdb, []string{key, index}, token, record, flag, min(ttl, service.OpenAIDispatchProofTTL).Milliseconds()).Err()
 }
 
 var _ service.OpenAIToolProvenanceCache = (*gatewayCache)(nil)

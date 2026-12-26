@@ -336,7 +336,9 @@ func (r *openAIAgentRecoveryRequest) hasCompletedMixedOwners() bool {
 }
 
 func (r *openAIAgentRecoveryRequest) completedOwnerUnchanged(key [32]byte, actual openAIAgentRecoveryBinding, found bool) bool {
-	if r.toolProofStatus == openAIToolProofMissing {
+	// A WS restart has no owner. A protected HTTP assignment still requires
+	// its original owner even when its tool history is carried as inert data.
+	if r.toolProofStatus == openAIToolProofMissing && !r.protectsDispatch() {
 		return !found
 	}
 	if !r.requireCompletedOwners {
@@ -923,7 +925,7 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 	}
 	// A text projection contains client-reported tool data. It must not
 	// become a new readable shadow under an opaque response.
-	if !request.hasRepairReceipts() {
+	if !request.hasRepairReceipts() && !request.reportedDispatchTools() {
 		s.prepareOpenAIReadableShadow(ctx, request, body)
 	}
 	delivery := newOpenAIAgentRecoveryDelivery(s, ctx, request, binding)
@@ -947,7 +949,11 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 		if !completed || ctx.Err() != nil || request.omitted400History {
 			return
 		}
-		binding.expiresAt = time.Now().Add(s.openAIWSSessionStickyTTL())
+		ttl := s.openAIWSSessionStickyTTL()
+		if proofTTL := delivery.proofTTL(); proofTTL > ttl {
+			ttl = proofTTL
+		}
+		binding.expiresAt = time.Now().Add(ttl)
 		s.publishOpenAIAgentRecoveryInputs(ctx, request, binding)
 	}, nil
 }
@@ -1177,8 +1183,17 @@ func OpenAIAgentRecoveryNoReplay(ctx context.Context) bool {
 	return openAIAgentRecoveryFromContext(ctx).protectsDispatch() || OpenAIAgentToolResultContinuation(ctx) || OpenAIAgentOmittedHistory(ctx)
 }
 
+func (r *openAIAgentRecoveryRequest) portableDispatch() bool {
+	return r.protectsDispatch() && r.omittedHistory && r.omittedSource.protectsDispatch() &&
+		!r.dispatch.encrypted && r.owner == nil && len(r.items) == 0 && !r.hasRepairReceipts()
+}
+
+func (r *openAIAgentRecoveryRequest) reportedDispatchTools() bool {
+	return r.portableDispatch() && r.omittedSource.toolProofStatus == openAIToolProofMissing
+}
+
 func OpenAIAgentToolResultCanFailover(ctx context.Context, failure *UpstreamFailoverError) bool {
-	if r := openAIAgentRecoveryFromContext(ctx); r != nil && (r.httpRepair != nil || r.protectsDispatch()) {
+	if r := openAIAgentRecoveryFromContext(ctx); r != nil && (r.httpRepair != nil || (r.protectsDispatch() && !r.portableDispatch())) {
 		return false
 	}
 	if OpenAIAgentOmittedHistory(ctx) {
@@ -1195,12 +1210,16 @@ func OpenAIAgentToolResultCanFailover(ctx context.Context, failure *UpstreamFail
 // a stream error nor a WS fallback can mint permission to replay readable work.
 func openAI409QuotaFailoverSafe(ctx context.Context, c *gin.Context, failure *UpstreamFailoverError, attempts int, transport OpenAIUpstreamTransport) bool {
 	r := openAIAgentRecoveryFromContext(ctx)
-	if r == nil || !r.omittedHistory || r.httpRepair != nil || r.omitted400History || r.disallowLearning || ctx.Err() != nil ||
+	if r == nil || (!r.omittedHistory && !(r.protectsDispatch() && r.ownerBindingRequired())) ||
+		r.httpRepair != nil || r.omitted400History || r.disallowLearning || ctx.Err() != nil ||
 		attempts != 1 || transport != OpenAIUpstreamTransportHTTPSSE || failure == nil || !failure.RequestRejected ||
 		!failure.IsAccountQuotaExhausted() || openAIStreamClientOutputStarted(c, false) || OpenAIHeaderWaitDisconnected(c) {
 		return false
 	}
 	d := r.delivery
+	if r.protectsDispatch() && !r.portableDispatch() && (d == nil || !r.ownerBindingRequired() || d.binding.accountID != r.owner.accountID) {
+		return false
+	}
 	// shadowCandidate is prepared before dispatch; only observed output or
 	// delivery publication prevents retrying an explicit quota refusal.
 	return d != nil && len(r.outputs) == 0 && !r.shadowOutputSafe && !r.shadowUnsafeOutput &&

@@ -1561,8 +1561,19 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, nil), false, nil, err)
 					}
 					if !service.OpenAIAgentToolResultCanFailover(c.Request.Context(), failoverErr) {
-						h.handleFailoverExhausted(c, failoverErr, streamStarted)
-						return
+						if !firstForward || forwardCalls != 1 || result != nil || switchCount >= maxAccountSwitches ||
+							requestPlatform != service.PlatformOpenAI || !failoverErr.ShouldRetryNextAccount() || failoverErr.RetryableOnSameAccount {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						next, clean, changed, rebuildErr := h.gatewayService.TryRebuildRejectedDispatch(c.Request.Context(), c, body, account.ID, failoverErr)
+						if rebuildErr != nil && h.handleOpenAIAgentRecoveryError(c, rebuildErr, streamStarted) {
+							return
+						}
+						if !changed || applyReadableRebuild(next, clean, "quota_rejected") != nil {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
 					}
 					if !failoverErr.ShouldRetryNextAccount() {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)

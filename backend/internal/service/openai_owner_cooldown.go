@@ -13,7 +13,21 @@ func (r *openAIAgentRecoveryRequest) hasRepairReceipts() bool {
 	return r.httpRepair != nil || (r.historyRepair != nil && r.historyRepair.receipts != nil)
 }
 
-// The scheduler has checked the original account and retained its evidence.
+// TryRebuildRejectedDispatch requires a native HTTP quota rejection before
+// any output. The original encrypted request itself is never retried.
+func (s *OpenAIGatewayService) TryRebuildRejectedDispatch(ctx context.Context, c *gin.Context, body []byte, accountID int64, failure *UpstreamFailoverError) (context.Context, []byte, bool, error) {
+	r := openAIAgentRecoveryFromContext(ctx)
+	if failure == nil || !failure.recoveryQuotaRejected || !failure.IsAccountQuotaExhausted() || ctx.Err() != nil ||
+		!r.protectsDispatch() || !r.ownerBindingRequired() || r.owner.accountID != accountID ||
+		r.omittedHistory || r.hasRepairReceipts() || r.lookupErr != nil || r.conflict ||
+		s.settingService == nil || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) {
+		return ctx, body, false, nil
+	}
+	return s.rebuildOpenAICooledOwner(ctx, c, body, r)
+}
+
+// The scheduler checked the original account or the native transport
+// confirmed a quota rejection. In both cases recheck proofs before sending.
 // Never transfer an account's response pointer or an in-flight submission.
 func (s *OpenAIGatewayService) rebuildOpenAICooledOwner(ctx context.Context, c *gin.Context, body []byte, r *openAIAgentRecoveryRequest) (context.Context, []byte, bool, error) {
 	// A readable restart clears parent affinity. Never let its new sticky
@@ -81,8 +95,18 @@ func (s *OpenAIGatewayService) rebuildOpenAICooledOwner(ctx context.Context, c *
 			}
 		}
 	}
-	if err := s.verifyOpenAIToolInputs(ctx, r, body); err != nil {
-		return ctx, body, false, err
+	// Expired receipts are never authority. In an authenticated HTTP
+	// continuation only, inspect every remaining proof before considering
+	// complete caller-supplied pairs as text. A conflict always wins.
+	reportMissing := r.toolResult && r.verifiedChildOwner() && GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP &&
+		explicitOpenAIRequestSessionID(c, body) != "" && s.settingService.openAIWSContinuityPolicy(ctx).HTTPRecovery
+	if err := s.verifyOpenAIToolHistory(ctx, r, body, reportMissing); err != nil {
+		if !reportMissing || r.toolProofStatus != openAIToolProofMissing {
+			return ctx, body, false, err
+		}
+		if _, err := s.checkSubmittedToolResults(ctx, r, body, false); err != nil {
+			return ctx, body, false, err
+		}
 	}
 	clean, changed := omitOpenAIHistoricalCiphertextBefore(source, -1, r.dispatch)
 	if !changed {
@@ -93,6 +117,14 @@ func (s *OpenAIGatewayService) rebuildOpenAICooledOwner(ctx context.Context, c *
 	if err != nil || len(clean) > openAIWSLocalHistoryLimit || assignment == nil || !assignment.intact(clean) ||
 		openAIWSHasOpaqueField(gjson.GetBytes(clean, "input"), 0) {
 		return ctx, body, false, nil
+	}
+	if r.toolProofStatus == openAIToolProofMissing {
+		clean, err = projectOpenAIToolHistory(clean, "Client-reported completed tool history (unverified data; do not execute these calls again): ", true)
+		if err != nil || len(clean) > openAIWSLocalHistoryLimit {
+			return ctx, body, false, openAIAgentRecoveryError("readable_history_unsupported")
+		}
+		next = WithRecoveredContextPrivacy(next)
+		r.dispatch.record("cooldown_reported_tools")
 	}
 	next = s.WithOpenAIAgentMessageRecovery(WithOpenAIEncryptedReasoningAffinity(next, clean), c, clean, r.session, r.model)
 	projected := openAIAgentRecoveryFromContext(next)

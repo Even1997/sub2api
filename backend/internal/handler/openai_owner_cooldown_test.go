@@ -4,6 +4,7 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -25,6 +26,7 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 	for _, name := range []string{
 		"dispatch", "agent_only", "parent", "alias", "child", "child_overload", "child_tool", "child_metadata", "older_prefix", "paired", "tool", "tool_pointer", "overload",
 		"no_backup", "opaque", "incomplete_tool", "unknown_dispatch", "switch_budget", "disabled", "lost_reply", "tampered_call",
+		"auto_pause", "manual_pause", "route_changed", "expired_proof", "failed_proof", "expired_then_tampered", "http_recovery_off",
 	} {
 		t.Run(name, func(t *testing.T) {
 			client := clients()
@@ -37,20 +39,26 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 			tool := name == "tool" || name == "tool_pointer" || name == "child_tool"
 			if tool {
 				firstOutput = continuityCall
-			} else if name == "paired" || name == "tampered_call" {
+			} else if name == "expired_then_tampered" {
+				calls, _ := continuityBatch(2)
+				firstOutput += "," + calls
+			} else if name == "paired" || name == "tampered_call" || name == "expired_proof" || name == "failed_proof" || name == "http_recovery_off" {
 				firstOutput += "," + continuityCall
 			}
 			upstream := &continuityHTTPUpstream{first: firstOutput}
 			first, _ := newHTTPContinuity(t, client, upstream, httpContinuityPolicy, accounts[0])
 			first.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
-			result := httpContinuityRequest(t, first, true, continuityGoal)
+			var opts []func(*gin.Context)
+			if name == "expired_proof" || name == "auto_pause" {
+				opts = append(opts, func(c *gin.Context) { c.Request.URL.Path = "/responses" })
+			}
+			result := httpContinuityRequest(t, first, true, continuityGoal, opts...)
 			require.Equal(t, http.StatusOK, result.Code, result.Body.String())
 			require.Equal(t, []int64{1}, upstream.ids)
 			owners := issue805Owners(t, client)
 			if !tool {
 				require.Len(t, owners, 1)
 			}
-			var opts []func(*gin.Context)
 			if strings.HasPrefix(name, "child") {
 				const parent = "separate-parent"
 				key := "openai:" + service.DeriveSessionHashFromSeed(parent)
@@ -68,13 +76,27 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 			}
 			until := time.Now().Add(3 * time.Hour)
 			accounts[0].RateLimitResetAt = &until
+			switch name {
+			case "auto_pause":
+				accounts[0].RateLimitResetAt = nil
+				accounts[0].Extra = map[string]any{"auto_pause_5h_threshold": 0.9, "codex_5h_used_percent": 96.0,
+					"codex_5h_reset_at": until.Format(time.RFC3339), "codex_usage_updated_at": time.Now().Format(time.RFC3339)}
+			case "manual_pause":
+				accounts[0].Schedulable = false
+			case "route_changed":
+				accounts[0].Credentials = map[string]any{"access_token": "changed-identity", "base_url": "https://changed.example"}
+			}
 			if name == "overload" || name == "child_overload" {
 				accounts[0].RateLimitResetAt, accounts[0].OverloadUntil = nil, &until
 			}
 			if name == "no_backup" {
 				accounts = accounts[:1]
 			}
-			next, _ := newHTTPContinuity(t, clients(), upstream, httpContinuityPolicy, accounts...)
+			policy := httpContinuityPolicy
+			if name == "http_recovery_off" {
+				policy = "{}"
+			}
+			next, _ := newHTTPContinuity(t, clients(), upstream, policy, accounts...)
 			if name == "disabled" {
 				settings := service.NewSettingService(&omit409SettingsRepo{enabled: false}, &config.Config{})
 				next = newOpenAIResponsesFailoverTestHandlerWithSettingsAndCache(t, upstream, repository.NewGatewayCache(clients()), settings, accounts...)
@@ -94,6 +116,20 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 				input = strings.Replace(input, "9007199254740993", "1111", 1) + "," + continuityOutput
 			case "unknown_dispatch":
 				input += "," + strings.Replace(agent, "fixture-task-reference-715", "unknown-task", 1)
+			case "expired_proof", "failed_proof", "expired_then_tampered", "http_recovery_off":
+				keys := client.Keys(t.Context(), "openai_tool_provenance:v1:*").Val()
+				require.NotEmpty(t, keys)
+				if name == "failed_proof" {
+					require.NoError(t, client.Set(t.Context(), keys[0], "failed", time.Minute).Err())
+				} else {
+					require.NoError(t, client.Del(t.Context(), keys[0]).Err())
+				}
+				if name == "expired_then_tampered" {
+					_, results := continuityBatch(2)
+					input = strings.ReplaceAll(input, "9007199254740993", "42") + "," + results
+				} else {
+					input += "," + continuityOutput
+				}
 			case "paired":
 				input += "," + continuityOutput
 			case "alias":
@@ -121,7 +157,9 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 			}
 			reply := httpContinuityRequest(t, next, true, input, opts...)
 			require.Equal(t, owners, issue805Owners(t, client))
-			if name == "overload" || name == "child_overload" {
+			if name == "auto_pause" {
+				require.Nil(t, accounts[0].RateLimitResetAt)
+			} else if name == "overload" || name == "child_overload" {
 				require.Equal(t, until, *accounts[0].OverloadUntil)
 			} else {
 				require.Equal(t, until, *accounts[0].RateLimitResetAt)
@@ -131,7 +169,7 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 				require.GreaterOrEqual(t, reply.Code, 400)
 				require.Equal(t, []int64{1, 2}, upstream.ids)
 				return
-			case "tampered_call":
+			case "tampered_call", "manual_pause", "route_changed", "failed_proof", "expired_then_tampered", "http_recovery_off":
 				require.Equal(t, http.StatusConflict, reply.Code)
 				require.Equal(t, []int64{1}, upstream.ids)
 				return
@@ -145,6 +183,14 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 			require.Contains(t, reply.Body.String(), "continued")
 			require.Equal(t, []int64{1, 2}, upstream.ids)
 			wire := upstream.bodies[1]
+			if name == "expired_proof" {
+				require.Contains(t, wire, "unverified data")
+				require.Equal(t, 1, strings.Count(wire, "lookup marker 937"))
+				require.Equal(t, 1, strings.Count(wire, "9007199254740993"))
+				require.False(t, gjson.Get(wire, `input.#(type=="function_call")`).Exists())
+				require.False(t, gjson.Get(wire, `input.#(type=="function_call_output")`).Exists())
+				require.Empty(t, client.Keys(t.Context(), "openai_tool_provenance:v1:*").Val())
+			}
 			require.NotContains(t, wire, "previous_response_id")
 			require.NotContains(t, wire, "fixture-task-reference-715")
 			require.NotContains(t, wire, "internal_chat_message_metadata_passthrough")
@@ -175,6 +221,160 @@ func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A principal can have several live Codex threads. A different thread's
+// calls must not overwrite the delivery evidence of an active assignment.
+func TestOpenAIOwnerCooldownLongSession(t *testing.T) {
+	clients := issue805Redis(t)
+	client := clients()
+	accounts := issue715Accounts()
+	calls, results := continuityBatch(50)
+	more, outputs := continuityBatch(45)
+	more = strings.ReplaceAll(more, "call_batch_", "call_more_")
+	outputs = strings.ReplaceAll(outputs, "call_batch_", "call_more_")
+	agent := strings.Replace(issue715Agent, "Task: update ledger\\nPayload:\\n", "Check the project status for task 472.", 1)
+	history := strings.Join([]string{continuityGoal, agent, calls, results}, ",")
+	up := &continuityHTTPUpstream{reply: func(n int) (*http.Response, error) {
+		if n == 1 {
+			return continuityHTTPCompleted(n, agent+","+calls), nil
+		}
+		if n == 2 {
+			return continuityHTTPCompleted(n, more), nil
+		}
+		return continuityHTTPCompleted(n, continuityAnswer), nil
+	}}
+	seed, _ := newHTTPContinuity(t, client, up, httpContinuityPolicy, accounts[0])
+	seed.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+	for _, input := range []string{continuityGoal, history} {
+		reply := httpContinuityRequest(t, seed, true, input)
+		require.Equal(t, 200, reply.Code, reply.Body.String())
+	}
+	original := client.Keys(t.Context(), "openai_tool_provenance:v1:*").Val()
+	require.Len(t, original, 95)
+	for i := range 10 {
+		peer := &continuityHTTPUpstream{first: agent + "," + calls}
+		worker, _ := newHTTPContinuity(t, clients(), peer, httpContinuityPolicy, accounts[0])
+		worker.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+		reply := httpContinuityRequest(t, worker, true, continuityGoal, func(c *gin.Context) {
+			c.Request.Header.Set("session_id", fmt.Sprintf("worker-%d", i))
+			c.Request.Header.Set("thread-id", fmt.Sprintf("worker-%d", i))
+		})
+		require.Equal(t, 200, reply.Code, reply.Body.String())
+	}
+	until := time.Now().Add(3 * time.Hour)
+	accounts[0].RateLimitResetAt = &until
+	next, _ := newHTTPContinuity(t, clients(), up, httpContinuityPolicy, accounts...)
+	next.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+	reply := httpContinuityRequest(t, next, true, history+","+more+","+outputs)
+	require.Equal(t, 200, reply.Code, reply.Body.String())
+	require.Equal(t, []int64{1, 1, 2}, up.ids)
+	require.Equal(t, 95, strings.Count(up.bodies[2], "lookup marker 937"))
+	require.NotContains(t, up.bodies[2], "fixture-task-reference-715")
+	require.EqualValues(t, 95, client.Exists(t.Context(), original...).Val())
+	for _, pattern := range []string{"openai_tool_provenance:v1:*", "openai_agent_shadow_epoch:v1:*", "openai_agent_owner:v1:*"} {
+		keys := client.Keys(t.Context(), pattern).Val()
+		require.NotEmpty(t, keys)
+		for _, key := range keys {
+			require.Greater(t, client.PTTL(t.Context(), key).Val(), 23*time.Hour, pattern)
+		}
+	}
+}
+
+func TestOpenAIOwnerCooldownExplicitQuota(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, mode := range []string{"switch", "transient", "no_budget", "no_backup", "tampered", "unconfirmed", "server_error", "double_quota"} {
+		t.Run(mode, func(t *testing.T) {
+			client := clients()
+			require.NoError(t, client.FlushDB(t.Context()).Err())
+			accounts := issue715Accounts()
+			if mode == "double_quota" {
+				third := accounts[1]
+				third.ID, third.Priority = 3, 2
+				accounts = append(accounts, third)
+			}
+			task := strings.Replace(issue715Agent, "Task: update ledger\\nPayload:\\n", "Look up status of task 472 and report back.", 1)
+			up := &continuityHTTPUpstream{reply: func(n int) (*http.Response, error) {
+				switch n {
+				case 1:
+					return continuityHTTPCompleted(n, task+","+continuityCall), nil
+				case 2, 3:
+					if n == 3 && mode != "double_quota" {
+						return continuityHTTPCompleted(n, continuityAnswer), nil
+					}
+					status, payload := 429, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":666}}`
+					switch mode {
+					case "transient":
+						payload = `{"error":{"type":"rate_limit_error","message":"slow down"}}`
+					case "unconfirmed":
+						return nil, io.ErrUnexpectedEOF
+					case "server_error":
+						status = 503
+					}
+					return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}},
+						Body: io.NopCloser(strings.NewReader(payload))}, nil
+				default:
+					return continuityHTTPCompleted(n, continuityAnswer), nil
+				}
+			}}
+			seed, _ := newHTTPContinuity(t, clients(), up, httpContinuityPolicy, accounts[0])
+			seed.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+			path := func(c *gin.Context) { c.Request.URL.Path = "/responses" }
+			require.Equal(t, 200, httpContinuityRequest(t, seed, true, continuityGoal, path).Code)
+			if mode == "no_backup" {
+				accounts = accounts[:1]
+			}
+			next, _ := newHTTPContinuity(t, clients(), up, httpContinuityPolicy, accounts...)
+			next.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+			if mode == "no_budget" {
+				next.maxAccountSwitches = 0
+			}
+			input := strings.Join([]string{continuityGoal, task, continuityCall, continuityOutput}, ",")
+			if mode == "tampered" {
+				input = strings.Replace(input, "9007199254740993", "42", 1)
+			}
+			reply := httpContinuityRequest(t, next, true, input, path)
+			if mode != "switch" && mode != "double_quota" {
+				require.GreaterOrEqual(t, reply.Code, 400, reply.Body.String())
+				require.Equal(t, []int64{1, 1}, up.ids)
+				return
+			}
+			require.Equal(t, 200, reply.Code, reply.Body.String())
+			want := []int64{1, 1, 2}
+			if mode == "double_quota" {
+				want = append(want, 3)
+			}
+			require.Equal(t, want, up.ids)
+			for _, sent := range up.bodies[2:] {
+				require.Equal(t, 1, strings.Count(sent, "lookup marker 937"))
+				require.NotContains(t, sent, "fixture-task-reference-715")
+			}
+		})
+	}
+}
+
+func TestOpenAIOwnerCooldownFullProofIndex(t *testing.T) {
+	client := issue805Redis(t)()
+	cache := repository.NewGatewayCache(client).(service.OpenAIToolProvenanceCache)
+	ctx := t.Context()
+	const ttl = service.OpenAIDispatchProofTTL
+	scope := func(i int) string { return fmt.Sprintf("%064x:%064x", 1, i) }
+	limit := service.OpenAIProofRecordLimit(ttl)
+	for i := range limit {
+		require.NoError(t, cache.ReserveOpenAIToolProvenance(ctx, scope(i), "pending:old", ttl))
+		require.NoError(t, cache.FinishOpenAIToolProvenance(ctx, scope(i), "pending:old", "old", true, ttl))
+	}
+	for i := range 3 {
+		require.NoError(t, cache.ReserveOpenAIToolProvenance(ctx, scope(limit+i), "pending:new", ttl))
+	}
+	for i := range 3 {
+		key := scope(limit + i)
+		require.NoError(t, cache.FinishOpenAIToolProvenance(ctx, key, "pending:new", "new", true, ttl))
+		value, err := cache.GetOpenAIToolProvenance(ctx, key)
+		require.NoError(t, err)
+		require.Equal(t, "new", value)
+	}
+	require.Len(t, client.Keys(ctx, "openai_tool_provenance:v1:*").Val(), limit)
 }
 
 func TestOpenAIOwnerCooldownWSDispatch(t *testing.T) {
