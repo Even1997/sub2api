@@ -107,7 +107,7 @@ func (s *OpenAIGatewayService) RebuildOpenAIWSQuotaHistory(ctx context.Context, 
 		r.toolProofStatus == openAIToolProofRejected || s.protectsAgentDispatch(c, body) {
 		return ctx, body, false
 	}
-	clean, why := openAIWSQuotaHistory(body)
+	clean, why := s.quotaHistoryWithCheckpoint(ctx, c, r, body)
 	if why != "" {
 		reason = why
 		return ctx, body, false

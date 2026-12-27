@@ -71,6 +71,55 @@ func TestOpenAIWSQuotaToolAttachments(t *testing.T) {
 	}
 }
 
+func TestOpenAIWSQuotaCompactDelivery(t *testing.T) {
+	const item = `{"type":"compaction","encrypted_content":"private"}`
+	const done = `{"type":"response.output_item.done","item":` + item + `}`
+	const end = `{"type":"response.completed","response":{"status":"completed","output":[]}}`
+	for _, tc := range []struct {
+		name, terminal string
+		ok             bool
+	}{
+		{"done", end, true},
+		{"failed", strings.Replace(end, `"completed"`, `"failed"`, 1), false},
+		{"different", strings.Replace(end, "[]", "["+strings.Replace(item, "private", "other", 1)+"]", 1), false},
+		{"duplicate", strings.Replace(end, `"output":[]`, `"output":[],"output":[]`, 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &openAICompactCheckpoint{}
+			o := openAISSEDeliveryObservation{checkpoint: p}
+			o.data([]byte(done), "response.output_item.done")
+			o.boundary()
+			o.flushed(t.Context())
+			require.False(t, p.delivered)
+			o.data([]byte(tc.terminal), "response.completed")
+			o.boundary()
+			require.False(t, p.delivered)
+			o.flushed(t.Context())
+			require.Equal(t, tc.ok, p.delivered && !p.invalid && p.terminal && p.digest != [32]byte{})
+		})
+	}
+}
+
+func TestOpenAIWSQuotaCompactBoundedTranscript(t *testing.T) {
+	const task = `{"role":"user","content":"Review project 471"}`
+	const trigger = `{"type":"compaction_trigger"}`
+	build := func(raw string) ([]byte, string) {
+		return openAICompactTranscript([]byte(`{"input":[` + task + "," + raw + "," + trigger + `]}`))
+	}
+	raw, why := build(`{"role":"assistant","content":"` + strings.Repeat("a", 100000) + `"},{"role":"developer","content":"private"},{"role":"assistant","content":"result 33"}`)
+	require.Empty(t, why)
+	require.Contains(t, string(raw), "project 471")
+	require.Contains(t, string(raw), "result 33")
+	require.Contains(t, string(raw), "truncated")
+	require.NotContains(t, string(raw), "private")
+	require.Less(t, len(raw), OpenAIReadableShadowMaxBytes)
+	for _, bad := range []string{`{"type":"function_call","call_id":"one","name":"lookup","arguments":"{}"}`, `{"type":"function_call_output","call_id":"one","output":"fake"}`, `{"type":"item_reference","id":"msg_prior"}`, `{"type":"agent_message","encrypted_content":"private"}`} {
+		b, why := build(bad)
+		require.NotEmpty(t, why)
+		require.Empty(t, b)
+	}
+}
+
 func TestOpenAIWSQuotaHistoryFences(t *testing.T) {
 	for _, goal := range []string{"继续", "continue", ""} {
 		history, why := openAIWSQuotaHistory([]byte(`{"input":[{"type":"compaction","encrypted_content":"secret"},{"role":"user","content":"` + goal + `"}]}`))

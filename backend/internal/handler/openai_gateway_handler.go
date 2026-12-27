@@ -985,6 +985,22 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 解析渠道级模型映射
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
 	forwardModel := openAIChannelForwardModel(channelMapping, reqModel)
+	admitRecoveredHistory := func(next context.Context, body []byte) bool {
+		if err := h.gatewayService.CheckAPIKeyLongContext(next, apiKey, body, reqModel, service.MapAPIKeyModel(apiKey, reqModel), forwardModel); err != nil {
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+			h.handleStreamingAwareErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", service.APIKeyContextLengthExceededCode, err.Error(), streamStarted, false)
+			return false
+		}
+		if h.rejectIfCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatResponses) {
+			return false
+		}
+		// The ordinary HTTP audit can already be cached by middleware.
+		if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, body, "http_recovered"); decision != nil && !decision.AllowNextStage {
+			h.openAISecurityAuditError(c, decision)
+			return false
+		}
+		return true
+	}
 	if sessionHashComputed && !imageIntent && !videoRead && !nativeV2 && !legacyCompact && !mustDiscardUnownedPointer {
 		next, clean, changed, err := h.gatewayService.PrepareOpenAIHTTPContinuity(c.Request.Context(), c, body, sessionHash, forwardModel)
 		if err != nil {
@@ -995,17 +1011,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if changed {
 			body = clean
 			previousResponseID = ""
-			if err := h.gatewayService.CheckAPIKeyLongContext(next, apiKey, body, reqModel, service.MapAPIKeyModel(apiKey, reqModel), forwardModel); err != nil {
-				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
-				h.handleStreamingAwareErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", service.APIKeyContextLengthExceededCode, err.Error(), streamStarted, false)
-				return
-			}
-			if h.rejectIfCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatResponses) {
-				return
-			}
-			// The ordinary HTTP audit can already be cached by middleware.
-			if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, body, "http_recovered"); decision != nil && !decision.AllowNextStage {
-				h.openAISecurityAuditError(c, decision)
+			if !admitRecoveredHistory(next, body) {
 				return
 			}
 		}
@@ -1597,6 +1603,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						next, clean, changed := h.gatewayService.RebuildOpenAIWSQuotaHistory(c.Request.Context(), c, body, sessionHash, forwardModel, failoverErr)
 						if !changed || applyReadableRebuild(next, clean, "ws_quota_history") != nil {
 							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						if !admitRecoveredHistory(next, clean) {
 							return
 						}
 						failoverErr.NextAccountAction = service.NextAccountRetry

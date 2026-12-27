@@ -147,7 +147,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		return reportedOpenAIFirstTokenMs(firstResponseEnabled, ttftMode, firstResponseMs, firstTokenMs)
 	}
 	firstOutputProgressObserved := false
-	var deliveryObservation openAISSEDeliveryObservation
+	deliveryObservation := openAISSEDeliveryObservation{checkpoint: compactCapture(c)}
 	bufferedWriter := bufio.NewWriterSize(w, 4*1024)
 	var firstOutputStage *openAIFirstOutputStage
 	if stageFirstOutput {
@@ -2241,6 +2241,10 @@ func writeOpenAINonStreamingBody(c *gin.Context, status int, contentType string,
 	}
 	if n != len(body) {
 		return io.ErrShortWrite
+	}
+	if p := compactCapture(c); p != nil && status == http.StatusOK {
+		p.observe(body, "json")
+		p.delivered = true
 	}
 	return c.Request.Context().Err()
 }

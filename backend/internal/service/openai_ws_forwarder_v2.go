@@ -715,7 +715,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	flushBatchSize := s.openAIWSEventFlushBatchSize()
 	flushInterval := s.openAIWSEventFlushInterval()
 	pendingFlushEvents := 0
-	var deliveryObservation openAISSEDeliveryObservation
+	deliveryObservation := openAISSEDeliveryObservation{checkpoint: compactCapture(c)}
 	lastFlushAt := time.Now()
 	flushStreamWriter := func(force bool) {
 		if clientDisconnected || flusher == nil || pendingFlushEvents <= 0 {

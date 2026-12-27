@@ -103,6 +103,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// Compatibility transforms can remove orphan outputs. Require the
 	// original request to be independently safe before a handshake failover.
 	inbound := body
+	if c != nil && isExplicitOpenAICompactContext(c) && account != nil && account.IsOpenAIOAuthLike() && !account.IsOpenAIPassthroughEnabled() {
+		p := &openAICompactCheckpoint{}
+		c.Set(compactCaptureKey, p)
+		defer func() {
+			c.Set(compactCaptureKey, (*openAICompactCheckpoint)(nil))
+			if resultErr == nil && result != nil && !result.ClientDisconnect && c.Writer.Status() == http.StatusOK {
+				s.saveCompactCheckpoint(c.Request.Context(), c, openAIAgentRecoveryFromContext(c.Request.Context()), inbound, p)
+			}
+		}()
+	}
 	preparedCtx, preparedBody, prepareErr := s.prepareOpenAIAgentOAuthReplay(ctx, account, body)
 	if prepareErr != nil {
 		return nil, prepareErr

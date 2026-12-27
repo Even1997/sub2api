@@ -1534,6 +1534,27 @@ func TestOpenAIWSContinuityQuotaTools(t *testing.T) {
 	}
 }
 
+func TestOpenAIWSContinuityQuotaCompact(t *testing.T) {
+	client := issue805Redis(t)()
+	const checkpoint = `{"type":"compaction","id":"cmp_1","encrypted_content":"opaque-prior-only"}`
+	opts := continuityChecks{backup: true, desktop: true, enforceDispatch: true}
+	producer := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string { return []string{continuityCompleted(n, checkpoint)} }, opts)
+	require.Equal(t, "completed", producer.send(t, continuityFrame(continuityGoal+`,{"type":"compaction_trigger"}`, "", "A", "")))
+	socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
+		if n == 1 {
+			return []string{continuityQuota}
+		}
+		return []string{continuityCompleted(n, continuityAnswer)}
+	}, opts)
+	require.Equal(t, "completed", socket.send(t, continuityFrame(checkpoint+`,{"role":"user","content":"继续"}`, "", "A", "")))
+	frames := socket.received()
+	require.Len(t, frames, 2)
+	require.Contains(t, frames[0], "opaque-prior-only")
+	require.NotContains(t, frames[1], "opaque-prior-only")
+	require.Contains(t, frames[1], "task 472")
+	require.Equal(t, 1, socket.backupWrites)
+}
+
 func TestOpenAIWSContinuityQuotaInitialToolHistory(t *testing.T) {
 	client := issue805Redis(t)()
 	socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
@@ -1797,6 +1818,14 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 		{"completed_history", []string{continuityQuota}, 2, true},
 		{"completed_search_history", []string{continuityQuota}, 2, true},
 		{"opaque_prior", []string{continuityQuota}, 2, true},
+		{"compact_resume", []string{continuityQuota}, 2, true},
+		{"compact_other_session", []string{continuityQuota}, 2, false},
+		{"compact_no_backup", []string{continuityQuota}, 2, false},
+		{"compact_other_checkpoint", []string{continuityQuota}, 2, false},
+		{"compact_no_new_user", []string{continuityQuota}, 2, false},
+		{"compact_expired", []string{continuityQuota}, 2, false},
+		{"compact_corrupt", []string{continuityQuota}, 2, false},
+		{"compact_empty_fields", []string{continuityQuota}, 2, true},
 		{"mixed_result", []string{continuityQuota}, 2, true},
 		{"local_tools", []string{continuityQuota}, 2, true},
 		{"foreign_tools", []string{continuityQuota}, 2, false},
@@ -1844,6 +1873,48 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 			defer server.Close()
 			h, httpOut := newDesktopSSEQuotaHarness(t, server, client, tc.accounts)
 			input := continuityGoal
+			if strings.HasPrefix(tc.name, "compact_") {
+				const checkpoint = `{"type":"compaction","id":"cmp_test","encrypted_content":"opaque-prior-only","summary":[],"content":null}`
+				h.cfg.JWT.Secret = strings.Repeat("x", 32)
+				input = checkpoint + `,{"role":"user","content":"继续"}`
+				if tc.name == "compact_empty_fields" {
+					input = checkpoint + "," + continuityCall + "," + continuityOutput + "," + continuityGoal
+				} else if tc.name != "compact_no_backup" {
+					producer, _ := newHTTPContinuity(t, client, &continuityHTTPUpstream{first: checkpoint}, httpContinuityPolicy, issue715Accounts()[0])
+					producer.cfg.JWT.Secret = h.cfg.JWT.Secret
+					producer.cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = true
+					sent := httpContinuityRequest(t, producer, true, strings.Join([]string{continuityGoal, continuityCall, continuityOutput, `{"type":"compaction_trigger"}`}, ","), func(c *gin.Context) {
+						if tc.name == "compact_other_session" {
+							c.Request.Header.Set("session_id", "another")
+							c.Request.Header.Set("thread-id", "another")
+						}
+					})
+					require.Equal(t, 200, sent.Code, sent.Body.String())
+					require.Contains(t, sent.Body.String(), "opaque-prior-only")
+					keys, err := client.Keys(t.Context(), "openai_readable_shadow:v1:*").Result()
+					require.NoError(t, err)
+					require.Len(t, keys, 1)
+					value, err := client.Get(t.Context(), keys[0]).Result()
+					require.NoError(t, err)
+					require.NotContains(t, value, "task 472")
+					require.NotContains(t, value, "lookup marker")
+					require.NotContains(t, value, "opaque-prior-only")
+					ttl, err := client.PTTL(t.Context(), keys[0]).Result()
+					require.NoError(t, err)
+					require.Positive(t, ttl)
+					require.LessOrEqual(t, ttl, service.OpenAIReadableShadowTTL)
+					switch tc.name {
+					case "compact_no_new_user":
+						input = continuityGoal + "," + checkpoint
+					case "compact_other_checkpoint":
+						input = strings.Replace(input, "opaque-prior-only", "unknown", 1)
+					case "compact_expired":
+						require.NoError(t, client.Expire(t.Context(), keys[0], 0).Err())
+					case "compact_corrupt":
+						require.NoError(t, client.Set(t.Context(), keys[0], "bm90IGEgY2hlY2twb2ludA", ttl).Err())
+					}
+				}
+			}
 			if tc.name == "text_history" {
 				input += "," + continuityAnswer + "," + continuityGoal
 			}
@@ -1881,10 +1952,20 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					c.Request.Header.Set("x-codex-turn-state", "bound-to-account")
 				}
 			})
-			recoveredHistory := tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools" || tc.name == "opaque_prior" || tc.name == "mixed_result"
+			recoveredHistory := tc.name == "compact_resume" || tc.name == "compact_empty_fields" || tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools" || tc.name == "opaque_prior" || tc.name == "mixed_result"
 			if recoveredHistory {
 				require.Equal(t, []int64{2}, httpOut.ids, rec.Body.String())
-				assertQuotaHistory(t, httpOut.bodies[0])
+				if tc.name == "compact_resume" {
+					raw := httpOut.bodies[0]
+					require.Contains(t, raw, "task 472")
+					require.Contains(t, raw, "lookup marker 937")
+					require.NotContains(t, raw, "opaque-prior-only")
+					require.False(t, gjson.Get(raw, `input.#(type=="function_call")`).Exists())
+					require.Equal(t, "assistant", gjson.Get(raw, "input.0.role").Str)
+					require.Equal(t, "继续", gjson.Get(raw, "input.1.content").Str)
+				} else {
+					assertQuotaHistory(t, httpOut.bodies[0])
+				}
 				if tc.name == "mixed_result" {
 					require.NotContains(t, httpOut.bodies[0], "PRIVATE_IMAGE")
 					require.Contains(t, httpOut.bodies[0], "attachment")

@@ -68,6 +68,8 @@ type openAIWSAgentRecovery struct {
 	completedBridge                  openAIWSBridgeResponseAnchor
 	deliveredTools                   map[string]openAIWSDeliveredTool
 	pendingTools                     map[string]openAIWSDeliveredTool
+	compact                          *openAICompactCheckpoint
+	compactSource                    []byte
 	localHistory                     openAIWSLocalHistory
 	historyReserved                  int64
 	continuity, responsePublished    bool
@@ -277,6 +279,7 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 	if r.responsePublished && r.request != nil {
 		last = r.request.delivery
 	}
+	r.compact, r.compactSource = nil, nil
 	r.itemDone = nil
 	r.pendingTools = nil
 	r.responsePublished = false
@@ -507,6 +510,10 @@ func (r *openAIWSAgentRecovery) begin(account *Account, source, payload []byte, 
 	r.finish = finish
 	if r.continuity && mode == "ctx_pool" && r.request.delivery != nil && wsContinuity(ctx).matches(r.request) {
 		r.request.delivery.wsToolReceipts = make(map[string]string)
+		if wsContinuity(ctx).history && account.IsOpenAIOAuthLike() && len(source) <= openAIWSLocalHistoryLimit && HasCompactionTriggerInInput(source) && HasCompactionTriggerInInput(payload) {
+			r.compact = &openAICompactCheckpoint{}
+			r.compactSource = bytes.Clone(source)
+		}
 	}
 	if r.turnRepair != nil {
 		// Stage the verified root, never the pointer-bearing delta. A future
@@ -575,6 +582,7 @@ func (r *openAIWSAgentRecovery) write(payload []byte, write func() error) error 
 		r.finish = nil
 		return err
 	}
+	r.compact.observe(payload, event)
 	if r.localHistory.pending != nil {
 		r.localHistory.outputBytes += len(payload)
 		if r.localHistory.outputBytes > openAIWSLocalHistoryLimit {
@@ -632,6 +640,13 @@ func (r *openAIWSAgentRecovery) write(payload []byte, write func() error) error 
 			r.sealReconnectCalls(responseID)
 		}
 		r.finish(completed)
+		if r.compact != nil {
+			if completed {
+				r.compact.delivered = true
+				r.service.saveCompactCheckpoint(ctx, r.c, request, r.compactSource, r.compact)
+			}
+			r.compact, r.compactSource = nil, nil
+		}
 		r.responsePublished = completed && responseID != ""
 		if completed {
 			r.completedResponse, r.completedAccount, r.completedModel = responseID, request.delivery.binding.accountID, request.model
@@ -904,7 +919,23 @@ func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []
 	if err != nil || len(body) > openAIWSLocalHistoryLimit || ctx.Err() != nil {
 		return failure
 	}
-	if !h.claimedResults && !reportedHistory && !openAIWSQuotaText(source) {
+	// Local history has already replaced opaque checkpoints with placeholders.
+	// Consult the exact original first frame, never a delta or a later turn.
+	firstCompact := turn == 1 && !h.claimedResults && (gjson.GetBytes(source, `input.#(type=="compaction")`).Exists() || gjson.GetBytes(source, `input.#(type=="compaction_summary")`).Exists())
+	if firstCompact {
+		var why string
+		body, why = r.service.quotaHistoryWithCheckpoint(ctx, r.c, req, source)
+		if why != "" {
+			reason = why
+			return failure
+		}
+		if model != "" {
+			body, err = sjson.SetBytes(body, "model", model)
+			if err != nil || len(body) > openAIWSLocalHistoryLimit {
+				return failure
+			}
+		}
+	} else if !h.claimedResults && !reportedHistory && !openAIWSQuotaText(source) {
 		// A current declaration may carry a local reference. Validate it
 		// separately from the prior prefix and require an independent task.
 		if !h.scopedTools || !openAI409HasReadableIntent(source) {
@@ -915,7 +946,7 @@ func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []
 			return failure
 		}
 	}
-	if h.claimedResults || reportedHistory || !openAIWSQuotaText(body) {
+	if !firstCompact && (h.claimedResults || reportedHistory || !openAIWSQuotaText(body)) {
 		var why string
 		body, why = openAIWSQuotaHistory(body)
 		if why != "" {
@@ -1069,19 +1100,12 @@ func openAIWSQuotaHistorySource(source []byte) ([]byte, string) {
 			if status := item.Get("status"); status.Exists() && status.Str != "completed" {
 				return nil, "compaction_incomplete"
 			}
-			if !content.Exists() && !summary.Exists() && i < lastUser && openAIWSExplicitGoal(items[lastUser].Get("content")) {
-				// Only a historical, ciphertext-only checkpoint can be lost.
-				// The current user task must stand on its own.
-				opaque := item.Get("encrypted_content")
-				if opaque.Type != gjson.String || strings.TrimSpace(opaque.Str) == "" {
-					return nil, "compaction_unreadable"
+			if openAICompactEmpty(content) && openAICompactEmpty(summary) {
+				if _, why := openAICompactDigest(item); why != "" {
+					return nil, why
 				}
-				for field := range item.Map() {
-					switch field {
-					case "type", "id", "status", "encrypted_content":
-					default:
-						return nil, "compaction_unreadable"
-					}
+				if i >= lastUser || !openAIWSExplicitGoal(items[lastUser].Get("content")) {
+					return nil, "compaction_needs_context"
 				}
 				data, _ := json.Marshal(map[string]string{"type": "message", "role": "assistant", "content": openAIHistoricalCiphertextOmitted})
 				projected = append(projected, string(data))
@@ -1091,7 +1115,7 @@ func openAIWSQuotaHistorySource(source []byte) ([]byte, string) {
 			if !openAIReadableShadowTextOnly(content) || !openAIReadableShadowTextOnly(summary) ||
 				(!openAI409ReadableText(content) && !openAI409ReadableText(summary)) ||
 				openAIWSModelFailureHasCiphertext(content, 0) || openAIWSModelFailureHasCiphertext(summary, 0) {
-				return nil, "compaction_unreadable"
+				return nil, "compaction_unsupported_summary"
 			}
 		case "web_search_call":
 			id = item.Get("id").Str

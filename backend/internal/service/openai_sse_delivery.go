@@ -10,8 +10,9 @@ import (
 // Observe only complete data events, independently of semantic TTFT and of
 // heartbeat flushes. Buffered complete events retain their actual flush time.
 type openAISSEDeliveryObservation struct {
-	eventData bool
-	complete  bool
+	checkpoint *openAICompactCheckpoint
+	eventData  bool
+	complete   bool
 }
 
 func (o *openAISSEDeliveryObservation) data(payload []byte, eventType string) {
@@ -22,6 +23,7 @@ func (o *openAISSEDeliveryObservation) data(payload []byte, eventType string) {
 	case "keepalive", "heartbeat", "ping", "pong":
 		return
 	}
+	o.checkpoint.observe(payload, eventType)
 	o.eventData = true
 }
 
@@ -32,6 +34,9 @@ func (o *openAISSEDeliveryObservation) boundary() {
 
 func (o *openAISSEDeliveryObservation) flushed(ctx context.Context) {
 	if o.complete {
+		if o.checkpoint != nil && o.checkpoint.terminal && !o.eventData {
+			o.checkpoint.delivered = true
+		}
 		requesttiming.SSEEventFlushed(ctx)
 		o.complete = false
 	}
@@ -40,5 +45,8 @@ func (o *openAISSEDeliveryObservation) flushed(ctx context.Context) {
 // discard abandons the current incomplete or suppressed event without losing
 // a previously buffered complete event that has yet to be flushed.
 func (o *openAISSEDeliveryObservation) discard() {
+	if o.checkpoint != nil && o.eventData {
+		o.checkpoint.invalid = true
+	}
 	o.eventData = false
 }

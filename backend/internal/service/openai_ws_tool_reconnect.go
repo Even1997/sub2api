@@ -29,10 +29,14 @@ type openAIWSCallBatch struct {
 }
 
 func (s *OpenAIGatewayService) wsCallCipher() cipher.AEAD {
+	return s.recoveryCipher("sub2api/ws-tool-reconnect/v1")
+}
+
+func (s *OpenAIGatewayService) recoveryCipher(purpose string) cipher.AEAD {
 	if s.cfg == nil || len(strings.TrimSpace(s.cfg.JWT.Secret)) < 32 {
 		return nil
 	}
-	key, err := hkdf.Key(sha256.New, []byte(s.cfg.JWT.Secret), nil, "sub2api/ws-tool-reconnect/v1", 32)
+	key, err := hkdf.Key(sha256.New, []byte(s.cfg.JWT.Secret), nil, purpose, 32)
 	if err != nil {
 		return nil
 	}
