@@ -47,6 +47,30 @@ func TestOpenAIWSQuotaReplayable(t *testing.T) {
 	}
 }
 
+func TestOpenAIWSQuotaToolAttachments(t *testing.T) {
+	const call = `{"type":"custom_tool_call","call_id":"one","name":"lookup","input":"test"}`
+	const result = `{"type":"custom_tool_call_output","call_id":"one","output":[{"type":"input_file","file_id":"file_secret"}]}`
+	build := func(value string) ([]byte, string) {
+		return openAIWSQuotaHistory([]byte(`{"input":[{"role":"user","content":"Review the file"},` + call + "," + value + "]}"))
+	}
+	clean, why := build(result)
+	require.Empty(t, why)
+	require.NotContains(t, string(clean), "file_secret")
+	require.Contains(t, string(clean), "attachment unavailable")
+	require.Equal(t, "assistant", gjson.GetBytes(clean, "input.1.role").Str)
+	for _, bad := range []string{
+		strings.Replace(result, "one", "other", 1), result + "," + result,
+		strings.Replace(result, "input_file", "unknown", 1),
+		strings.Replace(result, "file_id", "encrypted_content", 1),
+		strings.Replace(result, `"output":`, `"status":"in_progress","output":`, 1),
+		strings.Replace(result, `"output":`, `"output":null,"output":`, 1),
+	} {
+		unsafe, reason := build(bad)
+		require.NotEmpty(t, reason)
+		require.Empty(t, unsafe)
+	}
+}
+
 func TestOpenAIWSQuotaHistoryFences(t *testing.T) {
 	for _, goal := range []string{"继续", "continue", ""} {
 		history, why := openAIWSQuotaHistory([]byte(`{"input":[{"type":"compaction","encrypted_content":"secret"},{"role":"user","content":"` + goal + `"}]}`))

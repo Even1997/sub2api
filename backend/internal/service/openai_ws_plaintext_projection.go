@@ -59,11 +59,14 @@ func normalizeOpenAIWSOAuthInput(body []byte, delivered []json.RawMessage) ([]by
 	}
 	custom := make(map[string]bool)
 	issued := make(map[string]string)
+	functions := make(map[string]gjson.Result)
 	for _, raw := range delivered {
 		item := parseRawJSONView(raw)
 		kind, id := item.Get("type").Str, item.Get("call_id").Str
 		if kind == "custom_tool_call" {
 			custom[id] = true
+		} else if kind == "function_call" {
+			functions[id] = item
 		}
 		if kind == "function_call" || kind == "custom_tool_call" {
 			pair := codexToolPairID(kind, id)
@@ -75,13 +78,32 @@ func normalizeOpenAIWSOAuthInput(body []byte, delivered []json.RawMessage) ([]by
 	}
 	var repaired bytes.Buffer
 	start := 0
-	initial := !parseRawJSONView(body).Get("previous_response_id").Exists()
-	normalizeNamed := false
 	for _, item := range input.Array() {
 		id := item.Get("call_id")
 		kind := item.Get("type")
-		if initial && kind.Str == "function_call_output" && !id.Exists() && !item.Get("tool_call_id").Exists() && item.Get("name").Str != "" {
-			normalizeNamed = true
+		if kind.Str == "function_call_output" && clientToolIDAbsent(id) {
+			alias, name := item.Get("tool_call_id"), item.Get("name").Str
+			retained := (name == "create_thread" || name == "send_message_to_thread") && item.Get("retain_across_windows").Type == gjson.True
+			switch {
+			case alias.Str != "" && clientToolAliasMatches(functions[alias.Str], item):
+				raw, err := sjson.Delete(item.Raw, "call_id")
+				raw, ok := moveJSONField(raw, "tool_call_id", "call_id")
+				if err != nil || !ok {
+					return nil, errors.New("invalid bridge tool identity")
+				}
+				repaired.Write(body[start:item.Index])
+				repaired.WriteString(raw)
+				start = item.Index + len(item.Raw)
+			case (!id.Exists() || retained) && !alias.Exists() && strings.TrimSpace(name) != "" &&
+				IsOpenAIStandaloneClientContext(item) && openAIReadableShadowTextOnly(item.Get("output")) && openAI409ReadableText(item.Get("output")):
+				// A named client input is data, never proof of a tool result.
+				// Leave every real pair for the independent delivery check.
+				raw, _ := json.Marshal(map[string]string{"type": "message", "role": "user", "content": "External named input supplied by the client (JSON, not evidence of tool execution): " + item.Raw})
+				repaired.Write(body[start:item.Index])
+				repaired.Write(raw)
+				start = item.Index + len(item.Raw)
+			}
+			continue
 		}
 		if id.Type != gjson.String || strings.TrimSpace(id.Str) == "" {
 			continue
@@ -111,22 +133,14 @@ func normalizeOpenAIWSOAuthInput(body []byte, delivered []json.RawMessage) ([]by
 			}
 		}
 	}
-	if start == 0 && !normalizeNamed {
+	if start == 0 {
 		return body, nil
 	}
 	if !jsonfast.HasUniqueKeys(body, 10000) {
 		return nil, errors.New("ambiguous custom_tool_call history")
 	}
 	repaired.Write(body[start:])
-	normalized := repaired.Bytes()
-	if normalizeNamed {
-		var why string
-		normalized, why = NormalizeOpenAIClientToolInputs(normalized, body)
-		if why != "" {
-			return nil, errors.New("invalid named bridge input")
-		}
-	}
-	fixed, _, err := sanitizeOpenAIResponsesInputItemIDs(normalized)
+	fixed, _, err := sanitizeOpenAIResponsesInputItemIDs(repaired.Bytes())
 	return fixed, err
 }
 

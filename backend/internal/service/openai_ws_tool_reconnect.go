@@ -53,28 +53,63 @@ func (d *openAIAgentRecoveryDelivery) localToolReceipt(key string) string {
 
 // A client may append a new message to a result batch. Every result must
 // still consume exactly one receipt from the immediately preceding delivery.
-func (d *openAIAgentRecoveryDelivery) completeQuotaSubmission(source []byte, proofs map[string]string) bool {
+func (d *openAIAgentRecoveryDelivery) completeQuotaSubmission(source, payload []byte, proofs map[string]string, h *openAIWSLocalHistory) []byte {
 	if len(proofs) == 0 || len(proofs) != len(d.tools) || len(proofs) != len(d.wsToolReceipts) {
-		return false
+		return nil
+	}
+	// Derive only the compatibility edits that the ingress makes. A
+	// changed result or prompt must never pass as a metadata change.
+	if !openAIEncryptedJSONUnambiguous(source) || !openAIEncryptedJSONUnambiguous(payload) {
+		return nil
+	}
+	clean, _, err := normalizeOpenAIOAuthResponsesCompatibilityBody(source)
+	if err != nil {
+		return nil
+	}
+	clean, _, err = sanitizeOpenAIResponsesInputItemIDs(clean)
+	if err != nil {
+		return nil
+	}
+	actual := openAIAgentRecoveryInputDigest(payload)
+	if actual == ([32]byte{}) || (actual != openAIAgentRecoveryInputDigest(clean) && actual != openAIAgentRecoveryInputDigest(source)) {
+		return nil
+	}
+	normalized, err := normalizeOpenAIWSOAuthInput(clean, h.committed[h.outputStart:])
+	if err != nil {
+		return nil
+	}
+	items := parseRawJSONView(normalized).Get("input").Array()
+	if len(items) > len(h.committed) {
+		prefix := make([]json.RawMessage, len(h.committed))
+		for i := range prefix {
+			prefix[i] = json.RawMessage(items[i].Raw)
+		}
+		if openAIWSRawItemsHasPrefix(prefix, h.committed) {
+			items = items[len(prefix):]
+		}
 	}
 	seen := make(map[string]bool, len(proofs))
-	for _, item := range parseRawJSONView(source).Get("input").Array() {
+	for _, item := range items {
 		switch item.Get("type").Str {
 		case "function_call_output", "custom_tool_call_output":
 			key := d.request.toolKey(item.Get("call_id").Str)
-			if seen[key] || !strings.HasPrefix(proofs[key], "local:") || proofs[key] != d.wsToolReceipts[key] || !d.tools[key].complete {
-				return false
+			if seen[key] || !strings.HasPrefix(proofs[key], "local:") || proofs[key] != d.wsToolReceipts[key] ||
+				!d.tools[key].complete || d.tools[key].kind+"_output" != item.Get("type").Str || item.Get("output").Type == gjson.Null {
+				return nil
 			}
 			seen[key] = true
 		case "", "message":
-			if item.Get("role").Str != "user" || !openAIWSPlainItem([]byte(item.Raw)) || !openAI409ReadableText(item.Get("content")) {
-				return false
+			if !openAIWSPlainItem([]byte(item.Raw)) || !openAI409ReadableText(item.Get("content")) {
+				return nil
 			}
 		default:
-			return false
+			return nil
 		}
 	}
-	return len(seen) == len(proofs)
+	if len(seen) != len(proofs) {
+		return nil
+	}
+	return normalized
 }
 
 func (d *openAIAgentRecoveryDelivery) submittedWSReceipts(source []byte) map[string]string {

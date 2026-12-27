@@ -33,6 +33,13 @@ func TestOAuthBridgeToolContinuation(t *testing.T) {
 		valid                bool
 	}{
 		{"short", "", result, true},
+		{"result_alias_field", "", strings.Replace(result, "call_id", "tool_call_id", 1), true},
+		{"named_delta", "", `{"type":"function_call_output","name":"task","output":"external note"},` + result, true},
+		{"thread_delta", "", result + `,{"type":"function_call_output","name":"create_thread","retain_across_windows":true,"call_id":"","output":"external note"}`, true},
+		{"named_only_cannot_replace", "", `{"type":"function_call_output","name":"task","output":"external note"}`, false},
+		{"alias_field_foreign", "", `{"type":"function_call_output","tool_call_id":"other","output":"answer"}`, false},
+		{"alias_field_mismatch", "", `{"type":"function_call_output","tool_call_id":"call_pending","name":"other","output":"answer"}`, false},
+		{"null_output", "", strings.Replace(result, `"answer"`, "null", 1), false},
 		{"external_input", `{"type":"function_call_output","name":"task","output":"external note"},`, result, true},
 		{"alias_foreign", "", strings.Replace(result, "call_pending", "arbitrary_pending", 1), false},
 		{"ambiguous_issuer", "", result, false},
@@ -122,7 +129,7 @@ func TestOAuthBridgeToolContinuation(t *testing.T) {
 			}
 			require.Equal(t, "resp_2", gjson.GetBytes(second, "response.id").String(), string(second))
 			require.Len(t, bodies, 2)
-			if tc.name == "external_input" {
+			if tc.name == "external_input" || tc.name == "named_delta" || tc.name == "thread_delta" {
 				require.Equal(t, 1, strings.Count(string(bodies[1]), "external note"))
 			}
 			require.NotContains(t, string(bodies[1]), "internal_chat_message_metadata_passthrough")

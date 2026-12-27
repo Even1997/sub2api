@@ -1455,13 +1455,27 @@ const continuityQuota = `{"type":"error","status_code":429,"headers":{},"error":
 const continuityPriorReasoning = `{"type":"reasoning","encrypted_content":"opaque-prior-only","summary":[]}`
 const quotaTools = `{"type":"additional_tools","id":"at_01a27eae-8199-71c3-b9ca-174bb9204d26","role":"developer","tools":[{"type":"function","name":"extra_lookup","parameters":{"type":"object"}}]},{"type":"item_reference","id":"at_01a27eae-8199-71c3-b9ca-174bb9204d26"}`
 
+const quotaMixedOutput = `{"type":"function_call_output","call_id":"call_once","output":[{"type":"input_text","text":"lookup marker 937"},{"type":"input_image","image_url":"data:image/png;base64,PRIVATE_IMAGE"}]}`
+
 func TestOpenAIWSContinuityQuotaTools(t *testing.T) {
 	clients := issue805Redis(t)
-	for _, name := range []string{"declarations", "current_tools", "result", "lite_result", "result_and_goal", "local_receipt"} {
+	for _, name := range []string{"declarations", "current_tools", "result", "lite_result", "result_and_goal", "local_receipt", "mixed_result", "result_and_context", "result_alias", "full_history", "metadata"} {
 		t.Run(name, func(t *testing.T) {
 			client := clients()
 			require.NoError(t, client.FlushDB(t.Context()).Err())
 			history, answer, delta := continuityGoal, continuityCall, continuityOutput
+			switch name {
+			case "mixed_result":
+				delta = quotaMixedOutput
+			case "result_and_context":
+				delta += `,{"role":"developer","content":"Use short sentences."}`
+			case "result_alias":
+				delta = strings.Replace(delta, "call_once", "fc_once", 1)
+			case "full_history":
+				delta = continuityGoal + "," + continuityCall + "," + continuityOutput
+			case "metadata":
+				delta = strings.Replace(delta, `"output":`, `"id":"invalid_id","internal_chat_message_metadata_passthrough":{"private":true},"output":`, 1)
+			}
 			if name == "local_receipt" {
 				answer = strings.Replace(answer, `"status":`, `"metadata":{},"status":`, 1)
 			}
@@ -1500,6 +1514,14 @@ func TestOpenAIWSContinuityQuotaTools(t *testing.T) {
 				require.NotContains(t, frames[2], "item_reference")
 			} else {
 				assertQuotaHistory(t, frames[2])
+				require.NotContains(t, frames[2], "internal_chat_message_metadata_passthrough")
+				if name == "result_and_context" {
+					require.Equal(t, 1, strings.Count(frames[2], "Use short sentences."))
+				}
+				if name == "mixed_result" {
+					require.NotContains(t, frames[2], "PRIVATE_IMAGE")
+					require.Contains(t, frames[2], "attachment")
+				}
 				if name == "result_and_goal" {
 					require.Equal(t, 1, strings.Count(frames[2], "Explain the project status"))
 				}
@@ -1510,6 +1532,24 @@ func TestOpenAIWSContinuityQuotaTools(t *testing.T) {
 			require.Equal(t, "completed", socket.send(t, frame(continuityGoal, "resp_continuity_3")))
 		})
 	}
+}
+
+func TestOpenAIWSContinuityQuotaInitialToolHistory(t *testing.T) {
+	client := issue805Redis(t)()
+	socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
+		if n == 1 {
+			return []string{continuityQuota}
+		}
+		return []string{continuityCompleted(n, continuityAnswer)}
+	}, continuityChecks{backup: true, desktop: true, enforceDispatch: true})
+	first := strings.Join([]string{continuityGoal, continuityCall, quotaMixedOutput, continuityAnswer, `{"role":"user","content":"Summarize task 472"}`}, ",")
+	require.Equal(t, "completed", socket.send(t, continuityFrame(first, "", "A", "")))
+	frames := socket.received()
+	require.Len(t, frames, 2)
+	require.Equal(t, 1, socket.backupWrites)
+	require.Contains(t, frames[1], "Summarize task 472")
+	require.NotContains(t, frames[1], "PRIVATE_IMAGE")
+	assertQuotaHistory(t, frames[1])
 }
 
 func TestOpenAIWSContinuityQuotaCompletedHistory(t *testing.T) {
@@ -1757,6 +1797,7 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 		{"completed_history", []string{continuityQuota}, 2, true},
 		{"completed_search_history", []string{continuityQuota}, 2, true},
 		{"opaque_prior", []string{continuityQuota}, 2, true},
+		{"mixed_result", []string{continuityQuota}, 2, true},
 		{"local_tools", []string{continuityQuota}, 2, true},
 		{"foreign_tools", []string{continuityQuota}, 2, false},
 		{"incomplete_search", []string{continuityQuota}, 2, false},
@@ -1813,6 +1854,9 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 			if tc.name == "opaque_prior" {
 				input = strings.Join([]string{`{"type":"compaction","encrypted_content":"opaque-prior-only"}`, continuityCall, continuityOutput, continuityGoal}, ",")
 			}
+			if tc.name == "mixed_result" {
+				input = strings.Join([]string{continuityGoal, continuityCall, quotaMixedOutput, continuityGoal}, ",")
+			}
 			if tc.name == "completed_search_history" || tc.name == "incomplete_search" {
 				const search = `{"type":"tool_search_call","call_id":"call_search","execution":"client","status":"completed","arguments":{"query":"find project tools"}}`
 				const found = `{"type":"tool_search_output","call_id":"call_search","execution":"client","status":"completed","tools":[{"type":"function","name":"fixture_search_hit"}]}`
@@ -1837,10 +1881,14 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					c.Request.Header.Set("x-codex-turn-state", "bound-to-account")
 				}
 			})
-			recoveredHistory := tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools" || tc.name == "opaque_prior"
+			recoveredHistory := tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools" || tc.name == "opaque_prior" || tc.name == "mixed_result"
 			if recoveredHistory {
 				require.Equal(t, []int64{2}, httpOut.ids, rec.Body.String())
 				assertQuotaHistory(t, httpOut.bodies[0])
+				if tc.name == "mixed_result" {
+					require.NotContains(t, httpOut.bodies[0], "PRIVATE_IMAGE")
+					require.Contains(t, httpOut.bodies[0], "attachment")
+				}
 				if tc.name == "opaque_prior" {
 					require.Contains(t, httpOut.bodies[0], "Historical encrypted content omitted")
 					require.NotContains(t, httpOut.bodies[0], "opaque-prior-only")
