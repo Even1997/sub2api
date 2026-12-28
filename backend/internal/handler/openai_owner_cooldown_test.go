@@ -7,16 +7,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
+	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 func TestOpenAIOwnerCooldownHTTP(t *testing.T) {
@@ -278,6 +281,152 @@ func TestOpenAIOwnerCooldownLongSession(t *testing.T) {
 		for _, key := range keys {
 			require.Greater(t, client.PTTL(t.Context(), key).Val(), 23*time.Hour, pattern)
 		}
+	}
+}
+
+func TestOpenAIOwnerCooldownHistory(t *testing.T) {
+	clients := issue805Redis(t)
+	for _, mode := range []string{"failed", "conflict", "quota", "tampered_result", "tampered_call", "reordered", "latest_failed", "missing_later", "legacy", "disabled", "audit", "late_change"} {
+		t.Run(mode, func(t *testing.T) {
+			client := clients()
+			ctx := t.Context()
+			require.NoError(t, client.FlushDB(ctx).Err())
+			accounts := issue715Accounts()
+			const task = "Check the project status for task 472."
+			agent := strings.Replace(issue715Agent, "Task: update ledger\\nPayload:\\n", task, 1)
+			calls, results := continuityBatch(50)
+			// Match both production history sizes, spanning multiple Redis reads.
+			total := 94
+			if mode == "conflict" {
+				total = 255
+			}
+			more, outputs := continuityBatch(44)
+			more = strings.ReplaceAll(more, "call_batch_", "call_more_")
+			outputs = strings.ReplaceAll(outputs, "call_batch_", "call_more_")
+			history := strings.Join([]string{continuityGoal, agent, calls, results}, ",")
+			var extraCalls, extraResults []string
+			for left := total - 94; left > 0; left -= 54 {
+				c, o := continuityBatch(min(54, left))
+				prefix := fmt.Sprintf("call_extra_%d_", left)
+				extraCalls = append(extraCalls, strings.ReplaceAll(c, "call_batch_", prefix))
+				extraResults = append(extraResults, strings.ReplaceAll(o, "call_batch_", prefix))
+			}
+			up := &continuityHTTPUpstream{reply: func(n int) (*http.Response, error) {
+				if n == 1 {
+					return continuityHTTPCompleted(n, agent+","+calls), nil
+				}
+				if n <= 1+len(extraCalls) {
+					return continuityHTTPCompleted(n, extraCalls[n-2]), nil
+				}
+				switch n - len(extraCalls) {
+				case 2:
+					return continuityHTTPCompleted(n, more), nil
+				case 3:
+					if mode == "quota" {
+						return &http.Response{StatusCode: 429, Header: http.Header{"Content-Type": {"application/json"}},
+							Body: io.NopCloser(strings.NewReader(`{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":666}}`))}, nil
+					}
+				}
+				return continuityHTTPCompleted(n, continuityAnswer), nil
+			}}
+			seed, _ := newHTTPContinuity(t, client, up, httpContinuityPolicy, accounts[0])
+			seed.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+			const pattern = "openai_tool_provenance:v1:*"
+			require.Equal(t, 200, httpContinuityRequest(t, seed, true, continuityGoal).Code)
+			old := client.Keys(ctx, pattern).Val()
+			require.Len(t, old, 50)
+			for i, batch := range extraCalls {
+				require.Equal(t, 200, httpContinuityRequest(t, seed, true, history).Code)
+				history += "," + batch + "," + extraResults[i]
+			}
+			require.Equal(t, 200, httpContinuityRequest(t, seed, true, history).Code)
+			state := "conflict"
+			if mode == "failed" {
+				state = "failed"
+			}
+			require.NoError(t, client.Set(ctx, old[0], state, time.Minute).Err())
+			input := strings.Join([]string{history, more, outputs}, ",")
+			policy := httpContinuityPolicy
+			switch mode {
+			case "tampered_result":
+				input = strings.Replace(input, "lookup marker 937", "changed marker", 1)
+			case "tampered_call":
+				input = strings.ReplaceAll(input, "9007199254740993", "42")
+			case "reordered":
+				input = strings.Join([]string{continuityGoal, agent, calls, more, results, outputs}, ",")
+			case "disabled":
+				policy = "{}"
+			case "latest_failed", "missing_later", "legacy":
+				keys := client.Keys(ctx, pattern).Val()
+				require.Len(t, keys, 94)
+				for _, key := range keys {
+					if slices.Contains(old, key) {
+						continue
+					}
+					switch mode {
+					case "latest_failed":
+						require.NoError(t, client.Set(ctx, key, "failed", time.Minute).Err())
+					case "missing_later":
+						require.NoError(t, client.Del(ctx, key).Err())
+					case "legacy":
+						raw, err := sjson.Delete(client.Get(ctx, key).Val(), "prior_input")
+						require.NoError(t, err)
+						require.NoError(t, client.Set(ctx, key, raw, time.Minute).Err())
+					}
+				}
+			}
+			if mode != "quota" {
+				until := time.Now().Add(time.Hour)
+				accounts[0].RateLimitResetAt = &until
+			}
+			next, _ := newHTTPContinuity(t, clients(), up, policy, accounts...)
+			next.cfg.Gateway.OpenAIAgentDispatchMode = "enforce"
+			seen := 0
+			if mode == "quota" || mode == "audit" || mode == "late_change" {
+				audit := &httpContinuityAudit{recoveredWSAuditPrompt: &recoveredWSAuditPrompt{}, block: mode == "audit", inspect: func(ctx context.Context, req securityaudit.Request) {
+					seen++
+					require.True(t, req.NoBodyRetention && service.HasRecoveredContextPrivacy(ctx))
+					if mode == "late_change" {
+						state = "failed"
+						require.NoError(t, client.Set(ctx, old[0], state, time.Minute).Err())
+					}
+				}}
+				next.contentModerationService = continuityModeration()
+				next.securityAuditCoordinator = securityaudit.NewCoordinator(securityaudit.NewLegacyModerationAdapter(next.contentModerationService), audit)
+			}
+			reply := httpContinuityRequest(t, next, true, input)
+			if mode == "quota" || mode == "audit" || mode == "late_change" {
+				require.Equal(t, 1, seen)
+			}
+			require.Equal(t, state, client.Get(ctx, old[0]).Val())
+			if mode == "audit" {
+				require.Contains(t, reply.Body.String(), "prompt_guard_blocked")
+				require.Equal(t, []int64{1, 1}, up.ids)
+				return
+			}
+			if mode != "failed" && mode != "conflict" && mode != "quota" {
+				require.Equal(t, http.StatusConflict, reply.Code, reply.Body.String())
+				require.Equal(t, []int64{1, 1}, up.ids)
+				return
+			}
+			require.Equal(t, 200, reply.Code, reply.Body.String())
+			want := []int64{1, 1}
+			for range extraCalls {
+				want = append(want, 1)
+			}
+			if mode == "quota" {
+				want = append(want, 1)
+			}
+			require.Equal(t, append(want, 2), up.ids)
+			wire := up.bodies[len(up.bodies)-1]
+			require.Equal(t, total, strings.Count(wire, "unverified data"))
+			require.Equal(t, total, strings.Count(wire, "lookup marker 937"))
+			require.Equal(t, 1, strings.Count(wire, task))
+			require.NotContains(t, wire, "fixture-task-reference-715")
+			for _, item := range gjson.Get(wire, "input").Array() {
+				require.NotContains(t, item.Get("type").Str, "call")
+			}
+		})
 	}
 }
 

@@ -1224,6 +1224,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					err = rebuildErr
 				} else if changed {
 					if mapErr := applyReadableRebuild(next, clean, "selection"); mapErr == nil {
+						// Reported tool history is now assistant text. Recheck
+						// the projected input before selecting its new owner.
+						if service.HasRecoveredContextPrivacy(next) && !admitRecoveredHistory(next, clean) {
+							return
+						}
 						if ownerID > 0 {
 							failedAccountIDs[ownerID] = struct{}{}
 							ownerCooldown = err
@@ -1621,6 +1626,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						}
 						if !changed || applyReadableRebuild(next, clean, "quota_rejected") != nil {
 							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						if service.HasRecoveredContextPrivacy(next) && !admitRecoveredHistory(next, clean) {
 							return
 						}
 					}

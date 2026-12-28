@@ -33,6 +33,8 @@ type openAIToolProof struct {
 	Call            string                      `json:"call"`
 	Producer        string                      `json:"producer"`
 	Delivery        string                      `json:"delivery"`
+	PriorInput      string                      `json:"prior_input,omitempty"`
+	PriorCount      int                         `json:"prior_count,omitempty"`
 	Anchors         map[string]openAIToolAnchor `json:"anchors"`
 	ShadowPrincipal string                      `json:"shadow_principal,omitempty"`
 	ShadowTask      string                      `json:"shadow_task,omitempty"`
@@ -57,9 +59,9 @@ const (
 )
 
 type openAIToolProofSnapshot struct {
-	missing bool
-	raw     string
-	proof   openAIToolProof
+	unverified bool
+	raw        string
+	proof      openAIToolProof
 }
 
 type openAIToolLocalRecord struct {
@@ -493,6 +495,12 @@ func (d *openAIAgentRecoveryDelivery) finishTools(ctx context.Context, completed
 			}
 		} else {
 			proof := openAIToolProof{Version: 1, Call: call.fingerprint, Producer: encodeOpenAIAgentRecoveryBinding(d.binding), Delivery: openAIToolHash(d.pending), Anchors: anchors}
+			// Bind a later delivery to the exact input already consumed by
+			// this owner. Store only the existing digest and item count.
+			if r := d.request; d.httpNative && r.protectsDispatch() && r.toolResult && r.inputDigest != ([32]byte{}) {
+				proof.PriorInput = hex.EncodeToString(r.inputDigest[:])
+				proof.PriorCount = r.dispatch.inputCount
+			}
 			if shadow := d.request.shadowObservation; shadow != nil {
 				proof.ShadowPrincipal, proof.ShadowTask = shadow.principal, shadow.task
 				proof.ShadowDigest, proof.ShadowEpoch = openAIToolHash(shadow.raw), shadow.epoch
@@ -570,7 +578,7 @@ func (s *OpenAIGatewayService) verifyOpenAIToolHistory(ctx context.Context, r *o
 	allowMissing := reportMissing || policy.history && policy.initial == r && r.delivery == nil && !r.omittedHistory &&
 		r.owner == nil && !r.conflict && !r.mixedOwners && r.lookupErr == nil && r.shadowObservation == nil &&
 		len(r.known) == 0 && !gjson.GetBytes(body, "previous_response_id").Exists() && openAIWSContinuityFrame(body)
-	missing := false
+	missing, conflict := false, false
 	refuse := func(reason string) error {
 		r.diagnostics.proofFailure = reason
 		return openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_unknown", r)
@@ -601,11 +609,13 @@ func (s *OpenAIGatewayService) verifyOpenAIToolHistory(ctx context.Context, r *o
 	// A long history repeats the same anchors for many calls. Share reads
 	// only within this pass; the final send starts with a fresh map.
 	checked := make(map[string]openAIToolAnchor)
-	for _, item := range items {
+	lastCall := -1
+	for index, item := range items {
 		kind := item.Get("type").String()
 		if kind != "function_call" && kind != "custom_tool_call" {
 			continue
 		}
+		lastCall = index
 		fingerprint, ok := openAIToolFingerprint(item)
 		if !ok || r.userID <= 0 {
 			return refuse("invalid_call")
@@ -638,27 +648,29 @@ func (s *OpenAIGatewayService) verifyOpenAIToolHistory(ctx context.Context, r *o
 			r.diagnostics.proofFailure = "store_unavailable"
 			return openAIRecoveryDiagnosticError("store_unavailable", "tool_provenance_unavailable", r)
 		}
-		if raw == "" {
-			if pending {
+		if raw == "" || raw == "failed" || raw == "conflict" {
+			if raw != "" {
+				if !reportMissing || pending {
+					return refuse("delivery_conflict")
+				}
+				conflict = true
+			} else if pending {
 				return refuse("pending_lost")
 			}
 			if !allowMissing {
 				return refuse("missing")
 			}
-			// Inspect the entire batch. A later conflict must veto the
-			// projection even if the first call has already expired.
+			// Keep the actual marker for the final send check. No such
+			// entry ever becomes evidence of a successful delivery.
 			if r.toolProofs == nil {
 				r.toolProofs = make(map[string]openAIToolProofSnapshot)
 			}
-			r.toolProofs[key] = openAIToolProofSnapshot{missing: true}
+			r.toolProofs[key] = openAIToolProofSnapshot{unverified: true, raw: raw}
 			missing = true
 			continue
 		}
 		if strings.HasPrefix(raw, "local:") {
 			return refuse("socket_only")
-		}
-		if raw == "failed" || raw == "conflict" {
-			return refuse("delivery_conflict")
 		}
 		var proof openAIToolProof
 		if len(raw) > OpenAIToolProvenanceMaxBytes || json.Unmarshal([]byte(raw), &proof) != nil {
@@ -682,12 +694,64 @@ func (s *OpenAIGatewayService) verifyOpenAIToolHistory(ctx context.Context, r *o
 		}
 		r.toolProofs[key] = openAIToolProofSnapshot{raw: raw, proof: proof}
 	}
+	if conflict {
+		if !r.hasDeliveredToolPrefix(items, lastCall) {
+			return refuse("delivery_conflict")
+		}
+		r.dispatch.record("cooldown_conflict_in_prior_input")
+	}
 	if missing {
 		r.toolProofStatus = openAIToolProofMissing
 		return refuse("missing")
 	}
 	r.toolProofStatus = openAIToolProofVerified
 	return nil
+}
+
+// Client ordering alone cannot distinguish a past conflict from a live
+// parallel call. Require the last validated call to attest the entire earlier
+// input, with all conflicting pairs closed before that delivery.
+func (r *openAIAgentRecoveryRequest) hasDeliveredToolPrefix(items []gjson.Result, lastCall int) bool {
+	if r.owner == nil || lastCall <= 0 {
+		return false
+	}
+	proof := r.toolProofs[r.toolKey(items[lastCall].Get("call_id").Str)].proof
+	n := proof.PriorCount
+	if n <= 0 || n > lastCall || proof.PriorInput == "" || proof.Producer != encodeOpenAIAgentRecoveryBinding(*r.owner) {
+		return false
+	}
+	prefix := []byte{'['}
+	for i, item := range items[:n] {
+		if i > 0 {
+			prefix = append(prefix, ',')
+		}
+		prefix = append(prefix, item.Raw...)
+	}
+	digest := openAIAgentRecoveryInputDigestFromRaw(append(prefix, ']'))
+	if digest == ([32]byte{}) || proof.PriorInput != hex.EncodeToString(digest[:]) {
+		return false
+	}
+	open := make(map[string]bool)
+	for i, item := range items {
+		if i == n && len(open) != 0 {
+			return false
+		}
+		switch item.Get("type").Str {
+		case "function_call", "custom_tool_call":
+			id := item.Get("call_id").Str
+			if i >= n && r.toolProofs[r.toolKey(id)].unverified {
+				return false
+			}
+			open[id] = true
+		case "function_call_output", "custom_tool_call_output":
+			id := item.Get("call_id").Str
+			if !open[id] {
+				return false
+			}
+			delete(open, id)
+		}
+	}
+	return len(open) == 0
 }
 
 func (s *OpenAIGatewayService) recheckOpenAIToolProofs(ctx context.Context, r *openAIAgentRecoveryRequest) error {
@@ -718,7 +782,7 @@ func (s *OpenAIGatewayService) recheckOpenAIToolProofs(ctx context.Context, r *o
 		if raw != snapshot.raw {
 			return openAIRecoveryDiagnosticError("owner_conflict", "tool_provenance_changed", r)
 		}
-		if snapshot.missing && (r.historyRepair != nil || r.reportedDispatchTools()) && raw == "" {
+		if snapshot.unverified && (r.reportedDispatchTools() || (r.historyRepair != nil && raw == "")) {
 			continue // The projected history remains unverified and inert.
 		}
 		if err := s.checkToolProofWithAnchors(ctx, snapshot.proof, checked); err != nil {

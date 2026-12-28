@@ -456,7 +456,7 @@ type httpContinuityAudit struct {
 }
 
 func (a *httpContinuityAudit) Evaluate(ctx context.Context, req securityaudit.Request) (*securityaudit.PromptDecision, error) {
-	if strings.Contains(string(req.Body), "Client-reported tool result") {
+	if strings.Contains(string(req.Body), "Client-reported tool result") || strings.Contains(string(req.Body), "Client-reported completed tool history") {
 		a.inspect(ctx, req)
 		if a.block {
 			return &securityaudit.PromptDecision{Kind: securityaudit.DecisionBlock, ErrorCode: "prompt_guard_blocked"}, nil

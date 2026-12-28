@@ -17,6 +17,7 @@ import (
 // material from the client, including a claimed parent, can mint a binding.
 type openAIAgentDispatch struct {
 	enforce      bool
+	inputCount   int
 	boundary     int // index of the latest independent user goal, or -1
 	older        bool
 	agents       int
@@ -88,6 +89,7 @@ func inspectOpenAIAgentDispatch(body []byte) *openAIAgentDispatch {
 	// do not hash large tool outputs belonging to an earlier user goal.
 	var pending []string
 	visit := func(i int, item gjson.Result) {
+		d.inputCount++
 		kind := item.Get("type").String()
 		switch kind {
 		case "", "message":

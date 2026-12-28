@@ -97,7 +97,8 @@ func (s *OpenAIGatewayService) rebuildOpenAICooledOwner(ctx context.Context, c *
 	}
 	// Expired receipts are never authority. In an authenticated HTTP
 	// continuation only, inspect every remaining proof before considering
-	// complete caller-supplied pairs as text. A conflict always wins.
+	// complete caller-supplied pairs as text. A later delivery must bind
+	// any failed or conflicting pair to its exact prior input.
 	reportMissing := r.toolResult && r.verifiedChildOwner() && GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP &&
 		explicitOpenAIRequestSessionID(c, body) != "" && s.settingService.openAIWSContinuityPolicy(ctx).HTTPRecovery
 	if err := s.verifyOpenAIToolHistory(ctx, r, body, reportMissing); err != nil {

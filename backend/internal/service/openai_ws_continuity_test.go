@@ -159,6 +159,29 @@ func TestOpenAIWSContinuityRoutes(t *testing.T) {
 
 const continuityProofBody = `{"store":false,"input":[{"type":"agent_message","encrypted_content":"sensitive"},{"type":"function_call","name":"f","arguments":"{}","call_id":"c1"},{"type":"function_call_output","call_id":"c1","output":"reported"},{"type":"function_call","name":"f","arguments":"{}","call_id":"c2"},{"type":"function_call_output","call_id":"c2","output":"reported again"},{"type":"message","role":"user","content":"Summarize the two results"}]}`
 
+func TestOpenAIOwnerCooldownHistorySendFence(t *testing.T) {
+	s, _ := continuityService()
+	r := continuityRequest()
+	key := r.toolKey("c1")
+	r.dispatch = &openAIAgentDispatch{enforce: true}
+	r.omittedHistory = true
+	r.omittedSource = &openAIAgentRecoveryRequest{dispatch: &openAIAgentDispatch{enforce: true, encrypted: true}, toolProofStatus: openAIToolProofMissing}
+	r.toolProofs = map[string]openAIToolProofSnapshot{key: {raw: "failed", unverified: true}}
+	for _, raw := range []string{"failed", "", "conflict", "pending:late", "replacement"} {
+		s.agentMessageRecovery.toolProofs = map[string]openAIToolLocalRecord{key: {raw: raw, until: time.Now().Add(time.Minute)}}
+		err := s.recheckOpenAIToolProofs(t.Context(), r)
+		if raw == "failed" {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err, "any change revokes the prior projection")
+		}
+	}
+	r.omittedSource = nil
+	r.historyRepair = &openAIWSHistoryRepair{}
+	s.agentMessageRecovery.toolProofs[key] = openAIToolLocalRecord{raw: "failed", until: time.Now().Add(time.Minute)}
+	require.Error(t, s.recheckOpenAIToolProofs(t.Context(), r), "WS cannot accept a failed proof")
+}
+
 func TestOpenAIWSContinuityProofFences(t *testing.T) {
 	for _, tc := range []struct{ name, record, want string }{
 		{"missing", "", "missing"}, {"conflict", "conflict", "delivery_conflict"}, {"failed", "failed", "delivery_conflict"},
