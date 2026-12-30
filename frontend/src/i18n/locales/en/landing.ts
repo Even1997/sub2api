@@ -236,7 +236,7 @@ export default {
   desktop: {
     connectSubtitle: 'Connect Codex and track your balance and service availability.',
     connectDescription: 'Choose a metered group and API key, review the model and reasoning level, then back up your settings and launch Codex in one step.',
-    connectNote: '0.2.8 preview · Manual installation. Quit the previous assistant from the system tray or menu bar before upgrading.',
+    connectNote: 'Windows and macOS releases are versioned separately. Before a manual update, quit Connect from the system tray or menu bar.',
     preview: 'Service status preview with sample data',
     downloadTest: 'Download preview',
     checksums: 'File checksums',

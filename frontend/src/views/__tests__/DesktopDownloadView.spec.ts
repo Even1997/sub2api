@@ -85,11 +85,16 @@ describe('DesktopDownloadView', () => {
   it.each(['xymm.win', 'ai.xymm.win'])('publishes the two verified Connect assets on %s', (hostname) => {
     vi.stubGlobal('location', new URL('https://' + hostname + '/desktop'))
     const wrapper = mountView()
-    const base = 'https://downloads.xymm.win/xiaoyang/connect/0.2.8'
-    expect(wrapper.get('[data-testid="desktop-download-windows"]').attributes('href')).toBe(base + '/xiaoyang-connect-0.2.8-windows-x64-setup.exe')
-    expect(wrapper.get('[data-testid="desktop-download-mac-arm"]').attributes('href')).toBe(base + '/xiaoyang-connect-0.2.8-arm64.dmg')
+    const base = 'https://downloads.xymm.win/xiaoyang/connect'
+    for (const [key, version, suffix] of [['windows', '0.3.12', 'windows-x64-setup.exe'], ['mac-arm', '0.3.8', 'arm64.dmg']]) {
+      const link = wrapper.get(`[data-testid="desktop-download-${key}"]`)
+      expect(link.attributes('href')).toBe(`${base}/${version}/xiaoyang-connect-${version}-${suffix}`)
+      const card = link.element.closest('article')!
+      expect(card.textContent).toContain(`v${version}`)
+      expect(card.querySelector('a[href$="SHA256SUMS.txt"]')?.getAttribute('href')).toBe(`${base}/${version}/SHA256SUMS.txt`)
+    }
     expect(wrapper.find('[data-testid="desktop-download-mac-intel"]').exists()).toBe(false)
-    expect(wrapper.html()).toContain(base + '/SHA256SUMS.txt')
+    expect(wrapper.html()).not.toContain('0.2.8')
     expect(wrapper.text()).toContain('desktop.windowsNotice')
     expect(wrapper.text()).toContain('desktop.macNotice')
     expect(wrapper.html()).not.toContain('/updates/')

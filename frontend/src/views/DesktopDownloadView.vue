@@ -33,7 +33,7 @@
         <div>
           <div class="mb-5 inline-flex items-center gap-2 rounded-lg border border-primary-200 bg-primary-50 px-3 py-1.5 text-xs font-semibold text-primary-700 dark:border-primary-900/60 dark:bg-primary-950/40 dark:text-primary-300">
             <Icon name="download" size="sm" />
-            {{ nativeRelease ? 'Connect · 0.2.8' : 'sub2api desktop' }}
+            {{ nativeRelease ? 'Connect' : 'sub2api desktop' }}
           </div>
           <h1
             class="max-w-2xl font-bold leading-tight text-slate-950 dark:text-white"
@@ -91,16 +91,21 @@
               </span>
               <span class="rounded-full bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">{{ t(option.archKey) }}</span>
             </div>
-            <h3 class="mt-5 text-base font-semibold text-slate-900 dark:text-white">{{ t(option.titleKey) }}</h3>
+            <h3 class="mt-5 flex flex-wrap items-baseline gap-x-2 text-base font-semibold text-slate-900 dark:text-white">
+              {{ t(option.titleKey) }}
+              <span v-if="nativeRelease && option.version" class="text-sm font-medium tabular-nums text-slate-600 dark:text-dark-300">v{{ option.version }}</span>
+            </h3>
             <p class="mt-1 text-sm text-slate-500 dark:text-dark-400">{{ t(option.detailKey) }}</p>
             <p v-if="option.notice" class="my-3 text-sm leading-6 text-amber-800 dark:text-amber-300">{{ t(option.notice) }}</p>
-            <a :href="option.url" class="mt-auto inline-flex h-11 items-center gap-1.5 text-sm font-semibold text-primary-600 hover:text-primary-700 dark:text-primary-300 dark:hover:text-primary-200" :data-testid="`desktop-download-${option.key}`">
-              <Icon name="download" size="sm" />
-              {{ option.notice ? t('desktop.downloadTest') : t('desktop.latestRelease') }}
-            </a>
+            <div class="mt-auto flex flex-wrap items-center justify-between gap-x-4">
+              <a :href="option.url" class="inline-flex h-11 items-center gap-1.5 text-sm font-semibold text-primary-600 hover:text-primary-700 dark:text-primary-300 dark:hover:text-primary-200" :data-testid="`desktop-download-${option.key}`">
+                <Icon name="download" size="sm" />
+                {{ option.notice ? t('desktop.downloadTest') : t('desktop.latestRelease') }}
+              </a>
+              <a v-if="nativeRelease && option.version" :href="`${releaseBase}/${option.version}/SHA256SUMS.txt`" class="inline-flex h-11 items-center text-sm text-primary-600 hover:underline dark:text-primary-300">SHA-256 · {{ t('desktop.checksums') }}</a>
+            </div>
           </article>
         </div>
-        <a v-if="nativeRelease" :href="releaseBase + '/SHA256SUMS.txt'" class="mt-4 inline-flex text-sm text-primary-600 hover:underline dark:text-primary-300">SHA-256 · {{ t('desktop.checksums') }}</a>
       </section>
 
       <section class="mt-14 grid gap-3 border-t border-slate-200/80 pt-10 sm:grid-cols-2 lg:grid-cols-4 dark:border-dark-800">
@@ -142,7 +147,9 @@ const isAuthenticated = computed(() => authStore.isAuthenticated)
 const dashboardPath = computed(() => (authStore.isAdmin ? '/admin/dashboard' : '/dashboard'))
 const currentYear = new Date().getFullYear()
 
-const releaseBase = 'https://downloads.xymm.win/xiaoyang/connect/0.2.8'
+const releaseBase = 'https://downloads.xymm.win/xiaoyang/connect'
+const windowsVersion = '0.3.12'
+const macVersion = '0.3.8'
 const nativeRelease = ['xymm.win', 'ai.xymm.win'].includes(window.location.hostname)
   && !import.meta.env.VITE_DESKTOP_WINDOWS_URL && !import.meta.env.VITE_DESKTOP_MAC_ARM_URL && !import.meta.env.VITE_DESKTOP_MAC_INTEL_URL
 
@@ -160,7 +167,8 @@ const downloadOptions = computed(() =>
       archKey: 'desktop.windowsArch',
       icon: 'terminal' as const,
       notice: nativeRelease ? 'desktop.windowsNotice' : '',
-      url: envUrl('VITE_DESKTOP_WINDOWS_URL', 'xiaoyang-connect-0.2.8-windows-x64-setup.exe')
+      version: windowsVersion,
+      url: envUrl('VITE_DESKTOP_WINDOWS_URL', `${windowsVersion}/xiaoyang-connect-${windowsVersion}-windows-x64-setup.exe`)
     },
     {
       key: 'mac-arm',
@@ -169,7 +177,8 @@ const downloadOptions = computed(() =>
       archKey: 'desktop.macArmArch',
       icon: 'cpu' as const,
       notice: nativeRelease ? 'desktop.macNotice' : '',
-      url: envUrl('VITE_DESKTOP_MAC_ARM_URL', 'xiaoyang-connect-0.2.8-arm64.dmg')
+      version: macVersion,
+      url: envUrl('VITE_DESKTOP_MAC_ARM_URL', `${macVersion}/xiaoyang-connect-${macVersion}-arm64.dmg`)
     },
     {
       key: 'mac-intel',

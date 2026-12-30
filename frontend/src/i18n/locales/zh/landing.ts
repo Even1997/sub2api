@@ -236,7 +236,7 @@ export default {
   desktop: {
     connectSubtitle: '用一个助手连接 Codex，随时查看余额和线路状态。',
     connectDescription: '选择按量分组和 API Key，核对模型与推理强度，点击「一键配置」即可备份设置并启动 Codex。',
-    connectNote: '0.2.8 测试版 · 手动安装。更新前请先从系统托盘或菜单栏退出旧版助手。',
+    connectNote: 'Windows 和 macOS 分别发布。手动更新前，请先从系统托盘或菜单栏退出旧版助手。',
     preview: '线路状态预览，使用示例数据',
     downloadTest: '下载测试版',
     checksums: '安装包校验值',
