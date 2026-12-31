@@ -93,6 +93,10 @@ func httpContinuityRequest(t *testing.T, h *OpenAIGatewayHandler, stream bool, i
 	h.Responses(c)
 	return rec
 }
+func continuityLongLog() string {
+	return "lookup marker 937 " + strings.Repeat("前", 1800) + "TEST_ORDER_742_FAILED" + strings.Repeat("后", 1800) + " done"
+}
+
 func TestOpenAIHTTPContinuityDelivered(t *testing.T) {
 	clients := issue805Redis(t)
 	for _, stream := range []bool{false, true} {
@@ -105,11 +109,15 @@ func TestOpenAIHTTPContinuityDelivered(t *testing.T) {
 			require.Equal(t, 200, first.Code, first.Body.String())
 			require.Contains(t, first.Body.String(), "call_once")
 			next, _ := newHTTPContinuity(t, clients(), u, httpContinuityPolicy)
-			result := httpContinuityRequest(t, next, !stream, continuityOutput+","+httpContinuityGoal)
+			// A fresh result can be followed by a user message. Its middle is
+			// still needed even when the HTTP producer has not changed.
+			input := strings.Replace(continuityOutput, "lookup marker 937", continuityLongLog(), 1) + "," + httpContinuityGoal
+			result := httpContinuityRequest(t, next, !stream, input)
 			require.Equal(t, 200, result.Code, result.Body.String())
 			require.Contains(t, result.Body.String(), "continued")
 			require.Equal(t, []int64{2, 2}, u.ids)
 			raw := u.bodies[1]
+			require.Equal(t, 1, strings.Count(raw, continuityLongLog()))
 			require.Equal(t, 1, strings.Count(raw, "lookup marker 937"))
 			require.Contains(t, raw, "task 472")
 			require.False(t, gjson.Get(raw, `input.#(type=="function_call")`).Exists())
@@ -117,7 +125,7 @@ func TestOpenAIHTTPContinuityDelivered(t *testing.T) {
 			require.NotContains(t, raw, "previous_response_id")
 			require.Equal(t, "assistant", gjson.Get(raw, "input.0.role").Str)
 			require.NotContains(t, raw, "function_call_output")
-			again := httpContinuityRequest(t, h, stream, continuityOutput+","+httpContinuityGoal)
+			again := httpContinuityRequest(t, h, stream, input)
 			require.Equal(t, 409, again.Code, again.Body.String())
 			require.Contains(t, again.Body.String(), "tool_already_submitted")
 			require.Len(t, u.bodies, 2)

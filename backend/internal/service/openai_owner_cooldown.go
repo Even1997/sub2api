@@ -120,7 +120,7 @@ func (s *OpenAIGatewayService) rebuildOpenAICooledOwner(ctx context.Context, c *
 		return ctx, body, false, nil
 	}
 	if r.toolProofStatus == openAIToolProofMissing {
-		clean, err = projectOpenAIToolHistory(clean, "agent_message", true)
+		clean, err = projectOpenAIToolHistory(clean, openAIToolHistoryOptions{preserveKind: "agent_message"})
 		if err != nil || len(clean) > openAIWSLocalHistoryLimit {
 			return ctx, body, false, openAIAgentRecoveryError("readable_history_unsupported")
 		}

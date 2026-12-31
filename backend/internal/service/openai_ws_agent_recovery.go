@@ -948,7 +948,13 @@ func (r *openAIWSAgentRecovery) quotaRejectedTurn(ctx context.Context, source []
 	}
 	if !firstCompact && (h.claimedResults || reportedHistory || !openAIWSQuotaText(body)) {
 		var why string
-		body, why = openAIWSQuotaHistory(body)
+		var current []json.RawMessage
+		if h.claimedResults {
+			// completeQuotaSubmission validated this delta against the last
+			// delivery. Its results have already consumed their receipts.
+			current = h.pending[len(h.committed):]
+		}
+		body, why = openAIWSQuotaTurnHistory(body, current, false)
 		if why != "" {
 			reason = why
 			return failure
@@ -1215,6 +1221,10 @@ func openAIWSQuotaHistorySource(source []byte) ([]byte, string) {
 // Carry only readable text across an account boundary. Prior tool records
 // become inert data. Agent dispatches and provider references stay bound.
 func openAIWSQuotaHistory(source []byte) ([]byte, string) {
+	return openAIWSQuotaTurnHistory(source, nil, false)
+}
+
+func openAIWSQuotaTurnHistory(source []byte, current []json.RawMessage, checkpoint bool) ([]byte, string) {
 	if len(source) > openAIWSLocalHistoryLimit || !utf8.Valid(source) || !openAIEncryptedJSONUnambiguous(source) ||
 		!openAI409HasReadableIntent(source) || openAI409HasProviderState(source) {
 		return nil, "history_scope"
@@ -1231,7 +1241,9 @@ func openAIWSQuotaHistory(source []byte) ([]byte, string) {
 	if err != nil || openAIWSModelFailureHasCiphertext(gjson.ParseBytes(clean), 0) {
 		return nil, "opaque_history"
 	}
-	clean, err = projectOpenAIToolHistory(clean, "additional_tools", true)
+	clean, err = projectOpenAIToolHistory(clean, openAIToolHistoryOptions{
+		preserveKind: "additional_tools", current: current, checkpoint: checkpoint,
+	})
 	if err != nil {
 		return nil, "tool_pairing"
 	}
@@ -1586,7 +1598,9 @@ func (r *openAIWSAgentRecovery) restoreUnsentHistory(err error) error {
 	// Completed calls become inert history, so a replacement provider cannot
 	// execute the original tool call again. Only verified pairs stay lossless.
 	reason = "projection"
-	expanded, e = projectOpenAIToolHistory(expanded, "", clientReportedHistory)
+	expanded, e = projectOpenAIToolHistory(expanded, openAIToolHistoryOptions{
+		verified: !clientReportedHistory, current: all[len(h.committed):],
+	})
 	if e != nil {
 		return err
 	}
@@ -1916,7 +1930,7 @@ func (s *OpenAIGatewayService) restartOpenAIWSClientReadableHistory(ctx context.
 	if _, why := inspectOpenAIWSCompletedTools(clean); why != "" {
 		return ctx, body, false
 	}
-	clean, err = projectOpenAIToolHistory(clean, "", true)
+	clean, err = projectOpenAIToolHistory(clean, openAIToolHistoryOptions{})
 	if err != nil {
 		return ctx, body, false
 	}

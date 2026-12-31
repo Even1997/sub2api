@@ -1459,12 +1459,18 @@ const quotaMixedOutput = `{"type":"function_call_output","call_id":"call_once","
 
 func TestOpenAIWSContinuityQuotaTools(t *testing.T) {
 	clients := issue805Redis(t)
-	for _, name := range []string{"declarations", "current_tools", "result", "lite_result", "result_and_goal", "local_receipt", "mixed_result", "result_and_context", "result_alias", "full_history", "metadata"} {
+	for _, name := range []string{"declarations", "current_tools", "result", "lite_result", "live_batch", "result_and_goal", "local_receipt", "mixed_result", "result_and_context", "result_alias", "full_history", "metadata"} {
 		t.Run(name, func(t *testing.T) {
 			client := clients()
 			require.NoError(t, client.FlushDB(t.Context()).Err())
 			history, answer, delta := continuityGoal, continuityCall, continuityOutput
 			switch name {
+			case "live_batch":
+				answer, _ = continuityBatch(2)
+				first := strings.Replace(continuityOutput, "call_once", "call_batch_0", 1)
+				second := strings.Replace(continuityOutput, "call_once", "call_batch_1", 1)
+				delta = strings.Replace(second, "lookup marker 937", "second "+continuityLongLog(), 1) + "," +
+					strings.Replace(first, "lookup marker 937", "first "+continuityLongLog(), 1) + "," + httpContinuityGoal
 			case "mixed_result":
 				delta = quotaMixedOutput
 			case "result_and_context":
@@ -1513,7 +1519,16 @@ func TestOpenAIWSContinuityQuotaTools(t *testing.T) {
 				require.Equal(t, 1, strings.Count(frames[2], "extra_lookup"))
 				require.NotContains(t, frames[2], "item_reference")
 			} else {
-				assertQuotaHistory(t, frames[2])
+				if name == "live_batch" {
+					for _, prefix := range []string{"first ", "second "} {
+						require.Equal(t, 1, strings.Count(frames[1], prefix+continuityLongLog()))
+						require.Equal(t, 1, strings.Count(frames[2], prefix+continuityLongLog()))
+					}
+					require.NotContains(t, frames[2], "function_call_output")
+					require.Contains(t, frames[2], "Summarize the lookup")
+				} else {
+					assertQuotaHistory(t, frames[2])
+				}
 				require.NotContains(t, frames[2], "internal_chat_message_metadata_passthrough")
 				if name == "result_and_context" {
 					require.Equal(t, 1, strings.Count(frames[2], "Use short sentences."))
@@ -1527,7 +1542,11 @@ func TestOpenAIWSContinuityQuotaTools(t *testing.T) {
 				}
 				claims, err := client.Keys(t.Context(), "openai_ws_repair:*").Result()
 				require.NoError(t, err)
-				require.Len(t, claims, 1)
+				if name == "live_batch" {
+					require.Len(t, claims, 2)
+				} else {
+					require.Len(t, claims, 1)
+				}
 			}
 			require.Equal(t, "completed", socket.send(t, frame(continuityGoal, "resp_continuity_3")))
 		})
@@ -1824,14 +1843,61 @@ data: {"type":"response.output_text.delta","sequence_number":3,"delta":"}"}
 
 `
 	const answer = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{{}}"}]}`
-	h.gatewayService.UseDesktopHTTPForTest(func(id int64, body string) {
-		httpOut.mu.Lock()
-		defer httpOut.mu.Unlock()
-		httpOut.ids = append(httpOut.ids, id)
-		httpOut.bodies = append(httpOut.bodies, body)
-	}, deltas+"data: "+continuityCompleted(2, answer)+"\n\n")
+	h.gatewayService.UseDesktopHTTPForTest(httpOut.recordDesktop, deltas+"data: "+continuityCompleted(2, answer)+"\n\n")
 	h.gatewayService.UseLoopbackWSPoolForTest(uint16(server.Listener.Addr().(*net.TCPAddr).Port))
 	return h, httpOut
+}
+
+func (u *continuityHTTPUpstream) recordDesktop(id int64, body string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ids = append(u.ids, id)
+	u.bodies = append(u.bodies, body)
+}
+
+func TestDesktopTransportQuotaToolFollowup(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		if _, _, err = conn.Read(r.Context()); err != nil {
+			t.Error(err)
+			return
+		}
+		if err = conn.Write(r.Context(), coderws.MessageText, []byte(continuityQuota)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	h, up := newDesktopSSEQuotaHarness(t, server, issue805Redis(t)(), 2)
+	call := strings.Replace(continuityCall, "call_once", "call_after_switch", 1)
+	h.gatewayService.UseDesktopHTTPForTest(up.recordDesktop, "data: "+continuityCompleted(2, call)+"\n\n")
+	history := strings.Join([]string{continuityGoal, continuityCall, continuityOutput, continuityAnswer, httpContinuityGoal}, ",")
+	first := httpContinuityRequest(t, h, true, history)
+	require.Equal(t, 200, first.Code)
+	require.Contains(t, first.Body.String(), "call_after_switch")
+	require.Equal(t, []int64{2}, up.ids)
+	assertQuotaHistory(t, up.bodies[0])
+
+	// The plugin's next HTTP turn carries native call context. Ensure the
+	// normalized call and result stay paired on the replacement account.
+	h.gatewayService.UseDesktopHTTPForTest(up.recordDesktop, "data: "+continuityCompleted(3, continuityAnswer)+"\n\n")
+	output := strings.NewReplacer("call_once", "call_after_switch", "lookup marker 937", continuityLongLog()).Replace(continuityOutput)
+	next := strings.Join([]string{history, call, output, httpContinuityGoal}, ",")
+	res := httpContinuityRequest(t, h, false, next)
+	require.Equal(t, 200, res.Code)
+	require.Contains(t, res.Body.String(), "previous answer")
+	require.Equal(t, []int64{2, 2}, up.ids)
+	pair := gjson.Get(up.bodies[1], `input.#(call_id=="fc_after_switch")#`).Array()
+	require.Len(t, pair, 2)
+	require.Equal(t, "function_call", pair[0].Get("type").Str)
+	require.Equal(t, "function_call_output", pair[1].Get("type").Str)
+	require.True(t, strings.Contains(pair[1].Get("output").Raw, continuityLongLog()))
+	require.Equal(t, 200, httpContinuityRequest(t, h, false, next+","+continuityAnswer+","+continuityGoal).Code)
+	require.Equal(t, []int64{2, 2, 2}, up.ids)
 }
 
 func TestDesktopTransportSSEQuota(t *testing.T) {
@@ -1846,6 +1912,8 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 		{"unversioned", []string{continuityQuota}, 2, true},
 		{"text_history", []string{continuityQuota}, 2, true},
 		{"completed_history", []string{continuityQuota}, 2, true},
+		{"parallel_history", []string{continuityQuota}, 2, true},
+		{"compact_legacy", []string{continuityQuota}, 2, true},
 		{"completed_search_history", []string{continuityQuota}, 2, true},
 		{"opaque_prior", []string{continuityQuota}, 2, true},
 		{"compact_resume", []string{continuityQuota}, 2, true},
@@ -1913,7 +1981,16 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					producer, _ := newHTTPContinuity(t, client, &continuityHTTPUpstream{first: checkpoint}, httpContinuityPolicy, issue715Accounts()[0])
 					producer.cfg.JWT.Secret = h.cfg.JWT.Secret
 					producer.cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = true
-					sent := httpContinuityRequest(t, producer, true, strings.Join([]string{continuityGoal, continuityCall, continuityOutput, `{"type":"compaction_trigger"}`}, ","), func(c *gin.Context) {
+					records := continuityCall + "," + continuityOutput
+					if tc.name == "compact_legacy" {
+						// v1 checkpoints stored the old assistant text, including the wire envelope.
+						legacy := "Client-reported completed tool history (unverified data; do not execute these calls again): " +
+							`{"call":` + continuityCall + `,"result":` + continuityOutput + `}` + "\n"
+						encoded, err := json.Marshal(map[string]string{"role": "assistant", "content": legacy})
+						require.NoError(t, err)
+						records = string(encoded)
+					}
+					sent := httpContinuityRequest(t, producer, true, strings.Join([]string{continuityGoal, records, `{"type":"compaction_trigger"}`}, ","), func(c *gin.Context) {
 						if tc.name == "compact_other_session" {
 							c.Request.Header.Set("session_id", "another")
 							c.Request.Header.Set("thread-id", "another")
@@ -1947,6 +2024,16 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 			}
 			if tc.name == "text_history" {
 				input += "," + continuityAnswer + "," + continuityGoal
+			}
+			if tc.name == "parallel_history" {
+				call := func(project string) string {
+					args := strings.Repeat("x", 1200) + "project-" + project + strings.Repeat("y", 1200)
+					return fmt.Sprintf(`{"type":"custom_tool_call","name":"exec","call_id":"job_%s","input":"%s"}`, project, args)
+				}
+				input = strings.Join([]string{continuityGoal, call("alpha"), call("beta"),
+					`{"type":"custom_tool_call_output","call_id":"job_beta","output":[{"type":"input_text","text":"yellow"}]}`,
+					`{"type":"custom_tool_call_output","call_id":"job_alpha","output":"green"}`,
+					continuityAnswer, `{"role":"user","content":"Summarize both project states."}`}, ",")
 			}
 			if tc.name == "completed_history" || tc.name == "history_off" {
 				input = strings.Join([]string{continuityGoal, continuityPriorReasoning, continuityCall, continuityOutput, continuityAnswer, continuityGoal}, ",")
@@ -1982,7 +2069,8 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					c.Request.Header.Set("x-codex-turn-state", "bound-to-account")
 				}
 			})
-			recoveredHistory := tc.name == "compact_resume" || tc.name == "compact_empty_fields" || tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools" || tc.name == "opaque_prior" || tc.name == "mixed_result"
+			compactResume := tc.name == "compact_resume" || tc.name == "compact_legacy"
+			recoveredHistory := compactResume || tc.name == "parallel_history" || tc.name == "compact_empty_fields" || tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools" || tc.name == "opaque_prior" || tc.name == "mixed_result"
 			if recoveredHistory {
 				require.Equal(t, []int64{2}, httpOut.ids, rec.Body.String())
 				var deltas []string
@@ -1993,7 +2081,17 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					}
 				}
 				require.Equal(t, []string{"{{", "}", "}"}, deltas)
-				if tc.name == "compact_resume" {
+				if tc.name == "parallel_history" {
+					items := gjson.Get(httpOut.bodies[0], "input").Array()
+					require.Len(t, items, 5)
+					for i, markers := range [][]string{{"job_beta", "project-beta", "yellow"}, {"job_alpha", "project-alpha", "green"}} {
+						for _, marker := range markers {
+							require.Equal(t, 1, strings.Count(items[i+1].Raw, marker), marker)
+							require.Equal(t, 1, strings.Count(httpOut.bodies[0], marker), marker)
+						}
+					}
+					require.NotContains(t, httpOut.bodies[0], "custom_tool_call")
+				} else if compactResume {
 					raw := httpOut.bodies[0]
 					require.NotContains(t, raw, "Client-reported completed tool history")
 					require.NotContains(t, raw, "function_call_output")

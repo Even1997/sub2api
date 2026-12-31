@@ -148,10 +148,11 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 		if !goal && !(len(items) == len(kinds) && openAIExplicitInstructionGoal(root.Get("instructions"))) {
 			return ctx, body, false, openAIRecoveryDiagnosticError("tool_goal_required", "readable_intent_missing", r)
 		}
-		// HTTP receipts have no stored arguments. Never fabricate a call.
+		// This receipt is spent on the first write. Keep the entire current
+		// result even if the client also supplied a new user message.
 		for i, raw := range items {
 			if strings.HasSuffix(gjson.GetBytes(raw, "type").Str, "_output") {
-				text := openAIReportedToolText(gjson.Result{}, gjson.ParseBytes(raw))
+				text := openAIReportedToolText(gjson.Result{}, gjson.ParseBytes(raw), false)
 				items[i], _ = json.Marshal(map[string]string{"type": "message", "role": "assistant", "content": text})
 			}
 		}

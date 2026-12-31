@@ -119,7 +119,7 @@ func WithOpenAIWSUnsentOwnerProof(ctx context.Context, err error) context.Contex
 // call type, identity and original arguments stay paired with each result as
 // inert JSON text. Current declarations remain available for new tool work.
 func projectOpenAIWSCompletedTools(body []byte) ([]byte, error) {
-	return projectOpenAIToolHistory(body, "", false)
+	return projectOpenAIToolHistory(body, openAIToolHistoryOptions{verified: true})
 }
 
 func OpenAIWSUnsentTurnKeepsAccount(err error) bool {
