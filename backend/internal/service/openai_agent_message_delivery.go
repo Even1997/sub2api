@@ -50,8 +50,9 @@ func (d *openAIAgentRecoveryDelivery) proofTTL() time.Duration {
 }
 
 type openAIAgentRecoveryDelivery struct {
-	httpNative   bool
-	httpResponse string
+	httpNative    bool
+	httpDesktopID int64
+	httpResponse  string
 	// Set only by a native WS manager. Expected values survive for one
 	// delivery, never for the entire conversation.
 	wsToolReceipts                                           map[string]string

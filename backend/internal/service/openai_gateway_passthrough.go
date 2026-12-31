@@ -232,6 +232,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			PreserveHTTPNamespaceSearchHistory: account.IsOpenAIOAuthLike(),
 		})
 		if normalizeErr != nil {
+			if errors.Is(normalizeErr, errOpenAIOrphanCustomOutput) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": normalizeErr.Error(), "param": "input"}})
+				return nil, normalizeErr
+			}
 			return nil, fmt.Errorf("normalize passthrough Responses compatibility: %w", normalizeErr)
 		}
 		if normalized {

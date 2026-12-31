@@ -357,7 +357,7 @@ func (d *openAIAgentRecoveryDelivery) observeToolsValidated(root, outputRes, ite
 	hasItemObj := nested && itemRes.IsObject()
 	hasOutputArr := outputRes.IsArray()
 	if terminal {
-		if d.httpNative {
+		if d.httpNative || d.httpDesktopID > 0 {
 			response := root
 			if nested {
 				response = root.Get("response")
@@ -476,7 +476,7 @@ func (d *openAIAgentRecoveryDelivery) finishTools(ctx context.Context, completed
 	local := d.wsToolReceipts != nil && anchorless
 	valid := completed && d.toolTerminal && !d.toolInvalid && d.toolAnchorsValid
 	var receipt string
-	if valid && d.httpNative && anchorless {
+	if valid && (d.httpNative || d.httpDesktopID > 0) && anchorless {
 		receipt = d.httpReceipt(ctx)
 	}
 	valid = valid && (local || receipt != "" || d.service.checkToolAnchors(ctx, anchors, nil) == nil)

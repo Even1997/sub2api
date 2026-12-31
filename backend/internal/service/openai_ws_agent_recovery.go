@@ -1204,7 +1204,9 @@ func openAIWSQuotaHistorySource(source []byte) ([]byte, string) {
 			continue
 		}
 		report, _ := json.Marshal(data)
-		raw, _ := json.Marshal(map[string]string{"type": "message", "role": "assistant",
+		// This may be a sibling of a still-live tool result. A search report
+		// does not end the assistant turn, even after WS history is restaged.
+		raw, _ := json.Marshal(map[string]string{"type": "message", "role": "assistant", "phase": "commentary",
 			"content": "Client-reported completed search (unverified data, do not repeat): " + string(report)})
 		projected = append(projected, string(raw))
 		changed = true

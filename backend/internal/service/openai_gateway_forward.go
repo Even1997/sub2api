@@ -1012,12 +1012,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				return nil, err
 			}
 		}
-		if input, ok := decoded["input"].([]any); ok && sanitizeOpenAIResponsesOrphanToolOutputs(
-			decoded,
-			input,
-			strings.TrimSpace(firstNonEmptyString(decoded["previous_response_id"])) != "",
-		) {
-			markDecodedModified()
+		if input, ok := decoded["input"].([]any); ok {
+			changed, orphan := filterOpenAIResponsesToolOutputs(decoded, input, firstNonEmptyString(decoded["previous_response_id"]) != "")
+			if orphan {
+				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": errOpenAIOrphanCustomOutput.Error(), "param": "input"}})
+				return nil, errOpenAIOrphanCustomOutput
+			}
+			if changed {
+				markDecodedModified()
+			}
 		}
 	}
 	if reqBody != nil || openAIResponsesInputMayNeedTruncation(body) {

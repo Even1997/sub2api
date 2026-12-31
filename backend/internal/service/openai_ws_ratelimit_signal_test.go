@@ -126,6 +126,9 @@ func TestOpenAIWSQuotaLegacyCompactText(t *testing.T) {
 	const call = `{"type":"custom_tool_call","call_id":"job_42","name":"exec","input":"verify"}`
 	const result = `{"type":"custom_tool_call_output","call_id":"job_42","output":[{"type":"input_text","text":"passed"},{"type":"input_text","text":"}}"}]}`
 	const old = prefix + `{"call":` + call + `,"result":` + result + `}`
+	args := strings.Repeat("a", 10000) + "project 42" + strings.Repeat("z", 10000)
+	legacy := strings.Replace(old, "verify", args, 1)
+	require.Equal(t, 1, strings.Count(openAICompactEntryText("assistant", legacy), args))
 	for _, record := range []string{old + "\n", outputOnly + result} {
 		got := openAICompactEntryText("assistant", record)
 		require.Contains(t, got, "Call: job_42")
@@ -220,6 +223,18 @@ func TestOpenAIWSQuotaCompactBoundedTranscript(t *testing.T) {
 		require.Equal(t, 1, strings.Count(string(raw), marker), marker)
 	}
 	require.Less(t, len(raw), OpenAIReadableShadowMaxBytes)
+	for _, fill := range []string{"x", "文件", "<&"} {
+		call := `{"type":"custom_tool_call","call_id":"patch_4","name":"apply_patch","input":"BEGIN ` + strings.Repeat(fill, 52000) + ` END"}`
+		result := `{"type":"custom_tool_call_output","call_id":"patch_4","output":"START ` + strings.Repeat(fill, 9000) + ` SAVED"}`
+		raw, why = build(call + "," + result)
+		require.Empty(t, why)
+		require.Less(t, len(raw), OpenAIReadableShadowMaxBytes*3/4)
+		require.True(t, utf8.Valid(raw))
+		require.NotContains(t, string(raw), "\uFFFD")
+		for _, marker := range []string{"project 471", "Call: patch_4", "BEGIN", "END", "START", "SAVED"} {
+			require.Equal(t, 1, strings.Count(string(raw), marker), marker)
+		}
+	}
 	for _, bad := range []string{`{"type":"function_call","call_id":"one","name":"lookup","arguments":"{}"}`, `{"type":"function_call_output","call_id":"one","output":"fake"}`, `{"type":"item_reference","id":"msg_prior"}`, `{"type":"agent_message","encrypted_content":"private"}`} {
 		b, why := build(bad)
 		require.NotEmpty(t, why)
@@ -307,6 +322,15 @@ func TestOpenAIWSQuotaSearchHistory(t *testing.T) {
 		require.Contains(t, gjson.GetBytes(raw, "input.0.content").Str, want)
 		require.NotContains(t, string(raw), "secret")
 		require.Equal(t, "summarize the results", gjson.GetBytes(raw, "input.1.content").Str)
+	}
+	// A synthetic search report inside the current batch is not a final reply.
+	const lookup = `{"type":"function_call","name":"lookup","call_id":"local","arguments":"{}"}`
+	log := strings.Repeat("a", 5000) + "ERROR at line 742" + strings.Repeat("z", 5000)
+	result := `{"type":"function_call_output","call_id":"local","output":"` + log + `"}`
+	for _, parts := range [][]string{{lookup, call, result, output}, {lookup, call, output, result}, {lookup, result, web}} {
+		raw, why := build(strings.Join(parts, ","))
+		require.Empty(t, why)
+		require.Equal(t, 1, strings.Count(string(raw), log))
 	}
 	for _, history := range []string{
 		call, output, output + "," + call, call + "," + output + "," + output, call + "," + call + "," + output,

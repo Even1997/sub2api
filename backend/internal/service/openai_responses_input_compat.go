@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -114,8 +115,17 @@ func openAIResponsesOrphanCleanupCandidate(typ string) bool {
 // no matching call or item reference anywhere in the current input. Named
 // function outputs without a call ID are standalone inputs, not orphan results.
 func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []any, hasPreviousResponseID bool) bool {
+	changed, _ := filterOpenAIResponsesToolOutputs(reqBody, input, hasPreviousResponseID)
+	return changed
+}
+
+var errOpenAIOrphanCustomOutput = errors.New("custom_tool_call_output requires the original custom_tool_call or a matching item_reference")
+
+// At a transport boundary, losing a custom result must abort the request.
+// Keep the alias and reference checks shared with the compatibility filter.
+func filterOpenAIResponsesToolOutputs(reqBody map[string]any, input []any, hasPreviousResponseID bool) (changed, orphanCustom bool) {
 	if len(input) == 0 || hasPreviousResponseID {
-		return false
+		return false, false
 	}
 
 	// In a paired history, only one of each two items provides a context ID.
@@ -184,6 +194,9 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 			}
 		}
 
+		if itemType == "custom_tool_call_output" {
+			orphanCustom = true
+		}
 		if normalized == nil {
 			normalized = make([]any, 0, len(input)-1)
 		}
@@ -191,10 +204,10 @@ func sanitizeOpenAIResponsesOrphanToolOutputs(reqBody map[string]any, input []an
 		keepFrom = i + 1
 	}
 	if normalized == nil {
-		return aligned
+		return aligned, false
 	}
 	reqBody["input"] = append(normalized, input[keepFrom:]...)
-	return true
+	return true, orphanCustom
 }
 
 func truncateOpenAIResponsesInputText(_ map[string]any) bool {

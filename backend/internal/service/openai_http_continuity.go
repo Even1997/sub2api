@@ -27,15 +27,40 @@ type openAIHTTPContinuity struct {
 
 type openAIHTTPRepair struct {
 	previous, principal string
+	desktopID           int64
 	owner               openAIAgentRecoveryBinding
 	proofs              map[string]string
 	input, controls     [32]byte
 }
 
-func (s *OpenAIGatewayService) httpContinuityPool(ctx context.Context, r *openAIAgentRecoveryRequest) bool {
-	return s.continuityPool(ctx, r, func(a *Account, model string) bool {
-		return s.ordinaryCodexOAuth(a, model) && s.resolveUpstreamProtocolFor(ctx, a, APIProtocolResponses, a.GetMappedModel(model)) == APIProtocolResponses
+// Only actual HTTP deliveries can issue HTTP receipts. Keep the trusted
+// Desktop transport separate from direct OAuth and from WS delivery proofs.
+func (s *OpenAIGatewayService) httpContinuityRoute(a *Account, model string) (int64, bool) {
+	route := s.pluginManager.openAIOAuthRoute(a)
+	if route == nil {
+		return 0, ordinaryCodexOAuthAccount(a, model)
+	}
+	return route.pluginID, route.pluginID > 0 && s.nativeWSRoute(a, model, route) && s.cfg.OpenAIWSClientHistoryRecoveryEnabled()
+}
+
+func (s *OpenAIGatewayService) httpContinuityPool(ctx context.Context, r *openAIAgentRecoveryRequest) (int64, bool) {
+	var desktopID int64 = -1
+	ok := s.continuityPool(ctx, r, func(a *Account, model string) bool {
+		id, allowed := s.httpContinuityRoute(a, model)
+		if !allowed || (desktopID >= 0 && id != desktopID) {
+			return false
+		}
+		desktopID = id
+		return s.resolveUpstreamProtocolFor(ctx, a, APIProtocolResponses, a.GetMappedModel(model)) == APIProtocolResponses
 	})
+	return desktopID, ok
+}
+
+func httpReceiptIdentity(identity string, desktopID int64) string {
+	if desktopID == 0 {
+		return identity // Preserve existing direct HTTP receipts.
+	}
+	return openAIToolHash([]any{"desktop-http", desktopID, identity})
 }
 
 // PrepareOpenAIHTTPContinuity runs after the original request audit, before
@@ -82,7 +107,8 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if !s.httpContinuityPool(checkCtx, r) {
+	desktopID, allowed := s.httpContinuityPool(checkCtx, r)
+	if !allowed {
 		return ctx, body, false, nil
 	}
 	r.diagnostics.tools = counts
@@ -127,7 +153,7 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 	if err != nil {
 		return ctx, body, false, err
 	}
-	owner, valid := openAIHTTPReceiptOwner(proofs, kinds, fingerprints, scope.identity, root.Get("model").Str, previous.Str)
+	owner, valid := openAIHTTPReceiptOwner(proofs, kinds, fingerprints, httpReceiptIdentity(scope.identity, desktopID), root.Get("model").Str, previous.Str)
 	if !valid {
 		if check.next != nil {
 			return ctx, body, false, openAIRecoveryDiagnosticError("tool_already_submitted", "tool_duplicate", r)
@@ -152,7 +178,7 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 		// result even if the client also supplied a new user message.
 		for i, raw := range items {
 			if strings.HasSuffix(gjson.GetBytes(raw, "type").Str, "_output") {
-				text := openAIReportedToolText(gjson.Result{}, gjson.ParseBytes(raw), false)
+				text := openAIReportedToolText(gjson.Result{}, gjson.ParseBytes(raw), openAILiveToolText)
 				items[i], _ = json.Marshal(map[string]string{"type": "message", "role": "assistant", "content": text})
 			}
 		}
@@ -171,7 +197,7 @@ func (s *OpenAIGatewayService) PrepareOpenAIHTTPContinuity(ctx context.Context, 
 		dispatch.record("would_rewrite_http_continuity")
 	}
 	scope.repair = &openAIHTTPRepair{
-		previous: strings.Clone(previous.Str), principal: r.toolKey(scope.identity), owner: owner, proofs: proofs,
+		previous: strings.Clone(previous.Str), principal: r.toolKey(scope.identity), owner: owner, proofs: proofs, desktopID: desktopID,
 		input: openAIAgentRecoveryInputDigest(clean), controls: openAI409ControlsDigest(clean),
 	}
 	return context.WithValue(WithRecoveredContextPrivacy(ctx), openAIHTTPContinuityKey{}, scope), clean, true, nil
@@ -219,7 +245,11 @@ func openAIReportedOutputs(r *openAIAgentRecoveryRequest, input gjson.Result) ([
 func (d *openAIAgentRecoveryDelivery) httpReceipt(ctx context.Context) string {
 	scope, ok := d.ctx.Value(openAIHTTPContinuityKey{}).(openAIHTTPContinuity)
 	if !ok || scope.identity == "" || d.request.disallowLearning || d.request.omittedSource != nil || d.request.omitted400History ||
-		len(d.request.items) != 0 || !d.service.httpContinuityPool(ctx, d.request) {
+		len(d.request.items) != 0 {
+		return ""
+	}
+	desktopID, allowed := d.service.httpContinuityPool(ctx, d.request)
+	if !allowed || desktopID != d.httpDesktopID {
 		return ""
 	}
 	kinds := make(map[string]string, len(d.tools))
@@ -234,7 +264,7 @@ func (d *openAIAgentRecoveryDelivery) httpReceipt(ctx context.Context) string {
 	delivery := openAIToolHash(d.pending) + openAIToolHash(fingerprints)
 	route := encodeOpenAIAgentRecoveryBinding(d.binding)
 	response := openAIToolHash(d.httpResponse)
-	digest := openAIToolHash([]any{delivery, response, route, scope.identity, d.request.shadowModel, kinds})
+	digest := openAIToolHash([]any{delivery, response, route, httpReceiptIdentity(scope.identity, desktopID), d.request.shadowModel, kinds})
 	return "http:" + delivery + ":" + response + ":" + digest + ":" + route
 }
 
@@ -315,7 +345,14 @@ func (s *OpenAIGatewayService) claimHTTPRepair(ctx context.Context, r *openAIAge
 	defer cancel()
 	p, err := s.settingService.GetOpenAIWSContinuity(ctx)
 	if err != nil || !p.HTTPRecovery || !s.settingService.IsOpenAI409OmitEncryptedHistoryEnabled(ctx) ||
-		!s.ordinaryCodexOAuth(a, r.model) || !s.httpContinuityPool(ctx, r) || !r.omittedHistory || r.owner == nil || !sameOpenAIAgentRecoveryRoute(*r.owner, r.httpRepair.owner) {
+		!r.omittedHistory || r.owner == nil || !sameOpenAIAgentRecoveryRoute(*r.owner, r.httpRepair.owner) {
+		return openAIAgentRecoveryError("route_changed")
+	}
+	id, allowed := s.httpContinuityRoute(a, r.model)
+	if !allowed || id != r.httpRepair.desktopID {
+		return openAIAgentRecoveryError("route_changed")
+	}
+	if poolID, ok := s.httpContinuityPool(ctx, r); !ok || poolID != id {
 		return openAIAgentRecoveryError("route_changed")
 	}
 	if previous := r.httpRepair.previous; previous != "" {

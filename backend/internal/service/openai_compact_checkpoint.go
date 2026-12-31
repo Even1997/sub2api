@@ -119,6 +119,22 @@ func (s *OpenAIGatewayService) compactScope(ctx context.Context, c *gin.Context,
 	return cache, r.shadowTaskKey(sha256.Sum256(scope))
 }
 
+// Reserve room for both the operation and its outcome. Measure escaped JSON
+// as stored in the checkpoint, including logs with many control or HTML bytes.
+func openAICompactToolExcerpt(text string, budget int) string {
+	if len(text) <= (budget-2)/6 { // Even the longest JSON escape will fit.
+		return text
+	}
+	// Leave space for the quoted truncation marker, including escaped newlines.
+	for limit := budget - 32; limit > 0; limit /= 2 {
+		excerpt := openAIHistoryExcerpt(text, limit)
+		if encoded, _ := json.Marshal(excerpt); len(encoded) <= budget {
+			return excerpt
+		}
+	}
+	return "[truncated]"
+}
+
 // Preserve the most recent independent task and as much recent plain history
 // as fits. Never copy system/developer messages, declarations or live calls.
 func openAICompactTranscript(body []byte) ([]byte, string) {
@@ -266,7 +282,8 @@ func openAICompactEntryText(role, text string) string {
 		(status.Exists() && status.Str != "completed") || output.Type == gjson.Null || !openAIReadableShadowTextOnly(output) {
 		return text
 	}
-	return openAIReportedToolText(call, result, true)
+	// Already stored v1 entries fit the checkpoint. Keep the original arguments.
+	return openAIReportedToolText(call, result, openAIPastToolText)
 }
 
 // Only consult Redis on an explicit, pre-output quota refusal. The original

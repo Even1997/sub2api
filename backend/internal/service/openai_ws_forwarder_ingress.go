@@ -988,6 +988,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		opts.PendingToolResults = turn > 1 && turnPilot && agentRecovery.continuity && pluginRoute != nil &&
 			!values[3].Exists() && desktopResultOnlyFrame(clientPayloadRaw)
 		if compatibilityBody, compatibilityChanged, compatibilityErr := normalizeOpenAIResponsesCompatibilityBodyWithOptions(normalized, account, opts); compatibilityErr != nil {
+			if errors.Is(compatibilityErr, errOpenAIOrphanCustomOutput) {
+				return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, compatibilityErr.Error(), compatibilityErr)
+			}
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", compatibilityErr)
 		} else if compatibilityChanged {
 			normalized = compatibilityBody

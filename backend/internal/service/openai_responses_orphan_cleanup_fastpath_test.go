@@ -57,6 +57,16 @@ func TestWebSocketOrphanCleanupFastPathPreservesSemantics(t *testing.T) {
 			})
 			require.NoError(t, err)
 			got, changed, err := normalizeOpenAIResponsesWebSocketCompatibilityBody(body, account, false)
+			if outputType == "custom_tool_call_output" {
+				require.ErrorIs(t, err, errOpenAIOrphanCustomOutput)
+				require.False(t, changed)
+				require.Equal(t, body, got)
+				// A result awaiting a verified WS receipt must reach the claim step.
+				pending, _, err := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{PendingToolResults: true})
+				require.NoError(t, err)
+				require.Equal(t, "result", gjson.GetBytes(pending, "input.0.output").Str)
+				return
+			}
 			require.NoError(t, err)
 			require.True(t, changed)
 			require.Len(t, gjson.GetBytes(got, "input").Array(), 1)

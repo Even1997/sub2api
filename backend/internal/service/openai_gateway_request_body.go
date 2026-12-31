@@ -1680,12 +1680,12 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 		}
 		mapChanged := false
 		if needsOrphanCleanup {
-			if input, ok := reqBody["input"].([]any); ok && sanitizeOpenAIResponsesOrphanToolOutputs(
-				reqBody,
-				input,
-				strings.TrimSpace(firstNonEmptyString(reqBody["previous_response_id"])) != "",
-			) {
-				mapChanged = true
+			if input, ok := reqBody["input"].([]any); ok {
+				var orphan bool
+				mapChanged, orphan = filterOpenAIResponsesToolOutputs(reqBody, input, firstNonEmptyString(reqBody["previous_response_id"]) != "")
+				if orphan {
+					return body, false, errOpenAIOrphanCustomOutput
+				}
 			}
 		}
 		if truncateOpenAIResponsesInputText(reqBody) {

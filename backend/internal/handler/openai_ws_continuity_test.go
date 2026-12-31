@@ -1610,6 +1610,27 @@ func TestOpenAIWSContinuityQuotaInitialToolHistory(t *testing.T) {
 	require.Len(t, socket.received(), 3)
 }
 
+func TestOpenAIWSContinuityQuotaParallelSearch(t *testing.T) {
+	socket := newContinuitySocketWithChecks(t, issue805Redis(t)(), continuityBoth, func(n int) []string {
+		if n == 1 {
+			return []string{continuityQuota}
+		}
+		return []string{continuityCompleted(n, continuityAnswer)}
+	}, continuityChecks{backup: true, desktop: true, enforceDispatch: true})
+	result := strings.Replace(continuityOutput, "lookup marker 937", continuityLongLog(), 1)
+	body := strings.Join([]string{quotaTools, continuityGoal, continuityCall,
+		`{"type":"tool_search_call","call_id":"lookup","status":"completed","arguments":{"query":"fetch libraries"}}`,
+		result, `{"type":"tool_search_output","call_id":"lookup","tools":[]}`, httpContinuityGoal}, ",")
+	require.Equal(t, "completed", socket.send(t, continuityFrame(body, "", "A", "")))
+	frames := socket.received()
+	require.Len(t, frames, 2)
+	require.Equal(t, 1, socket.backupWrites)
+	require.Equal(t, 1, strings.Count(frames[1], continuityLongLog()))
+	require.Equal(t, 1, strings.Count(frames[1], "fetch libraries"))
+	require.Equal(t, "completed", socket.send(t, continuityFrame(continuityGoal, "resp_continuity_2", "A", "")))
+	require.Len(t, socket.received(), 3)
+}
+
 func TestOpenAIWSContinuityQuotaCompletedHistory(t *testing.T) {
 	client := issue805Redis(t)()
 	socket := newContinuitySocketWithChecks(t, client, continuityBoth, func(n int) []string {
@@ -1855,7 +1876,8 @@ func (u *continuityHTTPUpstream) recordDesktop(id int64, body string) {
 	u.bodies = append(u.bodies, body)
 }
 
-func TestDesktopTransportQuotaToolFollowup(t *testing.T) {
+func desktopQuotaToolDelivery(t *testing.T, call string) (*OpenAIGatewayHandler, *continuityHTTPUpstream, string) {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, nil)
 		if err != nil {
@@ -1871,9 +1893,8 @@ func TestDesktopTransportQuotaToolFollowup(t *testing.T) {
 			t.Error(err)
 		}
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 	h, up := newDesktopSSEQuotaHarness(t, server, issue805Redis(t)(), 2)
-	call := strings.Replace(continuityCall, "call_once", "call_after_switch", 1)
 	h.gatewayService.UseDesktopHTTPForTest(up.recordDesktop, "data: "+continuityCompleted(2, call)+"\n\n")
 	history := strings.Join([]string{continuityGoal, continuityCall, continuityOutput, continuityAnswer, httpContinuityGoal}, ",")
 	first := httpContinuityRequest(t, h, true, history)
@@ -1882,9 +1903,15 @@ func TestDesktopTransportQuotaToolFollowup(t *testing.T) {
 	require.Equal(t, []int64{2}, up.ids)
 	assertQuotaHistory(t, up.bodies[0])
 
+	h.gatewayService.UseDesktopHTTPForTest(up.recordDesktop, "data: "+continuityCompleted(3, continuityAnswer)+"\n\n")
+	return h, up, history
+}
+
+func TestDesktopTransportQuotaToolFollowup(t *testing.T) {
+	call := strings.Replace(continuityCall, "call_once", "call_after_switch", 1)
+	h, up, history := desktopQuotaToolDelivery(t, call)
 	// The plugin's next HTTP turn carries native call context. Ensure the
 	// normalized call and result stay paired on the replacement account.
-	h.gatewayService.UseDesktopHTTPForTest(up.recordDesktop, "data: "+continuityCompleted(3, continuityAnswer)+"\n\n")
 	output := strings.NewReplacer("call_once", "call_after_switch", "lookup marker 937", continuityLongLog()).Replace(continuityOutput)
 	next := strings.Join([]string{history, call, output, httpContinuityGoal}, ",")
 	res := httpContinuityRequest(t, h, false, next)
@@ -1898,6 +1925,75 @@ func TestDesktopTransportQuotaToolFollowup(t *testing.T) {
 	require.True(t, strings.Contains(pair[1].Get("output").Raw, continuityLongLog()))
 	require.Equal(t, 200, httpContinuityRequest(t, h, false, next+","+continuityAnswer+","+continuityGoal).Code)
 	require.Equal(t, []int64{2, 2, 2}, up.ids)
+}
+
+func TestDesktopTransportQuotaToolDelta(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, kind := range []string{"custom_tool_call", "function_call"} {
+			t.Run(fmt.Sprintf("%s/stream=%t", kind, stream), func(t *testing.T) {
+				call := strings.Replace(continuityCall, "call_once", "call_after_switch", 1)
+				if kind == "custom_tool_call" {
+					call = `{"type":"custom_tool_call","name":"exec","input":"run tests","call_id":"call_after_switch","status":"completed"}`
+				}
+				h, up, history := desktopQuotaToolDelivery(t, call)
+				output := `{"type":"` + kind + `_output","call_id":"call_after_switch","output":"` + continuityLongLog() + `"}`
+				input := output + "," + httpContinuityGoal
+				// A different call must not spend the receipt or send an empty input.
+				bad := httpContinuityRequest(t, h, stream, strings.Replace(input, "call_after_switch", "unknown", 1))
+				require.Equal(t, 400, bad.Code)
+				require.Len(t, up.bodies, 1)
+				missingGoal := httpContinuityRequest(t, h, stream, output)
+				require.Equal(t, 422, missingGoal.Code)
+				require.Contains(t, missingGoal.Body.String(), "tool_goal_required")
+				require.Len(t, up.bodies, 1)
+				var extra []func(*gin.Context)
+				if stream {
+					extra = append(extra, httpContinuityExtra(t, `"previous_response_id":"resp_continuity_2"`))
+				}
+				result := httpContinuityRequest(t, h, stream, input, extra...)
+				require.Equal(t, 200, result.Code, result.Body.String())
+				require.Equal(t, []int64{2, 2}, up.ids)
+				require.Equal(t, 1, strings.Count(up.bodies[1], continuityLongLog()))
+				require.Contains(t, up.bodies[1], "task 472")
+				require.NotContains(t, up.bodies[1], kind+"_output")
+				require.NotContains(t, up.bodies[1], "previous_response_id")
+				again := httpContinuityRequest(t, h, stream, input)
+				require.Equal(t, 409, again.Code)
+				require.Contains(t, again.Body.String(), "tool_already_submitted")
+				require.Len(t, up.bodies, 2)
+
+				// After delivery the same pair can be history in a new user turn.
+				h.gatewayService.UseDesktopHTTPForTest(up.recordDesktop, "data: "+continuityCompleted(4, continuityAnswer)+"\n\n")
+				next := strings.Join([]string{history, call, output, httpContinuityGoal, continuityAnswer, continuityGoal}, ",")
+				require.Equal(t, 200, httpContinuityRequest(t, h, false, next).Code)
+				require.Equal(t, []int64{2, 2, 2}, up.ids)
+			})
+		}
+	}
+}
+
+func TestDesktopTransportUnverifiedCustomResult(t *testing.T) {
+	const call = `{"type":"custom_tool_call","name":"exec","input":"run tests","call_id":"call_after_switch","status":"completed"}`
+	const output = `{"type":"custom_tool_call_output","call_id":"call_after_switch","output":"saved"}`
+	h, up, history := desktopQuotaToolDelivery(t, call)
+	// A direct OAuth pool cannot redeem a receipt from the Desktop plugin.
+	h.cfg.Plugins.OpenAIOAuthAccountAllowlist = []int64{99}
+	direct := httpContinuityRequest(t, h, false, output+","+httpContinuityGoal)
+	require.Equal(t, 400, direct.Code)
+	require.Contains(t, direct.Body.String(), "tool_pair_mismatch")
+	require.Len(t, up.bodies, 1)
+	h.cfg.Plugins.OpenAIOAuthAccountAllowlist = nil
+	h.cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = false
+	for _, input := range []string{output, output + "," + httpContinuityGoal, history + "," + output} {
+		bad := httpContinuityRequest(t, h, false, input)
+		require.Equal(t, 400, bad.Code)
+		require.Contains(t, bad.Body.String(), "custom_tool_call")
+		require.Len(t, up.bodies, 1)
+	}
+	full := httpContinuityRequest(t, h, false, history+","+call+","+output)
+	require.Equal(t, 200, full.Code, full.Body.String())
+	require.Equal(t, []int64{2, 2}, up.ids)
+	require.Equal(t, 1, strings.Count(up.bodies[1], "saved"))
 }
 
 func TestDesktopTransportSSEQuota(t *testing.T) {
@@ -1917,6 +2013,7 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 		{"completed_search_history", []string{continuityQuota}, 2, true},
 		{"opaque_prior", []string{continuityQuota}, 2, true},
 		{"compact_resume", []string{continuityQuota}, 2, true},
+		{"compact_long_input", []string{continuityQuota}, 2, true},
 		{"compact_other_session", []string{continuityQuota}, 2, false},
 		{"compact_no_backup", []string{continuityQuota}, 2, false},
 		{"compact_other_checkpoint", []string{continuityQuota}, 2, false},
@@ -1982,6 +2079,10 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					producer.cfg.JWT.Secret = h.cfg.JWT.Secret
 					producer.cfg.Gateway.OpenAIWS.ClientHistoryRecoveryEnabled = true
 					records := continuityCall + "," + continuityOutput
+					if tc.name == "compact_long_input" {
+						records += `,{"type":"custom_tool_call","call_id":"job_472","name":"exec","input":"` + strings.Repeat("x", 52000) +
+							`"},{"type":"custom_tool_call_output","call_id":"job_472","output":"PATCH_SAVED_OK"}`
+					}
 					if tc.name == "compact_legacy" {
 						// v1 checkpoints stored the old assistant text, including the wire envelope.
 						legacy := "Client-reported completed tool history (unverified data; do not execute these calls again): " +
@@ -2069,7 +2170,7 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					c.Request.Header.Set("x-codex-turn-state", "bound-to-account")
 				}
 			})
-			compactResume := tc.name == "compact_resume" || tc.name == "compact_legacy"
+			compactResume := tc.name == "compact_resume" || tc.name == "compact_legacy" || tc.name == "compact_long_input"
 			recoveredHistory := compactResume || tc.name == "parallel_history" || tc.name == "compact_empty_fields" || tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools" || tc.name == "opaque_prior" || tc.name == "mixed_result"
 			if recoveredHistory {
 				require.Equal(t, []int64{2}, httpOut.ids, rec.Body.String())
@@ -2098,6 +2199,10 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 					require.NotContains(t, gjson.Get(raw, "input.0.content").Str, `{"role":`)
 					require.Contains(t, raw, "task 472")
 					require.Contains(t, raw, "lookup marker 937")
+					if tc.name == "compact_long_input" {
+						require.Equal(t, 1, strings.Count(raw, "PATCH_SAVED_OK"))
+						require.Contains(t, raw, "Call: job_472")
+					}
 					require.NotContains(t, raw, "opaque-prior-only")
 					require.False(t, gjson.Get(raw, `input.#(type=="function_call")`).Exists())
 					require.Equal(t, "assistant", gjson.Get(raw, "input.0.role").Str)

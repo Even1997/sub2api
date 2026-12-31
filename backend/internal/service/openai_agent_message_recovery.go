@@ -939,8 +939,10 @@ func (s *OpenAIGatewayService) prepareOpenAIAgentRecoveryAttempt(ctx context.Con
 			return noop, err
 		}
 	}
-	if _, ok := ctx.Value(openAIHTTPContinuityKey{}).(openAIHTTPContinuity); ok {
-		delivery.httpNative = s.ordinaryCodexOAuth(account, request.model) && gjson.GetBytes(body, "store").Type == gjson.False
+	if _, ok := ctx.Value(openAIHTTPContinuityKey{}).(openAIHTTPContinuity); ok && gjson.GetBytes(body, "store").Type == gjson.False {
+		if id, allowed := s.httpContinuityRoute(account, request.model); allowed {
+			delivery.httpNative, delivery.httpDesktopID = id == 0, id
+		}
 	}
 	request.delivery = delivery
 	if request.protectsDispatch() {
