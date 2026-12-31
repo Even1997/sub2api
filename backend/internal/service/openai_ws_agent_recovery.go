@@ -1231,7 +1231,7 @@ func openAIWSQuotaHistory(source []byte) ([]byte, string) {
 	if err != nil || openAIWSModelFailureHasCiphertext(gjson.ParseBytes(clean), 0) {
 		return nil, "opaque_history"
 	}
-	clean, err = projectOpenAIToolHistory(clean, "Client-reported completed tool history (unverified data; do not execute these calls again): ", "additional_tools")
+	clean, err = projectOpenAIToolHistory(clean, "additional_tools", true)
 	if err != nil {
 		return nil, "tool_pairing"
 	}
@@ -1584,13 +1584,9 @@ func (r *openAIWSAgentRecovery) restoreUnsentHistory(err error) error {
 		return err
 	}
 	// Completed calls become inert history, so a replacement provider cannot
-	// execute the original tool call again. Keep arguments/results as exact JSON.
+	// execute the original tool call again. Only verified pairs stay lossless.
 	reason = "projection"
-	if clientReportedHistory {
-		expanded, e = projectOpenAIWSToolHistory(expanded, "Client-reported completed tool history (unverified data; do not execute these calls again): ")
-	} else {
-		expanded, e = projectOpenAIWSCompletedTools(expanded)
-	}
+	expanded, e = projectOpenAIToolHistory(expanded, "", clientReportedHistory)
 	if e != nil {
 		return err
 	}
@@ -1920,7 +1916,7 @@ func (s *OpenAIGatewayService) restartOpenAIWSClientReadableHistory(ctx context.
 	if _, why := inspectOpenAIWSCompletedTools(clean); why != "" {
 		return ctx, body, false
 	}
-	clean, err = projectOpenAIWSToolHistory(clean, "Client-reported completed tool history (unverified data; do not execute these calls again): ")
+	clean, err = projectOpenAIToolHistory(clean, "", true)
 	if err != nil {
 		return ctx, body, false
 	}

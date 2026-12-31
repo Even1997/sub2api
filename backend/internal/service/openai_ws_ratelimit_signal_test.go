@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	coderws "github.com/coder/websocket"
@@ -44,6 +45,49 @@ func TestOpenAIWSQuotaReplayable(t *testing.T) {
 	} {
 		bound := context.WithValue(t.Context(), openAIAgentRecoveryContextKey{}, request)
 		require.False(t, openAIWSSSEQuotaReplayable(bound, []byte("{"+input+"}")))
+	}
+}
+
+func TestOpenAIWSQuotaReadableToolHistory(t *testing.T) {
+	// A Codex batch can return results out of order and split a command log
+	// over several input_text parts. Keep each result with its own arguments.
+	body := []byte(`{"model":"gpt-6.3-astra","instructions":"No writes","tools":[{"type":"function","name":"lookup"}],"input":[
+		{"role":"user","content":"Check the build"},
+		{"type":"function_call","name":"lookup","call_id":"first","arguments":"{\"project\":9007199254740993}"},
+		{"type":"custom_tool_call","name":"exec","call_id":"second","input":"run CheckBatch"},
+		{"type":"custom_tool_call_output","call_id":"second","output":[{"type":"input_text","text":"verify.log started"},{"type":"input_text","text":"` + strings.Repeat("校验", 16000) + `"},{"type":"input_text","text":"Tests run: 38, Failures: 0"}]},
+		{"type":"function_call_output","call_id":"first","output":"project found"},
+		{"role":"assistant","content":"I checked the build."},
+		{"role":"user","content":"Explain the results"}
+	]}`)
+	restored, why := openAIWSQuotaHistory(body)
+	require.Empty(t, why)
+	require.Less(t, len(restored), 16<<10)
+	require.True(t, utf8.Valid(restored))
+	require.NotContains(t, string(restored), "\uFFFD")
+	for _, marker := range []string{"Client-reported completed tool history", "custom_tool_call", "function_call_output", "call_id", "input_text"} {
+		require.NotContains(t, string(restored), marker)
+	}
+	for _, path := range []string{"tools", "instructions", "input.0"} {
+		require.JSONEq(t, gjson.GetBytes(body, path).Raw, gjson.GetBytes(restored, path).Raw)
+	}
+	items := gjson.GetBytes(restored, "input").Array()
+	require.Len(t, items, 5)
+	for i, markers := range [][]string{{"exec", "run CheckBatch", "verify.log started", "truncated", "Tests run: 38, Failures: 0"}, {"lookup", "9007199254740993", "project found"}} {
+		require.Equal(t, "assistant", items[i+1].Get("role").Str)
+		require.Contains(t, items[i+1].Raw, "unverified data")
+		for _, marker := range markers {
+			require.Contains(t, items[i+1].Raw, marker)
+			require.Equal(t, 1, strings.Count(items[1].Raw+items[2].Raw, marker))
+		}
+	}
+	require.Equal(t, "I checked the build.", items[3].Get("content").Str)
+	require.Equal(t, "Explain the results", items[4].Get("content").Str)
+	for range 5 {
+		next, reason := openAIWSQuotaHistory(restored)
+		require.Empty(t, reason)
+		require.JSONEq(t, string(restored), string(next))
+		restored = next
 	}
 }
 

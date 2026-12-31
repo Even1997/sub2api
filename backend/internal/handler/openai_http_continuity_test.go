@@ -116,6 +116,7 @@ func TestOpenAIHTTPContinuityDelivered(t *testing.T) {
 			require.False(t, gjson.Get(raw, `input.#(type=="function_call_output")`).Exists())
 			require.NotContains(t, raw, "previous_response_id")
 			require.Equal(t, "assistant", gjson.Get(raw, "input.0.role").Str)
+			require.NotContains(t, raw, "function_call_output")
 			again := httpContinuityRequest(t, h, stream, continuityOutput+","+httpContinuityGoal)
 			require.Equal(t, 409, again.Code, again.Body.String())
 			require.Contains(t, again.Body.String(), "tool_already_submitted")

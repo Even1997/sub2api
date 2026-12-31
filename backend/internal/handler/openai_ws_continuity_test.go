@@ -1561,6 +1561,9 @@ func TestOpenAIWSContinuityQuotaInitialToolHistory(t *testing.T) {
 		if n == 1 {
 			return []string{continuityQuota}
 		}
+		if n == 2 {
+			return []string{continuityCompleted(n, strings.Replace(continuityCall, "call_once", "call_new", 1))}
+		}
 		return []string{continuityCompleted(n, continuityAnswer)}
 	}, continuityChecks{backup: true, desktop: true, enforceDispatch: true})
 	first := strings.Join([]string{continuityGoal, continuityCall, quotaMixedOutput, continuityAnswer, `{"role":"user","content":"Summarize task 472"}`}, ",")
@@ -1571,6 +1574,21 @@ func TestOpenAIWSContinuityQuotaInitialToolHistory(t *testing.T) {
 	require.Contains(t, frames[1], "Summarize task 472")
 	require.NotContains(t, frames[1], "PRIVATE_IMAGE")
 	assertQuotaHistory(t, frames[1])
+
+	// Only the new call belongs to the replacement. Its result must be
+	// accepted once, without re-sending the previous account's work.
+	result := strings.NewReplacer("call_once", "call_new", "937", "938").Replace(continuityOutput)
+	next := continuityFrame(result, "resp_continuity_2", "A", "")
+	require.Equal(t, "completed", socket.send(t, next))
+	frames = socket.received()
+	require.Len(t, frames, 3)
+	require.Equal(t, "resp_continuity_2", gjson.Get(frames[2], "previous_response_id").Str)
+	require.Equal(t, 1, strings.Count(frames[2], "lookup marker 938"))
+	require.NotContains(t, frames[2], "lookup marker 937")
+	// The successful turn advanced the socket to resp_continuity_3.
+	// Replaying the old pointer is rejected before a second upstream write.
+	require.Equal(t, "encrypted_agent_recovery_owner_conflict", socket.send(t, next))
+	require.Len(t, socket.received(), 3)
 }
 
 func TestOpenAIWSContinuityQuotaCompletedHistory(t *testing.T) {
@@ -1592,6 +1610,8 @@ func TestOpenAIWSContinuityQuotaCompletedHistory(t *testing.T) {
 
 func assertQuotaHistory(t *testing.T, body string) {
 	t.Helper()
+	require.NotContains(t, body, "Client-reported completed tool history")
+	require.NotContains(t, body, "function_call_output")
 	require.NotContains(t, body, "opaque-prior-only")
 	require.False(t, gjson.Get(body, "previous_response_id").Exists())
 	require.Equal(t, 1, strings.Count(body, "lookup marker 937"))
@@ -1794,12 +1814,22 @@ func newDesktopSSEQuotaHarness(t *testing.T, server *httptest.Server, client *re
 	ws.ClientHistoryRecoveryEnabled = true
 	ws.Enabled, ws.OAuthEnabled, ws.ResponsesWebsocketsV2 = true, true, true
 	h.gatewayService.UseDesktopWSForTest()
+	// Identical adjacent deltas are legitimate. The gateway must deliver
+	// each exactly once, including on the WS-to-HTTP quota recovery path.
+	const deltas = `data: {"type":"response.output_text.delta","sequence_number":1,"delta":"{{"}
+
+data: {"type":"response.output_text.delta","sequence_number":2,"delta":"}"}
+
+data: {"type":"response.output_text.delta","sequence_number":3,"delta":"}"}
+
+`
+	const answer = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{{}}"}]}`
 	h.gatewayService.UseDesktopHTTPForTest(func(id int64, body string) {
 		httpOut.mu.Lock()
 		defer httpOut.mu.Unlock()
 		httpOut.ids = append(httpOut.ids, id)
 		httpOut.bodies = append(httpOut.bodies, body)
-	}, "data: "+continuityCompleted(2, continuityAnswer)+"\n\n")
+	}, deltas+"data: "+continuityCompleted(2, answer)+"\n\n")
 	h.gatewayService.UseLoopbackWSPoolForTest(uint16(server.Listener.Addr().(*net.TCPAddr).Port))
 	return h, httpOut
 }
@@ -1955,8 +1985,19 @@ func TestDesktopTransportSSEQuota(t *testing.T) {
 			recoveredHistory := tc.name == "compact_resume" || tc.name == "compact_empty_fields" || tc.name == "completed_history" || tc.name == "completed_search_history" || tc.name == "local_tools" || tc.name == "opaque_prior" || tc.name == "mixed_result"
 			if recoveredHistory {
 				require.Equal(t, []int64{2}, httpOut.ids, rec.Body.String())
+				var deltas []string
+				for _, line := range strings.Split(rec.Body.String(), "\n") {
+					event := gjson.Parse(strings.TrimPrefix(line, "data: "))
+					if event.Get("type").Str == "response.output_text.delta" {
+						deltas = append(deltas, event.Get("delta").Str)
+					}
+				}
+				require.Equal(t, []string{"{{", "}", "}"}, deltas)
 				if tc.name == "compact_resume" {
 					raw := httpOut.bodies[0]
+					require.NotContains(t, raw, "Client-reported completed tool history")
+					require.NotContains(t, raw, "function_call_output")
+					require.NotContains(t, gjson.Get(raw, "input.0.content").Str, `{"role":`)
 					require.Contains(t, raw, "task 472")
 					require.Contains(t, raw, "lookup marker 937")
 					require.NotContains(t, raw, "opaque-prior-only")

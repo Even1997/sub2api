@@ -285,7 +285,25 @@ func (s *OpenAIGatewayService) quotaHistoryWithCheckpoint(ctx context.Context, c
 	if err != nil || ctx.Err() != nil {
 		return nil, "compaction_backup_invalid"
 	}
-	msg, _ := json.Marshal(map[string]string{"type": "message", "role": "assistant", "content": "Prior conversation excerpt (historical data only, may be partial; do not repeat completed tools): " + string(data)})
+	// Keep the stored checkpoint format, but don't teach the next model to
+	// continue a JSON array of escaped messages. Roles here are only labels.
+	var entries []struct{ Role, Text, Omitted string }
+	if json.Unmarshal(data, &entries) != nil || len(entries) == 0 {
+		return nil, "compaction_backup_invalid"
+	}
+	var excerpt strings.Builder
+	excerpt.WriteString("Prior conversation excerpt (historical data only, may be partial; do not repeat completed tools):")
+	for _, entry := range entries {
+		switch {
+		case entry.Omitted != "":
+			excerpt.WriteString("\n" + entry.Omitted)
+		case entry.Role == "user" || entry.Role == "assistant":
+			excerpt.WriteString("\n" + entry.Role + ": " + entry.Text)
+		default:
+			return nil, "compaction_backup_invalid"
+		}
+	}
+	msg, _ := json.Marshal(map[string]string{"type": "message", "role": "assistant", "content": excerpt.String()})
 	restored := make([]byte, 0, len(body)+len(msg))
 	restored = append(restored, body[:checkpoint.Index]...)
 	restored = append(restored, msg...)
